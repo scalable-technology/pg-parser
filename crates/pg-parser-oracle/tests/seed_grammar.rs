@@ -30,7 +30,7 @@ fn assert_equal_tree(sql: &str, stmts: usize) {
         d.detail
     );
     let tree = pg_parser::parse(sql).expect("pg_parser accepted above");
-    assert_eq!(tree.stmts.len(), stmts, "{sql:?}");
+    assert_eq!(tree.protobuf.stmts.len(), stmts, "{sql:?}");
 }
 
 /// The whole seed corpus file parsed as ONE input: every statement's
