@@ -1,0 +1,36 @@
+# Hand-written oracle extractor fixture. No external SQL.
+statement ok
+CREATE TABLE slt_probe (value integer);
+
+statement error missing column
+SELECT absent_value FROM slt_missing;
+
+statement error
+SELECT 9 / 0;
+
+statement error
+SELECT other_value FROM slt_missing_again;
+----
+The requested column was not found.
+This expected error is not SQL.
+
+statement count 1
+INSERT INTO slt_probe VALUES (7);
+
+query IT rowsort probe_label
+SELECT value, 'blue' FROM slt_probe;
+----
+7	blue
+# This is result data, not a record comment.
+statement ok
+
+# A comment between records.
+statement ok
+  SELECT
+	'café',
+    9;
+
+hash-threshold 20
+
+query I nosort
+SELECT 42;
