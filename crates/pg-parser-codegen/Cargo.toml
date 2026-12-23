@@ -1,0 +1,11 @@
+[package]
+name = "pg-parser-codegen"
+description = "Dev-only generator for pg-parser's native protobuf types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Match prost-build's case conversion using its existing, pure-Rust dependency.
+heck = "=0.5.0"

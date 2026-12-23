@@ -13,6 +13,7 @@ pub mod keywords;
 pub mod lexer;
 pub mod parser;
 pub mod plpgsql;
+pub mod protobuf;
 
 pub use ast::{ParseResult, RawStmt, Statement};
 pub use deparse::deparse;
