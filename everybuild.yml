@@ -25,6 +25,7 @@ pipelines:
           cargo fmt --all -- --check
           cargo test -p pg-parser --all-targets
           cargo check -p pg-parser --target wasm32-unknown-unknown
+          cargo check -p pg-parser --no-default-features --target wasm32-unknown-unknown
           echo "PG-PARSER PURE-RUST GATE: PASS"
           EOF
         needs: [setup]
