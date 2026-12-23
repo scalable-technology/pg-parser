@@ -28,6 +28,19 @@ pipelines:
           echo "PG-PARSER PURE-RUST GATE: PASS"
           EOF
         needs: [setup]
+      - name: codegen-fresh
+        run: |
+          bash <<'EOF'
+          set -euo pipefail
+          if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
+          git config --global --add safe.directory "$PWD"
+          git rev-parse --is-inside-work-tree >/dev/null
+          cargo test -p pg-parser-codegen
+          cargo run -p pg-parser-codegen
+          git diff --exit-code -- crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs
+          echo "PG-PARSER CODEGEN GATE: PASS"
+          EOF
+        needs: [setup]
 
   oracle:
     runner:

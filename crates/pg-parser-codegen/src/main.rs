@@ -1,5 +1,6 @@
 //! Dev-only generator. Run `cargo run -p pg-parser-codegen` from the repo root.
-//! Reads the pinned proto and kwlist; emits enums, scan messages, and keywords.
+//! Reads the pinned proto and kwlist; emits every message, oneof and enum, and
+//! the keyword table.
 //! No protoc, C, build script, network, or runtime protobuf library is used.
 
 #![forbid(unsafe_code)]
@@ -26,8 +27,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     fs::write(root.join("crates/pg-parser/src/keywords.rs"), keywords)?;
     eprintln!(
-        "Parsed {} messages and {} enums; emitted all enums, ScanResult, ScanToken, keywords, and oracle tests.",
-        schema.messages.len(), schema.enums.len()
+        "Emitted {} messages, {} oneofs and {} enums, keywords, and oracle tests.",
+        schema.messages.len(),
+        schema
+            .messages
+            .iter()
+            .map(|m| m.oneofs.len())
+            .sum::<usize>(),
+        schema.enums.len()
     );
     Ok(())
 }

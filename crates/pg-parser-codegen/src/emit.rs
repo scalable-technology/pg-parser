@@ -1,6 +1,6 @@
 //! Native Rust rendering with prost-build's identifier conventions.
 
-use crate::schema::{Enumeration, Field, Schema};
+use crate::schema::{Enumeration, Field, Message, MessageGraph, Schema};
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::fmt::Write;
 
@@ -43,36 +43,73 @@ fn enum_type<'a>(schema: &'a Schema, field: &Field) -> Option<&'a Enumeration> {
     schema.enums.iter().find(|e| e.name == field.type_name)
 }
 
-fn field_type(schema: &Schema, field: &Field) -> Result<String, String> {
-    let ty = if enum_type(schema, field).is_some() {
-        "i32".to_owned()
-    } else {
-        match field.type_name.as_str() {
-            "int32" | "sint32" | "sfixed32" => "i32".to_owned(),
-            "int64" | "sint64" | "sfixed64" => "i64".to_owned(),
-            "uint32" | "fixed32" => "u32".to_owned(),
-            "uint64" | "fixed64" => "u64".to_owned(),
-            "double" => "f64".to_owned(),
-            "float" => "f32".to_owned(),
-            "bool" => "bool".to_owned(),
-            "string" => "String".to_owned(),
-            "bytes" => "Vec<u8>".to_owned(),
-            "ScanToken" if field.repeated => "ScanToken".to_owned(),
-            other => {
-                return Err(format!(
-                    "message field emission is not implemented yet: {other}"
-                ))
-            }
-        }
+/// The Rust type prost-build 0.13 gives `field` of message `parent`. `scope`
+/// prefixes a message type (`super::` inside a oneof's module). A oneof
+/// member is never wrapped in `Option`; prost wraps the oneof enum instead.
+fn field_type(
+    schema: &Schema,
+    graph: &MessageGraph,
+    parent: &str,
+    field: &Field,
+    scope: &str,
+    oneof: bool,
+) -> String {
+    let scalar = match field.type_name.as_str() {
+        _ if enum_type(schema, field).is_some() => Some("i32"),
+        "int32" | "sint32" | "sfixed32" => Some("i32"),
+        "int64" | "sint64" | "sfixed64" => Some("i64"),
+        "uint32" | "fixed32" => Some("u32"),
+        "uint64" | "fixed64" => Some("u64"),
+        "double" => Some("f64"),
+        "float" => Some("f32"),
+        "bool" => Some("bool"),
+        // Fully qualified: pg_query.proto has a message named String.
+        "string" => Some("::std::string::String"),
+        "bytes" => Some("Vec<u8>"),
+        _ => None,
     };
-    Ok(if field.repeated {
+    let ty = match scalar {
+        Some(ty) => ty.to_owned(),
+        None => format!("{scope}{}", type_name(&field.type_name)),
+    };
+    if field.repeated {
         format!("Vec<{ty}>")
-    } else {
+    } else if scalar.is_some() {
         ty
-    })
+    } else {
+        // prost-build's rule: box a singular message field whose type can
+        // reach the containing message, so the type has a finite size.
+        let ty = if graph.is_nested(&field.type_name, parent) {
+            format!("Box<{ty}>")
+        } else {
+            ty
+        };
+        if oneof {
+            ty
+        } else {
+            format!("Option<{ty}>")
+        }
+    }
 }
 
+/// Rust names the emitted code uses unqualified. A message or enum with one
+/// of these names would shadow it, so refuse to render rather than miscompile.
+const RESERVED_TYPE_NAMES: &[&str] = &[
+    "Box", "Default", "From", "Option", "Result", "TryFrom", "Vec",
+];
+
 pub fn protobuf(schema: &Schema) -> Result<String, String> {
+    for name in schema
+        .messages
+        .iter()
+        .map(|m| &m.name)
+        .chain(schema.enums.iter().map(|e| &e.name))
+    {
+        if RESERVED_TYPE_NAMES.contains(&type_name(name).as_str()) {
+            return Err(format!("type name {name} would shadow a Rust prelude name"));
+        }
+    }
+    let graph = MessageGraph::new(schema);
     let mut out = HEADER.to_owned();
     out.push_str("//! Native types matching the pinned PostgreSQL 17 protobuf schema.\n\n");
     out.push_str("/// An integer that is not a known protobuf enum value.\n");
@@ -80,60 +117,103 @@ pub fn protobuf(schema: &Schema) -> Result<String, String> {
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct UnknownEnumValue(pub i32);\n\n",
     );
     out.push_str("impl core::fmt::Display for UnknownEnumValue {\n    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n        write!(f, \"unknown enumeration value {}\", self.0)\n    }\n}\n\nimpl std::error::Error for UnknownEnumValue {}\n");
-    for message in schema
-        .messages
-        .iter()
-        .filter(|m| matches!(m.name.as_str(), "ScanResult" | "ScanToken"))
-    {
-        if !message.oneofs.is_empty() {
-            return Err(format!(
-                "oneof emission is not implemented yet: {}",
-                message.name
-            ));
-        }
-        out.push('\n');
-        out.push_str(SERDE);
-        out.push_str("#[derive(Clone, PartialEq, Debug, Default)]\n");
-        let name = type_name(&message.name);
-        writeln!(out, "pub struct {name} {{").unwrap();
-        for field in &message.fields {
-            let field_name = identifier(field.name.to_snake_case());
-            let ty = field_type(schema, field)?;
-            if let Some(json_name) = &field.json_name {
-                writeln!(out, "    /// Protobuf JSON name: `{json_name}`.").unwrap();
-            }
-            writeln!(out, "    pub {field_name}: {ty},").unwrap();
-        }
-        out.push_str("}\n");
-        let enum_fields: Vec<_> = message
-            .fields
-            .iter()
-            .filter_map(|f| enum_type(schema, f).map(|e| (f, e)))
-            .collect();
-        if !enum_fields.is_empty() {
-            writeln!(out, "\nimpl {name} {{").unwrap();
-            for (index, (field, enumeration)) in enum_fields.iter().enumerate() {
-                if field.repeated {
-                    return Err(format!(
-                        "repeated enum accessor emission is not implemented: {}",
-                        field.name
-                    ));
-                }
-                if index > 0 {
-                    out.push('\n');
-                }
-                let field_name = identifier(field.name.to_snake_case());
-                let setter = identifier(format!("set_{}", field.name.to_snake_case()));
-                let ty = type_name(&enumeration.name);
-                writeln!(out, "    /// Return the enum value, or its default for an unknown integer.\n    pub fn {field_name}(&self) -> {ty} {{\n        {ty}::try_from(self.{field_name}).unwrap_or_default()\n    }}\n\n    /// Set the integer field to a known enum value.\n    pub fn {setter}(&mut self, value: {ty}) {{\n        self.{field_name} = value as i32;\n    }}").unwrap();
-            }
-            out.push_str("}\n");
-        }
+    for message in &schema.messages {
+        render_message(&mut out, schema, &graph, message)?;
     }
     for enumeration in &schema.enums {
         render_enum(&mut out, enumeration);
     }
     Ok(out)
+}
+
+fn render_message(
+    out: &mut String,
+    schema: &Schema,
+    graph: &MessageGraph,
+    message: &Message,
+) -> Result<(), String> {
+    out.push('\n');
+    out.push_str(SERDE);
+    out.push_str("#[derive(Clone, PartialEq, Debug, Default)]\n");
+    let name = type_name(&message.name);
+    let module = identifier(message.name.to_snake_case());
+    if message.fields.is_empty() && message.oneofs.is_empty() {
+        writeln!(out, "pub struct {name} {{}}").unwrap();
+    } else {
+        writeln!(out, "pub struct {name} {{").unwrap();
+        // prost-build renders the plain fields first, then each oneof.
+        for field in &message.fields {
+            let field_name = identifier(field.name.to_snake_case());
+            let ty = field_type(schema, graph, &message.name, field, "", false);
+            if let Some(json_name) = &field.json_name {
+                writeln!(out, "    /// Protobuf JSON name: `{json_name}`.").unwrap();
+            }
+            writeln!(out, "    pub {field_name}: {ty},").unwrap();
+        }
+        for oneof in &message.oneofs {
+            let field_name = identifier(oneof.name.to_snake_case());
+            let ty = type_name(&oneof.name);
+            writeln!(out, "    pub {field_name}: Option<{module}::{ty}>,").unwrap();
+        }
+        out.push_str("}\n");
+    }
+    let enum_fields: Vec<_> = message
+        .fields
+        .iter()
+        .filter_map(|f| enum_type(schema, f).map(|e| (f, e)))
+        .collect();
+    if !enum_fields.is_empty() {
+        writeln!(out, "\nimpl {name} {{").unwrap();
+        for (index, (field, enumeration)) in enum_fields.iter().enumerate() {
+            if field.repeated {
+                return Err(format!(
+                    "repeated enum accessor emission is not implemented: {}",
+                    field.name
+                ));
+            }
+            if index > 0 {
+                out.push('\n');
+            }
+            let field_name = identifier(field.name.to_snake_case());
+            let setter = identifier(format!("set_{}", field.name.to_snake_case()));
+            let ty = type_name(&enumeration.name);
+            writeln!(out, "    /// Return the enum value, or its default for an unknown integer.\n    pub fn {field_name}(&self) -> {ty} {{\n        {ty}::try_from(self.{field_name}).unwrap_or_default()\n    }}\n\n    /// Set the integer field to a known enum value.\n    pub fn {setter}(&mut self, value: {ty}) {{\n        self.{field_name} = value as i32;\n    }}").unwrap();
+        }
+        out.push_str("}\n");
+    }
+    if !message.oneofs.is_empty() {
+        writeln!(
+            out,
+            "\n/// Nested message and enum types in `{}`.\npub mod {module} {{",
+            message.name
+        )
+        .unwrap();
+        for (index, oneof) in message.oneofs.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            if oneof.fields.iter().any(|f| enum_type(schema, f).is_some()) {
+                return Err(format!(
+                    "enum oneof member emission is not implemented: {}.{}",
+                    message.name, oneof.name
+                ));
+            }
+            write!(out, "    {SERDE}").unwrap();
+            out.push_str("    #[derive(Clone, PartialEq, Debug)]\n");
+            writeln!(out, "    pub enum {} {{", type_name(&oneof.name)).unwrap();
+            for field in &oneof.fields {
+                let variant = type_name(&field.name);
+                let ty = field_type(schema, graph, &message.name, field, "super::", true);
+                if let Some(json_name) = &field.json_name {
+                    writeln!(out, "        /// Protobuf JSON name: `{json_name}`.").unwrap();
+                }
+                writeln!(out, "        {variant}({ty}),").unwrap();
+            }
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n");
+    }
+    Ok(())
 }
 
 fn render_enum(out: &mut String, enumeration: &Enumeration) {
@@ -248,5 +328,103 @@ mod tests {
         assert_eq!(type_name("RTEKind"), "RteKind");
         assert_eq!(type_name("CTEMaterialize"), "CteMaterialize");
         assert_eq!(identifier("type".into()), "r#type");
+    }
+
+    fn pinned() -> String {
+        let schema = Schema::parse(include_str!(
+            "../../../third_party/libpg_query/pg_query.proto"
+        ))
+        .unwrap();
+        protobuf(&schema).unwrap()
+    }
+
+    /// The body of one generated item, from its opening line to the first
+    /// line that closes it at the same indentation.
+    fn item<'a>(out: &'a str, opening: &str) -> &'a str {
+        let start = out
+            .find(&format!("\n{opening}\n"))
+            .unwrap_or_else(|| panic!("missing {opening}"))
+            + 1;
+        let indent = &opening[..opening.len() - opening.trim_start().len()];
+        let close = format!("\n{indent}}}\n");
+        let end = out[start..].find(&close).unwrap() + start;
+        &out[start..end]
+    }
+
+    #[test]
+    fn renders_prost_field_shapes_for_known_messages() {
+        let out = pinned();
+        let a_expr = item(&out, "pub struct AExpr {");
+        assert!(
+            a_expr.contains("\n    pub lexpr: Option<Box<Node>>,"),
+            "{a_expr}"
+        );
+        assert!(a_expr.contains("\n    pub name: Vec<Node>,"), "{a_expr}");
+        assert!(a_expr.contains("\n    pub kind: i32,"), "{a_expr}");
+        let type_cast = item(&out, "pub struct TypeCast {");
+        assert!(
+            type_cast.contains("\n    pub type_name: Option<TypeName>,"),
+            "{type_cast}"
+        );
+        assert!(type_cast.contains("\n    pub arg: Option<Box<Node>>,"));
+        let alias = item(&out, "pub struct Alias {");
+        assert!(alias.contains("\n    pub aliasname: ::std::string::String,"));
+    }
+
+    #[test]
+    fn boxes_node_variants_exactly_where_prost_does() {
+        let out = pinned();
+        let node = item(&out, "    pub enum Node {");
+        // prost-build 0.13 boxes AExpr (it reaches Node), not Alias (only a
+        // repeated Node field, and repeated fields are not graph edges).
+        assert!(
+            node.contains("\n        AExpr(Box<super::AExpr>),"),
+            "{node}"
+        );
+        assert!(node.contains("\n        Alias(super::Alias),"), "{node}");
+        assert!(node.contains("\n        SqlvalueFunction(Box<super::SqlValueFunction>),"));
+        assert_eq!(node.matches("(Box<super::").count(), 139);
+        assert_eq!(node.matches("(super::").count(), 268 - 139);
+        let node_struct = item(&out, "pub struct Node {");
+        assert!(node_struct.contains("\n    pub node: Option<node::Node>,"));
+        let a_const = item(&out, "pub struct AConst {");
+        assert!(
+            a_const.ends_with("    pub location: i32,\n    pub val: Option<a_const::Val>,"),
+            "{a_const}"
+        );
+        assert!(item(&out, "    pub enum Val {").contains("\n        Sval(super::String),"));
+    }
+
+    #[test]
+    fn boxes_by_reachability_not_by_name() {
+        let schema = Schema::parse(
+            "syntax = \"proto3\"; package pg_query; \
+             message A { B b = 1; repeated A list = 2; A this = 3; } \
+             message B { A a = 1; } \
+             message C { A a = 1; repeated C cs = 2; oneof v { A va = 3; } } \
+             message D { repeated D ds = 1; }",
+        )
+        .unwrap();
+        let out = protobuf(&schema).unwrap();
+        let a = item(&out, "pub struct A {");
+        assert!(a.contains("\n    pub b: Option<Box<B>>,"), "{a}");
+        assert!(a.contains("\n    pub list: Vec<A>,"), "{a}");
+        assert!(a.contains("\n    pub this: Option<Box<A>>,"), "{a}");
+        assert!(item(&out, "pub struct B {").contains("\n    pub a: Option<Box<A>>,"));
+        assert!(item(&out, "pub struct C {").contains("\n    pub a: Option<A>,"));
+        assert!(item(&out, "    pub enum V {").contains("\n        Va(super::A),"));
+        assert!(item(&out, "pub struct D {").contains("\n    pub ds: Vec<D>,"));
+    }
+
+    #[test]
+    fn refuses_a_type_that_would_shadow_an_unqualified_name() {
+        let prefix = "syntax = \"proto3\"; package pg_query; ";
+        for body in ["message Vec { int32 x = 1; }", "enum Option { NONE = 0; }"] {
+            let schema = Schema::parse(&format!("{prefix}{body}")).unwrap();
+            assert!(protobuf(&schema).is_err(), "{body}");
+        }
+        let schema = Schema::parse(&format!("{prefix}message String {{ string s = 1; }}")).unwrap();
+        let out = protobuf(&schema).unwrap();
+        assert!(out.contains("\n    pub s: ::std::string::String,\n"));
     }
 }
