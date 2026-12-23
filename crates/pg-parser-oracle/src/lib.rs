@@ -123,9 +123,8 @@ const PARSE_STACK: usize = 256 * 1024 * 1024;
 ///
 /// Runs on its own thread with a 256 MiB stack, so callers need none.
 ///
-/// `pg_parser::parse` rejects every statement as Unsupported until the grammar
-/// is rebuilt (M2a-8), so input with a statement that the oracle accepts is a
-/// mismatch here; only statement-free input and rejected input match.
+/// `pg_parser::parse` rejects a statement outside the grammar built so far as
+/// Unsupported, so such input that the oracle accepts is a mismatch here.
 pub fn diff_parse(sql: &str) -> ParseDiff {
     on_parse_stack(
         || diff_parse_on_this_thread(sql),
@@ -816,13 +815,10 @@ mod tests {
         let d = diff_parse(sql);
         assert!(d.matched && d.oracle_ok && d.pure_ok, "{:?}", d.detail);
 
-        // A statement between comments is not built yet: Unsupported at its
-        // first token, never Ok and never a syntax error.
-        let result = pg_parser::parse("/* c */ SELECT 1 /* c */ , 2 -- d");
-        assert!(
-            matches!(result, Err(pg_parser::Error::Unsupported { offset: 8, .. })),
-            "{result:?}"
-        );
+        // Comments between the tokens of a statement are skipped too.
+        let sql = "/* c */ SELECT 1 /* c */ , 2 -- d";
+        let d = diff_parse(sql);
+        assert!(d.matched && d.oracle_ok && d.pure_ok, "{:?}", d.detail);
     }
 
     /// pg_query's tree for input with no statement: version 170004, zero
@@ -913,8 +909,9 @@ mod tests {
         }
     }
 
-    /// Until the grammar is rebuilt (M2a-8), a statement the oracle accepts is
-    /// rejected as Unsupported, and diff_parse reports that as a mismatch.
+    /// A statement the oracle accepts but the seed grammar (M2a-8) does not
+    /// cover is rejected as Unsupported at the first token it cannot handle
+    /// (here the string literal), and diff_parse reports that as a mismatch.
     /// deparse is Unsupported until M6, so diff_deparse fails on every input.
     #[test]
     fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
@@ -923,7 +920,7 @@ mod tests {
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 0, .. })),
+            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 17, .. })),
             "{pure:?}"
         );
         let d = diff_parse(sql);
@@ -939,7 +936,7 @@ mod tests {
     use pg_query::protobuf as theirs;
 
     /// pg_query's tree for `sql`, and pg-parser's equal tree built from it
-    /// (pg_parser::parse has no grammar until M2a-8).
+    /// by the converter (not by pg_parser::parse).
     fn trees(sql: &str) -> (ours::ParseResult, theirs::ParseResult) {
         let oracle = pg_query::parse(sql)
             .unwrap_or_else(|e| panic!("oracle rejected {sql:?}: {e}"))
@@ -1383,8 +1380,17 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            check_parse_block("SELECT 1; -- c\nSELECT 2;"),
+            check_parse_block("SELECT 'a'; -- c\nSELECT 'b';"),
             vec![Outcome::Unsupported, Outcome::Unsupported]
+        );
+        assert_eq!(
+            check_parse_block("SELECT 1; -- c\nSELECT a b;"),
+            vec![Outcome::Equal, Outcome::Equal]
+        );
+        // The oracle rejects, so no split: one unit, an agreed syntax error.
+        assert_eq!(
+            check_parse_block("SELECT 1; SELECT 1 1;"),
+            vec![Outcome::Equal]
         );
         assert_eq!(
             check_parse_block("-- only a comment\n;"),

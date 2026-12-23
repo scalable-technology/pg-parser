@@ -5,8 +5,9 @@
 //! against `libpg_query` via the workspace's dev-only `pg-parser-oracle` crate).
 //!
 //! [`parse`] returns [`ParseResult`] from [`protobuf`], the same types and
-//! values as `pg_query::protobuf`. Until the SQL grammar is built, any
-//! statement is rejected with [`Error::Unsupported`]; see [`parse`].
+//! values as `pg_query::protobuf`. The SQL grammar is being rebuilt one slice
+//! at a time; a statement outside what is built so far is rejected with
+//! [`Error::Unsupported`]; see [`parse`] and [`parser`].
 
 #![forbid(unsafe_code)]
 

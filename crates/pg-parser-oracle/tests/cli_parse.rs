@@ -15,13 +15,13 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A corpus of two files: two statements (unsupported today) and a lexer
-/// error that both parsers reject (equal).
+/// A corpus of two files: two statements outside the seed grammar
+/// (unsupported) and a lexer error that both parsers reject (equal).
 fn corpus(name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let sql = dir.join("sql");
     fs::create_dir_all(&sql).expect("create corpus dir");
-    fs::write(sql.join("two.sql"), "SELECT 1;\n-- c\nSELECT 2;\n").expect("write");
+    fs::write(sql.join("two.sql"), "SELECT 'a';\n-- c\nSELECT 'b';\n").expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");
     dir
 }
