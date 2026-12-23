@@ -91,10 +91,11 @@ crates/pg-parser/src/
 
 ## 3. Threat Model & Security Invariants
 
-**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that PostgreSQL 17 rejects; or a result (tokens, statements, tree) that differs from what PostgreSQL 17 produces for the same input. A caller such as everydb checks the tree we return, and Postgres executes its own; any difference is a security bug.
+**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that the reference rejects; or a result (tokens, statements, tree) that differs from what the reference produces for the same input. A caller such as everydb checks the tree we return, and Postgres executes its own; any difference is a security bug.
+**Reference:** PostgreSQL 17 exactly as libpg_query 17-6.1.0 builds it (pg_query 6.1.1, PostgreSQL 17.4), with its whole vendored patch set in third_party/libpg_query/patches. Patches 01, 04 and 09 change which SQL is accepted. Where the reference and stock PostgreSQL 17 differ, pg-parser follows the reference, with no exception buckets.
 **Out of scope:** the build machine, the toolchain and the crate's dependencies. Whoever controls them already controls the binary.
 
-(Approved by Ty, 2026-12-23. Every builder and reviewer brief copies these two lines word for word.)
+(Approved by Ty, 2026-12-23; the Reference line was added by his ruling the same day, after the M2b review found that libpg_query's patch 04 accepts `SELECT U&'x' /* c */ UESCAPE`, which stock PostgreSQL 17 likely rejects. Every builder and reviewer brief copies these three lines word for word.)
 
 ### Invariants
 
