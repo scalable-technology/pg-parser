@@ -3,6 +3,7 @@
 use crate::ast::{Expr, Literal, ParseResult, RawStmt, SelectStmt, SelectTarget, Statement};
 use crate::error::{Error, Result, Span};
 use crate::lexer::{tokenize, Token, TokenKind};
+use crate::protobuf::Token as PgToken;
 use crate::PG_VERSION_NUM;
 
 /// Configuration options for [`parse_with_options`].
@@ -99,16 +100,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn eat_kw(&mut self, kw: &str) -> bool {
-        if let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::Keyword(_))
-                && tok.text(self.sql).eq_ignore_ascii_case(kw)
-            {
-                self.pos += 1;
-                return true;
-            }
+    /// Consume the next token if it is the keyword with protobuf id `kw`.
+    ///
+    /// Matches by token id only. A quoted identifier is never a keyword.
+    fn eat_kw(&mut self, kw: PgToken) -> bool {
+        if self
+            .peek()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword { token, .. } if token == kw))
+        {
+            self.pos += 1;
+            true
+        } else {
+            false
         }
-        false
     }
 
     fn enter(&mut self) -> Result<()> {
@@ -128,7 +132,7 @@ impl<'a> Parser<'a> {
 
     fn parse_statement(&mut self) -> Result<Statement> {
         self.enter()?;
-        let res = if self.eat_kw("select") {
+        let res = if self.eat_kw(PgToken::Select) {
             self.parse_select().map(Statement::Select)
         } else {
             Err(Error::Unsupported {
@@ -147,7 +151,7 @@ impl<'a> Parser<'a> {
         let mut target_list = Vec::new();
         loop {
             let expr = self.parse_atom()?;
-            let alias = if self.eat_kw("as") {
+            let alias = if self.eat_kw(PgToken::As) {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -205,15 +209,24 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(Expr::Param(n))
             }
-            TokenKind::Keyword(_) if text.eq_ignore_ascii_case("null") => {
+            TokenKind::Keyword {
+                token: PgToken::NullP,
+                ..
+            } => {
                 self.pos += 1;
                 Ok(Expr::Literal(Literal::Null))
             }
-            TokenKind::Keyword(_) if text.eq_ignore_ascii_case("true") => {
+            TokenKind::Keyword {
+                token: PgToken::TrueP,
+                ..
+            } => {
                 self.pos += 1;
                 Ok(Expr::Literal(Literal::Bool(true)))
             }
-            TokenKind::Keyword(_) if text.eq_ignore_ascii_case("false") => {
+            TokenKind::Keyword {
+                token: PgToken::FalseP,
+                ..
+            } => {
                 self.pos += 1;
                 Ok(Expr::Literal(Literal::Bool(false)))
             }
@@ -243,5 +256,42 @@ mod tests {
         let res = parse("SELECT 1 AS one, 'hi', NULL, $1").unwrap();
         assert_eq!(res.version, PG_VERSION_NUM);
         assert_eq!(res.stmts.len(), 1);
+    }
+
+    #[test]
+    fn eat_kw_matches_token_id_not_text() {
+        let sql = "SeLeCt \"as\" As";
+        let tokens = tokenize(sql).unwrap();
+        let mut parser = Parser {
+            sql,
+            tokens: &tokens,
+            pos: 0,
+            depth: 0,
+            max_depth: 8,
+        };
+        assert!(!parser.eat_kw(PgToken::As));
+        assert!(parser.eat_kw(PgToken::Select));
+        // A quoted identifier is never a keyword, whatever its text.
+        assert!(!parser.eat_kw(PgToken::As));
+        assert_eq!(parser.parse_ident().unwrap(), "\"as\"");
+        assert!(!parser.eat_kw(PgToken::Select));
+        assert!(parser.eat_kw(PgToken::As));
+        assert!(parser.at_eof());
+        assert!(!parser.eat_kw(PgToken::As));
+    }
+
+    #[test]
+    fn keyword_literals_match_by_token_id() {
+        let res = parse("select null, TRUE, False").unwrap();
+        let Statement::Select(select) = &res.stmts[0].stmt;
+        let exprs: Vec<_> = select.target_list.iter().map(|t| &t.expr).collect();
+        assert_eq!(
+            exprs,
+            [
+                &Expr::Literal(Literal::Null),
+                &Expr::Literal(Literal::Bool(true)),
+                &Expr::Literal(Literal::Bool(false)),
+            ]
+        );
     }
 }
