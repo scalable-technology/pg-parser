@@ -107,6 +107,24 @@ fn unreadable_or_malformed_baseline_exits_1() {
     }
 }
 
+/// 300 nested parens: the oracle accepts a shallow tree, pg-parser stops at
+/// its depth bound, and the unit lands in `depth`, which does not fail the run.
+#[test]
+fn deep_parens_are_the_depth_bucket() {
+    let dir = scratch_dir("depth");
+    let deep = format!("SELECT {}1{};\n", "(".repeat(300), ")".repeat(300));
+    fs::write(dir.join("deep.sql"), deep).expect("write");
+    let out = run(&[], &[&dir]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains(
+            "oracle[parse]: equal=0 unsupported=0 mismatch=0 fail-open=0 depth=1 oracle-error=0 (1 units, 1 files, 0 skipped records)"
+        ),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
 /// The committed baseline matches the committed corpus (CI runs the same).
 #[test]
 fn committed_baseline_matches_corpus() {

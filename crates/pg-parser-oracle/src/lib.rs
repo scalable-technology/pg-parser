@@ -184,13 +184,14 @@ pub enum Outcome {
     /// not built yet. Never a pass, even when the oracle also rejects.
     Unsupported,
     /// Both accept with different trees, or the oracle accepts and pg-parser
-    /// rejects with a syntax or lexer error (or RecursionLimit on a tree that
-    /// is not deep).
+    /// rejects with a syntax or lexer error (or RecursionLimit on input that
+    /// is not deep: neither its tree nor its bracket nesting).
     Mismatch(String),
     /// The oracle rejects and pg-parser accepts. The worst bucket.
     FailOpen(String),
     /// pg-parser hit its depth bound ([`pg_parser::Error::RecursionLimit`]),
-    /// and the oracle's tree is deeper than that bound, or the oracle rejects.
+    /// and the oracle rejects, or its tree or the input's bracket nesting is
+    /// deeper than that bound.
     Depth,
     /// The oracle failed without a PostgreSQL verdict (for example a protobuf
     /// decode error). A failure, so it is investigated, never binned.
@@ -208,22 +209,27 @@ impl Outcome {
     }
 }
 
-/// Sort one unit into a bucket from the two parsers' results. Pure: it parses
-/// nothing, so a test can feed it fabricated results.
+/// Sort one unit into a bucket from the two parsers' results for `unit`, the
+/// SQL text both parsed. It parses nothing, so a test can feed it fabricated
+/// results; it scans `unit` only for rule 3.
 ///
 /// The order of the checks decides the overlaps:
 /// 1. An oracle error that is not a PostgreSQL rejection is `OracleError`,
 ///    whatever pg-parser did, so it is never hidden in `Unsupported`.
 /// 2. pg-parser `Unsupported` is `Unsupported`, whatever the oracle did.
-/// 3. pg-parser `RecursionLimit` is `Depth` if the oracle rejects or its tree
-///    nests more [`Node`](pg_query::protobuf::Node)s than the default
-///    [`pg_parser::ParserOptions::max_depth`]; on a shallower tree it is a
-///    `Mismatch` (the bound fired on valid SQL it should have parsed).
+/// 3. pg-parser `RecursionLimit` is `Depth` if the oracle rejects, or its
+///    tree nests more [`Node`](pg_query::protobuf::Node)s than the default
+///    [`pg_parser::ParserOptions::max_depth`], or `unit`'s brackets nest
+///    deeper than it ([`bracket_depth`]: parentheses make no `Node`, so
+///    `SELECT ((...(1)...))` is a shallow tree that pg-parser must still
+///    descend into). Otherwise it is a `Mismatch` (the bound fired on valid
+///    SQL it should have parsed).
 /// 4. Then accept/reject parity and, if both accept, [`compare_trees`].
 ///
 /// A deep tree needs a big stack (the comparison recurses); call this on a
 /// thread like [`check_parse_block`]'s.
 pub fn classify(
+    unit: &str,
     oracle: &Result<pg_query::protobuf::ParseResult, pg_query::Error>,
     pure: &pg_parser::Result<pg_parser::protobuf::ParseResult>,
 ) -> Outcome {
@@ -238,12 +244,19 @@ pub fn classify(
         (Err(_), Err(E::RecursionLimit { .. })) => Outcome::Depth,
         (Ok(tree), Err(pe @ E::RecursionLimit { .. })) => {
             let max = pg_parser::ParserOptions::default().max_depth;
-            match node_depth(tree) {
-                Ok(depth) if depth > max => Outcome::Depth,
-                Ok(depth) => Outcome::Mismatch(format!(
-                    "oracle accepted a tree {depth} Nodes deep (bound {max}), pg_parser rejected: {pe}"
+            let depth = match node_depth(tree) {
+                Ok(depth) => depth,
+                Err(e) => return Outcome::OracleError(format!("oracle tree depth: {e}")),
+            };
+            if depth > max {
+                return Outcome::Depth;
+            }
+            match bracket_depth(unit) {
+                Ok(brackets) if brackets > max => Outcome::Depth,
+                Ok(brackets) => Outcome::Mismatch(format!(
+                    "oracle accepted a tree {depth} Nodes deep with brackets nested {brackets} deep (bound {max}), pg_parser rejected: {pe}"
                 )),
-                Err(e) => Outcome::OracleError(format!("oracle tree depth: {e}")),
+                Err(e) => Outcome::OracleError(format!("oracle bracket depth: {e}")),
             }
         }
         (Err(_), Err(_)) => Outcome::Equal,
@@ -283,7 +296,7 @@ fn check_parse_block_on_this_thread(block: &str) -> Vec<Outcome> {
         .map(|unit| {
             let oracle = pg_query::parse(unit).map(|r| r.protobuf);
             let pure = pg_parser::parse(unit);
-            classify(&oracle, &pure)
+            classify(unit, &oracle, &pure)
         })
         .collect()
 }
@@ -331,6 +344,30 @@ pub fn node_depth(tree: &pg_query::protobuf::ParseResult) -> Result<usize, Strin
             }
             Value::Array(items) => work.extend(items.iter().map(|v| (v, depth))),
             _ => {}
+        }
+    }
+    Ok(deepest)
+}
+
+/// The deepest nesting of `(` `)` `[` `]` in `sql`, from the oracle's own
+/// tokens (`pg_query::scan`), so brackets inside strings, quoted names and
+/// comments never count. A close bracket with none open does not take the
+/// count below zero. Iterative, so deep input never grows the stack.
+pub fn bracket_depth(sql: &str) -> Result<usize, String> {
+    use pg_query::protobuf::Token;
+    let scanned = pg_query::scan(sql).map_err(|e| e.to_string())?;
+    let (open, close) = (
+        [Token::Ascii40 as i32, Token::Ascii91 as i32],
+        [Token::Ascii41 as i32, Token::Ascii93 as i32],
+    );
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    for token in &scanned.tokens {
+        if open.contains(&token.token) {
+            depth += 1;
+            deepest = deepest.max(depth);
+        } else if close.contains(&token.token) {
+            depth = depth.saturating_sub(1);
         }
     }
     Ok(deepest)
@@ -1265,26 +1302,29 @@ mod tests {
     #[test]
     fn classify_equal_trees_is_equal() {
         let (pure, oracle) = trees("SELECT a FROM t WHERE b = 1");
-        assert_eq!(classify(&Ok(oracle), &Ok(pure)), Outcome::Equal);
+        assert_eq!(classify("", &Ok(oracle), &Ok(pure)), Outcome::Equal);
     }
 
     #[test]
     fn classify_agreed_rejection_is_equal() {
-        assert_eq!(classify(&pg_rejects(), &syntax()), Outcome::Equal);
+        assert_eq!(classify("", &pg_rejects(), &syntax()), Outcome::Equal);
         let unterminated = Err(pg_parser::Error::Unterminated {
             kind: "quoted string",
             offset: 0,
         });
-        assert_eq!(classify(&pg_rejects(), &unterminated), Outcome::Equal);
+        assert_eq!(classify("", &pg_rejects(), &unterminated), Outcome::Equal);
     }
 
     #[test]
     fn classify_unsupported_whatever_the_oracle_did() {
         let (_, oracle) = trees("SELECT 1");
-        assert_eq!(classify(&Ok(oracle), &unsupported()), Outcome::Unsupported);
+        assert_eq!(
+            classify("", &Ok(oracle), &unsupported()),
+            Outcome::Unsupported
+        );
         // Not a pass of a negative: a rejection by both is still Unsupported.
         assert_eq!(
-            classify(&pg_rejects(), &unsupported()),
+            classify("", &pg_rejects(), &unsupported()),
             Outcome::Unsupported
         );
         assert!(!Outcome::Unsupported.is_failure());
@@ -1294,7 +1334,7 @@ mod tests {
     fn classify_different_trees_is_a_mismatch() {
         let (mut pure, oracle) = trees("SELECT 1 + 2");
         assert_eq!(swap_operands_ours(&mut pure), 1);
-        let got = classify(&Ok(oracle), &Ok(pure));
+        let got = classify("", &Ok(oracle), &Ok(pure));
         assert!(
             matches!(&got, Outcome::Mismatch(d) if d.contains("AExpr.lexpr")),
             "{got:?}"
@@ -1305,7 +1345,7 @@ mod tests {
     #[test]
     fn classify_oracle_accepts_pure_syntax_error_is_a_mismatch() {
         let (_, oracle) = trees("SELECT 1");
-        let got = classify(&Ok(oracle), &syntax());
+        let got = classify("", &Ok(oracle), &syntax());
         assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
         assert!(got.is_failure());
     }
@@ -1313,7 +1353,7 @@ mod tests {
     #[test]
     fn classify_oracle_rejects_pure_accepts_is_fail_open() {
         let (pure, _) = trees("SELECT 1");
-        let got = classify(&pg_rejects(), &Ok(pure));
+        let got = classify("", &pg_rejects(), &Ok(pure));
         assert!(matches!(got, Outcome::FailOpen(_)), "{got:?}");
         assert!(got.is_failure());
         // An empty tree accepted against a rejection is fail-open too.
@@ -1322,7 +1362,7 @@ mod tests {
             stmts: vec![],
         });
         assert!(matches!(
-            classify(&pg_rejects(), &empty),
+            classify("", &pg_rejects(), &empty),
             Outcome::FailOpen(_)
         ));
     }
@@ -1331,7 +1371,7 @@ mod tests {
     fn classify_oracle_decode_error_is_an_oracle_error() {
         let (pure, _) = trees("SELECT 1");
         for p in [Ok(pure), unsupported(), syntax(), recursion_limit()] {
-            let got = classify(&decode_error(), &p);
+            let got = classify("", &decode_error(), &p);
             assert!(
                 matches!(&got, Outcome::OracleError(d) if d.contains("Error decoding result")),
                 "{p:?}: {got:?}"
@@ -1340,31 +1380,115 @@ mod tests {
         }
     }
 
-    /// RecursionLimit is Depth only on a tree deeper than the bound; on a
-    /// shallow tree the bound fired on SQL it should have parsed.
+    /// RecursionLimit is Depth on a tree deeper than the bound; on a shallow
+    /// tree of shallow input the bound fired on SQL it should have parsed.
     #[test]
     fn classify_recursion_limit_is_depth_only_on_a_deep_tree() {
         let max = pg_parser::ParserOptions::default().max_depth;
         on_big_stack(move || {
-            let deep = oracle_tree(&chained_plus(max + 10));
+            let sql = chained_plus(max + 10);
+            let deep = oracle_tree(&sql);
             assert!(node_depth(&deep).expect("depth") > max);
-            assert_eq!(classify(&Ok(deep), &recursion_limit()), Outcome::Depth);
+            assert_eq!(bracket_depth(&sql), Ok(0));
+            assert_eq!(
+                classify(&sql, &Ok(deep), &recursion_limit()),
+                Outcome::Depth
+            );
 
-            let shallow = oracle_tree("SELECT 1 + 1");
-            let got = classify(&Ok(shallow), &recursion_limit());
+            let sql = "SELECT 1 + 1";
+            let got = classify(sql, &Ok(oracle_tree(sql)), &recursion_limit());
             assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
 
             // A tree exactly at the bound is not deeper than it: n terms
             // nest n + 2 Nodes.
-            let at_bound = oracle_tree(&chained_plus(max - 2));
+            let sql = chained_plus(max - 2);
+            let at_bound = oracle_tree(&sql);
             assert_eq!(node_depth(&at_bound), Ok(max));
-            let got = classify(&Ok(at_bound), &recursion_limit());
+            let got = classify(&sql, &Ok(at_bound), &recursion_limit());
             assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
-            let over = oracle_tree(&chained_plus(max - 1));
-            assert_eq!(classify(&Ok(over), &recursion_limit()), Outcome::Depth);
+            let sql = chained_plus(max - 1);
+            let over = oracle_tree(&sql);
+            assert_eq!(
+                classify(&sql, &Ok(over), &recursion_limit()),
+                Outcome::Depth
+            );
         });
-        assert_eq!(classify(&pg_rejects(), &recursion_limit()), Outcome::Depth);
+        assert_eq!(
+            classify("SELECT FROM;", &pg_rejects(), &recursion_limit()),
+            Outcome::Depth
+        );
         assert!(!Outcome::Depth.is_failure());
+    }
+
+    fn nested_parens(depth: usize) -> String {
+        format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth))
+    }
+
+    /// Parentheses make no Node, so a tree can be shallow while its input
+    /// nests deeper than the bound: RecursionLimit there is Depth. Input
+    /// nested no deeper than the bound is a Mismatch.
+    #[test]
+    fn classify_recursion_limit_is_depth_on_deep_brackets() {
+        let max = pg_parser::ParserOptions::default().max_depth;
+        on_big_stack(move || {
+            // (a) 300 nested parens: a 3-Node tree, 300 brackets deep.
+            let sql = nested_parens(300);
+            let tree = oracle_tree(&sql);
+            assert_eq!(node_depth(&tree), Ok(3));
+            assert_eq!(bracket_depth(&sql), Ok(300));
+            assert_eq!(
+                classify(&sql, &Ok(tree.clone()), &recursion_limit()),
+                Outcome::Depth
+            );
+            // pg_parser's own result for that input is RecursionLimit.
+            let pure = pg_parser::parse(&sql);
+            assert!(
+                matches!(pure, Err(pg_parser::Error::RecursionLimit { .. })),
+                "{pure:?}"
+            );
+            assert_eq!(classify(&sql, &Ok(tree), &pure), Outcome::Depth);
+
+            // Exactly at the bound is not past it.
+            let sql = nested_parens(max);
+            let tree = oracle_tree(&sql);
+            assert_eq!(bracket_depth(&sql), Ok(max));
+            let got = classify(&sql, &Ok(tree), &recursion_limit());
+            assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
+            let sql = nested_parens(max + 1);
+            let tree = oracle_tree(&sql);
+            assert_eq!(
+                classify(&sql, &Ok(tree), &recursion_limit()),
+                Outcome::Depth
+            );
+        });
+        // (b) shallow input: the bound fired on SQL it should have parsed.
+        let sql = "SELECT ((1)), [2]";
+        let got = classify(sql, &Ok(oracle_tree("SELECT ((1))")), &recursion_limit());
+        assert!(
+            matches!(&got, Outcome::Mismatch(d) if d.contains("brackets nested 2 deep")),
+            "{got:?}"
+        );
+    }
+
+    /// Bracket nesting comes from the oracle's own tokens: `(` `)` `[` `]`
+    /// only, never inside a string, a quoted name or a comment.
+    #[test]
+    fn bracket_depth_counts_parens_and_brackets_from_the_oracle_scan() {
+        assert_eq!(bracket_depth(""), Ok(0));
+        assert_eq!(bracket_depth("SELECT 1"), Ok(0));
+        assert_eq!(bracket_depth("SELECT ((1)), (2)"), Ok(2));
+        assert_eq!(bracket_depth("SELECT a[(1)][2]"), Ok(2));
+        assert_eq!(bracket_depth("SELECT ([[ ]])"), Ok(3));
+        assert_eq!(
+            bracket_depth("SELECT '((', \"((\", $$((]$$ /* (( */ -- ((\n"),
+            Ok(0)
+        );
+        // A stray close never takes the count below zero.
+        assert_eq!(bracket_depth(")) (("), Ok(2));
+        // Input the oracle cannot scan is an error, never a guess.
+        assert!(bracket_depth("SELECT 'x").is_err());
+        // Deep input is counted without recursion.
+        assert_eq!(bracket_depth(&"(".repeat(100_000)), Ok(100_000));
     }
 
     fn chained_plus(terms: usize) -> String {

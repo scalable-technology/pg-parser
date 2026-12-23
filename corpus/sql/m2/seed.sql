@@ -1,5 +1,6 @@
 -- M2a-8 seed grammar: SELECT of small decimal integers and bare names,
--- AS and bare aliases, multiple statements. Every unit must be equal.
+-- AS and bare aliases, multiple statements; M2a-9 adds parentheses.
+-- Every unit must be equal.
 SELECT 1;
 SELECT 0;
 select 7;
@@ -36,5 +37,13 @@ SELECT abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk;
 SELECT ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJK AS abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk;
 SELECT 1 abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk;
 	SELECT	1	AS	tab	;
+-- M2a-9: parenthesized expressions (no Node of their own).
+SELECT (1);
+SELECT ((1)) AS x, (a);
+SELECT (a) b, ( ( 7 ) ) AS c;
+SELECT (2147483647) AS max_int, (007), ((Abc)) Def;
+SELECT ( /* inside */ 1 -- line
+  ), (((((((((((x)))))))))));
+SELECT(1),(a)b;
 SELECT 1; SELECT 2; SELECT a AS b;
 SELECT 3
