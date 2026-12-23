@@ -251,6 +251,15 @@ mod tests {
                 &["SELECT 1", " SELECT 3"],
             ),
             ("SELECT 1;;  ; SELECT 2", &["SELECT 1", " SELECT 2"]),
+            // N'...' scans as the NCHAR keyword plus SCONST, so it counts as a
+            // statement; a quoted "N" is an identifier and has no keyword.
+            ("N'example'", &["N'example'"]),
+            (
+                "SELECT 1; n'x'; SELECT 2",
+                &["SELECT 1", " n'x'", " SELECT 2"],
+            ),
+            ("SELECT N'a'; SELECT 1", &["SELECT N'a'", " SELECT 1"]),
+            ("\"N\"'x'; SELECT 1", &[" SELECT 1"]),
             ("SELECT 1); SELECT 2; SELECT 3", &[]),
             (
                 "SELECT (1; 2); SELECT 3",

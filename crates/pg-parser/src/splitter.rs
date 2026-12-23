@@ -28,7 +28,9 @@ pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
 
     for token in tokens {
         match token.kind {
-            TokenKind::Keyword(_) => keyword_before_terminator = true,
+            // NCHAR is a kwlist.h token even when scan.l synthesizes it from
+            // the `N` of N'...', so the C splitter counts it as a keyword.
+            TokenKind::Keyword(_) | TokenKind::NationalChar => keyword_before_terminator = true,
             // libpg_query uses size_t: preserve wrapping in both directions.
             TokenKind::LParen => open_parens = open_parens.wrapping_add(1),
             TokenKind::RParen => open_parens = open_parens.wrapping_sub(1),
