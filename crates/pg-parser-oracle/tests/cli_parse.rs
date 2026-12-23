@@ -21,7 +21,11 @@ fn corpus(name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let sql = dir.join("sql");
     fs::create_dir_all(&sql).expect("create corpus dir");
-    fs::write(sql.join("two.sql"), "SELECT 'a';\n-- c\nSELECT 'b';\n").expect("write");
+    fs::write(
+        sql.join("two.sql"),
+        "SELECT 'a'::text;\n-- c\nSELECT 'b'::text;\n",
+    )
+    .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");
     dir
 }

@@ -7,7 +7,7 @@
 //! `pg_parser::scan` cuts out, and the token's kind must agree with the
 //! value (`ICONST` for an integer, `FCONST` for a float, and so on).
 //!
-//! `pg_parser::values` is private until the parser uses it (M2b-13), so this
+//! `pg_parser::values` is private (only its parser and lexer use it), so this
 //! test compiles the same source file as its own module. `crate::error` in
 //! that file resolves to `pg_parser::error` through the `use` below.
 

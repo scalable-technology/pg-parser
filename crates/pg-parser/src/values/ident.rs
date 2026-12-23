@@ -36,6 +36,15 @@ pub fn ident(text: &str) -> String {
 /// (`""`) is a syntax error, as in `scan.l`. Text that is not one whole
 /// delimited identifier is also an error, never a panic.
 pub fn quoted_ident(text: &str, offset: usize) -> Result<String> {
+    let mut name = delimited_body(text, offset)?;
+    truncate_identifier(&mut name);
+    Ok(name)
+}
+
+/// scan.l `<xd>` for one `"..."` token: the body with `""` undoubled, not
+/// yet truncated. A zero-length body is a syntax error. `U&"..."` uses this
+/// too (`values::unicode`), and truncates only after its escapes are decoded.
+pub(crate) fn delimited_body(text: &str, offset: usize) -> Result<String> {
     let malformed = || Error::Syntax {
         message: "invalid delimited identifier token".into(),
         offset,
@@ -59,13 +68,12 @@ pub fn quoted_ident(text: &str, offset: usize) -> Result<String> {
             offset,
         });
     }
-    truncate_identifier(&mut name);
     Ok(name)
 }
 
 /// scansup.c `truncate_identifier`: keep the longest prefix of at most
 /// `NAMEDATALEN - 1` bytes that ends on a character boundary (`pg_mbcliplen`).
-fn truncate_identifier(name: &mut String) {
+pub(crate) fn truncate_identifier(name: &mut String) {
     if name.len() < NAMEDATALEN {
         return;
     }

@@ -13,6 +13,7 @@
 use crate::error::{Error, Result, Span};
 use crate::keywords::lookup_keyword;
 use crate::protobuf::{KeywordKind, ScanResult, ScanToken, Token as PgToken};
+use crate::values::numbers;
 
 /// Token category used by the SQL parser's internal lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +107,8 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
                 TokenKind::NationalChar => PgToken::Nchar as i32,
                 TokenKind::Dollar => PgToken::Ascii36 as i32,
                 TokenKind::IntegerLiteral => {
-                    if integer_fits_i32(text) {
+                    // process_integer_literal: ICONST if it fits int32.
+                    if numbers::integer(text).is_some() {
                         PgToken::Iconst as i32
                     } else {
                         PgToken::Fconst as i32
@@ -186,6 +188,15 @@ fn param_number(digits: &[u8]) -> i32 {
 /// Tokenize SQL for the parser, skipping whitespace and comments.
 pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
     lex(sql, false)
+}
+
+/// Tokenize SQL for the parser, skipping whitespace but keeping comments.
+///
+/// libpg_query's patch 04 makes comments `core_yylex` tokens, so
+/// `base_yylex`'s one-token peek sees them: the parser runs the lookahead
+/// filter ([`crate::lookahead`]) on this stream and drops comments after.
+pub(crate) fn tokenize_with_comments(sql: &str) -> Result<Vec<Token>> {
+    lex(sql, true)
 }
 
 fn source_text(sql: &str, start: usize, end: usize) -> Result<&str> {
@@ -516,26 +527,6 @@ fn digit_value(b: u8) -> Option<u32> {
         b'A'..=b'F' => Some(u32::from(b - b'A') + 10),
         _ => None,
     }
-}
-
-fn integer_fits_i32(text: &str) -> bool {
-    let (base, skip) = match text.as_bytes().get(..2) {
-        Some([b'0', b'x' | b'X']) => (16, 2),
-        Some([b'0', b'o' | b'O']) => (8, 2),
-        Some([b'0', b'b' | b'B']) => (2, 2),
-        _ => (10, 0),
-    };
-    text.bytes()
-        .skip(skip)
-        .filter(|b| *b != b'_')
-        .try_fold(0i32, |n, b| {
-            let digit = digit_value(b)?;
-            if digit >= base as u32 {
-                return None;
-            }
-            n.checked_mul(base)?.checked_add(digit as i32)
-        })
-        .is_some()
 }
 
 // decinteger, or the (_?digit)+ portion of a based integer. An underscore

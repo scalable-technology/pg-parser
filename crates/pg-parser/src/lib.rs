@@ -27,13 +27,11 @@ pub mod error;
 mod input;
 pub mod keywords;
 pub mod lexer;
-#[cfg_attr(not(test), allow(dead_code))] // wired into parse() by M2b-13
 mod lookahead;
 pub mod parser;
 pub mod plpgsql;
 pub mod protobuf;
 pub mod splitter;
-#[cfg_attr(not(test), allow(dead_code))] // Unused until the parser wires it in (M2b-13).
 mod values;
 
 pub use deparse::deparse;
