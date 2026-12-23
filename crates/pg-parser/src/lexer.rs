@@ -46,6 +46,7 @@ pub enum TokenKind {
     Semicolon, // ;
     Dot,       // .
     Colon,     // :
+    Backslash, // \
     SqlComment,
     CComment,
 }
@@ -156,6 +157,7 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
                 TokenKind::Semicolon => PgToken::Ascii59,
                 TokenKind::Dot => PgToken::Ascii46,
                 TokenKind::Colon => PgToken::Ascii58,
+                TokenKind::Backslash => PgToken::Ascii92,
                 TokenKind::SqlComment => PgToken::SqlComment,
                 TokenKind::CComment => PgToken::CComment,
             };
@@ -392,7 +394,6 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
                 (b':', b':') => Some(TokenKind::Typecast),
                 (b'.', b'.') => Some(TokenKind::DotDot),
                 (b':', b'=') => Some(TokenKind::ColonEq),
-                (b'=', b'>') => Some(TokenKind::EqualsGt),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -415,6 +416,8 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             b';' => Some(TokenKind::Semicolon),
             b'.' => Some(TokenKind::Dot),
             b':' => Some(TokenKind::Colon),
+            // scan.l's {other} rule returns this byte as ASCII_92.
+            b'\\' => Some(TokenKind::Backslash),
             _ => None,
         };
         if let Some(kind) = single {
@@ -429,6 +432,8 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
         // PostgreSQL operator characters (~!@#^&|`?+-*/%<>=)
         if is_op_char(b) {
             let start = i;
+            let mut non_sql = false;
+            let mut end = start + 1;
             while i < len && bytes.get(i).is_some_and(|b| is_op_char(*b)) {
                 // Stop before a comment start (-- or /*) embedded in an operator run.
                 if (bytes.get(i) == Some(&b'-') && i + 1 < len && bytes.get(i + 1) == Some(&b'-'))
@@ -438,12 +443,43 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
                 {
                     break;
                 }
+                if let Some(&c) = bytes.get(i) {
+                    // scan.l permits trailing signs only with one of these
+                    // non-SQL operator characters in the retained run.
+                    non_sql |= matches!(
+                        c,
+                        b'~' | b'!' | b'@' | b'#' | b'^' | b'&' | b'|' | b'`' | b'?' | b'%'
+                    );
+                    if !matches!(c, b'+' | b'-') {
+                        end = i + 1;
+                    }
+                }
                 i += 1;
             }
+            if non_sql {
+                end = i;
+            }
+            // NAMEDATALEN is 64 in PG17. Check after comment truncation and
+            // trailing-sign removal, just as scan.l's {operator} action does.
+            if end - start >= 64 {
+                return Err(lexical_error(start, "operator too long"));
+            }
             tokens.push(Token {
-                kind: TokenKind::Operator,
-                span: Span::new(start, i),
+                kind: if source_text(sql, start, end)? == "=>" {
+                    TokenKind::EqualsGt
+                } else {
+                    TokenKind::Operator
+                },
+                span: Span::new(start, end),
             });
+            // yyless would rescan this sign-only suffix once per token. Emit
+            // it directly so a long alternating +/- run stays linear in size.
+            for offset in end..i {
+                tokens.push(Token {
+                    kind: TokenKind::Operator,
+                    span: Span::new(offset, offset + 1),
+                });
+            }
             continue;
         }
 
@@ -826,6 +862,102 @@ fn is_op_char(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_scan_tokens_match_pg17() {
+        // Expected spans and token values come from pg_query 6.1.1 dump-scan.
+        let cases: &[(&str, &[(i32, i32, PgToken)])] = &[
+            (
+                "a+-b",
+                &[
+                    (0, 1, PgToken::Ident),
+                    (1, 2, PgToken::Ascii43),
+                    (2, 3, PgToken::Ascii45),
+                    (3, 4, PgToken::Ident),
+                ],
+            ),
+            ("!=-1", &[(0, 3, PgToken::Op), (3, 4, PgToken::Iconst)]),
+            (
+                "<>-1",
+                &[
+                    (0, 2, PgToken::NotEquals),
+                    (2, 3, PgToken::Ascii45),
+                    (3, 4, PgToken::Iconst),
+                ],
+            ),
+            ("=>>", &[(0, 3, PgToken::Op)]),
+            (
+                "=>+",
+                &[(0, 2, PgToken::EqualsGreater), (2, 3, PgToken::Ascii43)],
+            ),
+            (
+                "=>/*c*/x",
+                &[
+                    (0, 2, PgToken::EqualsGreater),
+                    (2, 7, PgToken::CComment),
+                    (7, 8, PgToken::Ident),
+                ],
+            ),
+            ("@--x", &[(0, 1, PgToken::Op), (1, 4, PgToken::SqlComment)]),
+            (
+                "a*/b",
+                &[
+                    (0, 1, PgToken::Ident),
+                    (1, 3, PgToken::Op),
+                    (3, 4, PgToken::Ident),
+                ],
+            ),
+            ("\\", &[(0, 1, PgToken::Ascii92)]),
+        ];
+        for &(sql, expected) in cases {
+            let result = scan(sql).expect("oracle accepts operator case");
+            assert_eq!(result.version, 170004);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(start, end, token)| ScanToken {
+                    start,
+                    end,
+                    token: token as i32,
+                    keyword_kind: KeywordKind::NoKeyword as i32,
+                })
+                .collect();
+            assert_eq!(result.tokens, expected, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn operator_signs_and_nested_comments_are_bounded() {
+        let mib = 1024 * 1024;
+        let sql = "+-".repeat(mib / 2);
+        let started = std::time::Instant::now();
+        let result = scan(&sql).expect("each alternating sign is a separate token");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(result.tokens.len(), mib);
+        for (offset, token) in result.tokens.iter().enumerate() {
+            assert_eq!(
+                (token.start as usize, token.end as usize),
+                (offset, offset + 1)
+            );
+            let expected = if offset % 2 == 0 {
+                PgToken::Ascii43
+            } else {
+                PgToken::Ascii45
+            };
+            assert_eq!(token.token, expected as i32);
+            assert_eq!(token.keyword_kind, KeywordKind::NoKeyword as i32);
+        }
+
+        let sql = "/*".repeat(mib / 2);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            scan(&sql),
+            Err(Error::Unterminated {
+                kind: "block comment",
+                offset: 0,
+            })
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn scans_dollar_quotes_nested_comments_and_casts() {
