@@ -82,6 +82,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 `pg-parser`'s public API mirrors the `pg_query` crate (version 6.1.1), and its
 `protobuf` module mirrors that crate's prost rendering of `pg_query.proto`.
+`third_party/pg_query_rs/` holds five source files copied verbatim from the
+published `pg_query` 6.1.1 crate (`node_enum.rs`, `node_mut.rs`, `node_ref.rs`,
+`node_structs.rs`, `parse_result.rs`), MIT licensed, with this LICENSE text.
+They are a name reference for the generated `nodes` module and are not
+compiled.
 
 Source: https://github.com/pganalyze/pg_query.rs/blob/v6.1.0/LICENSE. The
 published `pg_query` 6.1.1 crate declares `license = "MIT"` but ships no LICENSE

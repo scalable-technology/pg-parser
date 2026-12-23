@@ -39,7 +39,7 @@ pipelines:
           if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
           # The source arrives as `git archive` output, with no .git, so compare
           # against a snapshot of the committed files instead of `git diff`.
-          generated="crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs"
+          generated="crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser/src/nodes.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs"
           snapshot="$(mktemp -d)"
           for f in $generated; do
             mkdir -p "$snapshot/$(dirname "$f")"
