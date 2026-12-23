@@ -1,9 +1,13 @@
-//! PostgreSQL 17 recursive-descent + Pratt SQL parser (Milestone 2 scaffold).
+//! PostgreSQL 17 SQL parser entry points.
+//!
+//! [`parse`] returns [`ParseResult`], the `pg_query.proto` tree that
+//! `pg_query::parse` returns. The statement grammar is not built yet (it is
+//! rebuilt on these types from M2a-8 on): input with no statement gives the
+//! empty tree, and any statement gives [`Error::Unsupported`].
 
-use crate::ast::{Expr, Literal, ParseResult, RawStmt, SelectStmt, SelectTarget, Statement};
-use crate::error::{Error, Result, Span};
-use crate::lexer::{tokenize, Token, TokenKind};
-use crate::protobuf::Token as PgToken;
+use crate::error::{Error, Result};
+use crate::lexer::{tokenize, TokenKind};
+use crate::protobuf::ParseResult;
 use crate::PG_VERSION_NUM;
 
 /// Configuration options for [`parse_with_options`].
@@ -19,279 +23,140 @@ impl Default for ParserOptions {
     }
 }
 
-/// Parse one or more PostgreSQL 17 SQL statements using default options.
+/// Parse PostgreSQL 17 SQL into a [`ParseResult`] using default options.
+///
+/// The tree has the shape and values of `pg_query::parse(sql)?.protobuf`.
+/// Input with only whitespace, comments and `;` is the empty tree.
+///
+/// # Errors
+///
+/// - [`Error::Syntax`] or [`Error::Unterminated`]: the input is not valid
+///   SQL. The whole input is lexed first, so a bad token anywhere fails here.
+/// - [`Error::Unsupported`]: the input holds a statement that pg-parser cannot
+///   parse yet. Treat it as a rejection; it says nothing about validity.
+///
+/// ```
+/// use pg_parser::{parse, Error, ParseResult};
+///
+/// assert_eq!(
+///     parse("-- only a comment\n;"),
+///     Ok(ParseResult { version: 170004, stmts: vec![] })
+/// );
+/// assert!(matches!(parse("SELECT 1"), Err(Error::Unsupported { offset: 0, .. })));
+/// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
+/// ```
 pub fn parse(sql: &str) -> Result<ParseResult> {
-    crate::input::reject_nul(sql)?;
     parse_with_options(sql, ParserOptions::default())
 }
 
-/// Parse one or more PostgreSQL 17 SQL statements with explicit [`ParserOptions`].
+/// Parse PostgreSQL 17 SQL with explicit [`ParserOptions`]. See [`parse`].
 pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult> {
     crate::input::reject_nul(sql)?;
     let tokens = tokenize(sql)?;
-    let mut parser = Parser {
-        sql,
-        tokens: &tokens,
-        pos: 0,
-        depth: 0,
-        max_depth: opts.max_depth,
-    };
-    let mut stmts = Vec::new();
-    while !parser.at_eof() {
-        while parser.eat(TokenKind::Semicolon) {}
-        if parser.at_eof() {
-            break;
-        }
-        let start = parser.current_offset();
-        let stmt = parser.parse_statement()?;
-        let end = parser.prev_end(start);
-        stmts.push(RawStmt {
-            stmt,
-            span: Span::new(start, end),
+    // No statement is parsed yet, so nothing recurses and max_depth has
+    // nothing to bound. It applies again when the grammar returns (M2a-8).
+    let ParserOptions { max_depth: _ } = opts;
+    if let Some(token) = tokens.iter().find(|t| t.kind != TokenKind::Semicolon) {
+        return Err(Error::Unsupported {
+            feature: format!(
+                "statement starting with '{}' (SQL grammar not built yet)",
+                token.text(sql)
+            ),
+            offset: token.span.start,
         });
-        if !parser.at_eof() && !parser.eat(TokenKind::Semicolon) {
-            return Err(Error::Syntax {
-                message: "expected ';' or end of input".into(),
-                offset: parser.current_offset(),
-            });
-        }
     }
     Ok(ParseResult {
-        version: PG_VERSION_NUM,
-        stmts,
+        version: PG_VERSION_NUM as i32,
+        stmts: Vec::new(),
     })
-}
-
-struct Parser<'a> {
-    sql: &'a str,
-    tokens: &'a [Token],
-    pos: usize,
-    depth: usize,
-    max_depth: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn at_eof(&self) -> bool {
-        self.pos >= self.tokens.len()
-    }
-
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
-    }
-
-    fn current_offset(&self) -> usize {
-        self.peek().map(|t| t.span.start).unwrap_or(self.sql.len())
-    }
-
-    fn prev_end(&self, fallback: usize) -> usize {
-        self.pos
-            .checked_sub(1)
-            .and_then(|idx| self.tokens.get(idx))
-            .map(|t| t.span.end)
-            .unwrap_or(fallback)
-    }
-
-    fn eat(&mut self, kind: TokenKind) -> bool {
-        if self.peek().is_some_and(|t| t.kind == kind) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Consume the next token if it is the keyword with protobuf id `kw`.
-    ///
-    /// Matches by token id only. A quoted identifier is never a keyword.
-    fn eat_kw(&mut self, kw: PgToken) -> bool {
-        if self
-            .peek()
-            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword { token, .. } if token == kw))
-        {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn enter(&mut self) -> Result<()> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(Error::RecursionLimit {
-                limit: self.max_depth,
-                offset: self.current_offset(),
-            });
-        }
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
-    }
-
-    fn parse_statement(&mut self) -> Result<Statement> {
-        self.enter()?;
-        let res = if self.eat_kw(PgToken::Select) {
-            self.parse_select().map(Statement::Select)
-        } else {
-            Err(Error::Unsupported {
-                feature: format!(
-                    "statement starting with '{}'",
-                    self.peek().map(|t| t.text(self.sql)).unwrap_or("<eof>")
-                ),
-                offset: self.current_offset(),
-            })
-        };
-        self.leave();
-        res
-    }
-
-    fn parse_select(&mut self) -> Result<SelectStmt> {
-        let mut target_list = Vec::new();
-        loop {
-            let expr = self.parse_atom()?;
-            let alias = if self.eat_kw(PgToken::As) {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            target_list.push(SelectTarget { expr, alias });
-            if !self.eat(TokenKind::Comma) {
-                break;
-            }
-        }
-        Ok(SelectStmt { target_list })
-    }
-
-    fn parse_ident(&mut self) -> Result<String> {
-        let tok = self.peek().ok_or_else(|| Error::Syntax {
-            message: "expected identifier".into(),
-            offset: self.current_offset(),
-        })?;
-        match tok.kind {
-            TokenKind::Ident | TokenKind::QuotedIdent => {
-                let s = tok.text(self.sql).to_string();
-                self.pos += 1;
-                Ok(s)
-            }
-            _ => Err(Error::Syntax {
-                message: format!("expected identifier, found '{}'", tok.text(self.sql)),
-                offset: tok.span.start,
-            }),
-        }
-    }
-
-    fn parse_atom(&mut self) -> Result<Expr> {
-        let tok = self.peek().ok_or_else(|| Error::Syntax {
-            message: "expected expression".into(),
-            offset: self.current_offset(),
-        })?;
-        let text = tok.text(self.sql);
-        match &tok.kind {
-            TokenKind::IntegerLiteral => {
-                let s = text.to_string();
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::Integer(s)))
-            }
-            TokenKind::FloatLiteral => {
-                let s = text.to_string();
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::Float(s)))
-            }
-            TokenKind::StringLiteral => {
-                let s = text[1..text.len() - 1].replace("''", "'");
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::String(s)))
-            }
-            TokenKind::Param(n) => {
-                let n = *n;
-                self.pos += 1;
-                Ok(Expr::Param(n))
-            }
-            TokenKind::Keyword {
-                token: PgToken::NullP,
-                ..
-            } => {
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::Null))
-            }
-            TokenKind::Keyword {
-                token: PgToken::TrueP,
-                ..
-            } => {
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::Bool(true)))
-            }
-            TokenKind::Keyword {
-                token: PgToken::FalseP,
-                ..
-            } => {
-                self.pos += 1;
-                Ok(Expr::Literal(Literal::Bool(false)))
-            }
-            TokenKind::Ident | TokenKind::QuotedIdent => {
-                let first = text.to_string();
-                self.pos += 1;
-                let mut parts = vec![first];
-                while self.eat(TokenKind::Dot) {
-                    parts.push(self.parse_ident()?);
-                }
-                Ok(Expr::ColumnRef(parts))
-            }
-            _ => Err(Error::Unsupported {
-                feature: format!("expression token '{text}'"),
-                offset: tok.span.start,
-            }),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protobuf::ParseResult;
 
-    #[test]
-    fn parses_basic_select_literals() {
-        let res = parse("SELECT 1 AS one, 'hi', NULL, $1").unwrap();
-        assert_eq!(res.version, PG_VERSION_NUM);
-        assert_eq!(res.stmts.len(), 1);
+    fn empty_tree() -> ParseResult {
+        ParseResult {
+            version: 170004,
+            stmts: vec![],
+        }
     }
 
+    /// Input with no statement is the empty tree, exactly what pg_query 6.1.1
+    /// returns (pinned on the oracle side by `oracle_parse_of_statement_free_input`).
     #[test]
-    fn eat_kw_matches_token_id_not_text() {
-        let sql = "SeLeCt \"as\" As";
-        let tokens = tokenize(sql).unwrap();
-        let mut parser = Parser {
-            sql,
-            tokens: &tokens,
-            pos: 0,
-            depth: 0,
-            max_depth: 8,
-        };
-        assert!(!parser.eat_kw(PgToken::As));
-        assert!(parser.eat_kw(PgToken::Select));
-        // A quoted identifier is never a keyword, whatever its text.
-        assert!(!parser.eat_kw(PgToken::As));
-        assert_eq!(parser.parse_ident().unwrap(), "\"as\"");
-        assert!(!parser.eat_kw(PgToken::Select));
-        assert!(parser.eat_kw(PgToken::As));
-        assert!(parser.at_eof());
-        assert!(!parser.eat_kw(PgToken::As));
+    fn statement_free_input_is_the_empty_tree() {
+        for sql in [
+            "",
+            ";",
+            ";;",
+            " \t\r\n",
+            "-- c\n",
+            "-- c",
+            "/* c */",
+            "/* a /* nested */ b */",
+            " ; /* c */ ; -- d\n ; ",
+        ] {
+            assert_eq!(parse(sql), Ok(empty_tree()), "parse({sql:?})");
+            assert_eq!(
+                parse_with_options(sql, ParserOptions::default()),
+                Ok(empty_tree()),
+                "parse_with_options({sql:?})"
+            );
+        }
     }
 
+    /// Any statement is Unsupported (grammar not built yet), never Syntax and
+    /// never Ok. The offset is the first token the parser could not handle.
     #[test]
-    fn keyword_literals_match_by_token_id() {
-        let res = parse("select null, TRUE, False").unwrap();
-        let Statement::Select(select) = &res.stmts[0].stmt;
-        let exprs: Vec<_> = select.target_list.iter().map(|t| &t.expr).collect();
-        assert_eq!(
-            exprs,
-            [
-                &Expr::Literal(Literal::Null),
-                &Expr::Literal(Literal::Bool(true)),
-                &Expr::Literal(Literal::Bool(false)),
-            ]
-        );
+    fn any_statement_is_unsupported_not_syntax() {
+        for (sql, offset) in [
+            ("SELECT 1", 0),
+            ("SELECT 1;", 0),
+            ("  ;\n SELECT 1", 5),
+            ("/* c */ SELECT 1 -- d", 8),
+            ("; ; select null, TRUE, False", 4),
+            ("SELEC 2", 0),
+            ("1", 0),
+            ("( ;", 0),
+            ("\"N\"'x'", 0),
+        ] {
+            for (name, result) in [
+                ("parse", parse(sql)),
+                (
+                    "parse_with_options",
+                    parse_with_options(sql, ParserOptions { max_depth: 1 }),
+                ),
+            ] {
+                assert!(
+                    matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                    "{name}({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// The whole input is lexed before any statement is looked at, so an
+    /// invalid token anywhere stays a lexer error, not Unsupported.
+    #[test]
+    fn lexer_errors_come_before_unsupported() {
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT 1; SELECT 'unterminated",
+            "/* unterminated",
+            "; $$never closed",
+            "SELECT 1 \0",
+            "\0",
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Syntax { .. } | Error::Unterminated { .. })
+                ),
+                "parse({sql:?}) must fail in the lexer: {result:?}"
+            );
+        }
     }
 }
