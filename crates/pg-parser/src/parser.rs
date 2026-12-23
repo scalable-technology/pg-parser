@@ -20,11 +20,13 @@ impl Default for ParserOptions {
 
 /// Parse one or more PostgreSQL 17 SQL statements using default options.
 pub fn parse(sql: &str) -> Result<ParseResult> {
+    crate::input::reject_nul(sql)?;
     parse_with_options(sql, ParserOptions::default())
 }
 
 /// Parse one or more PostgreSQL 17 SQL statements with explicit [`ParserOptions`].
 pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult> {
+    crate::input::reject_nul(sql)?;
     let tokens = tokenize(sql)?;
     let mut parser = Parser {
         sql,

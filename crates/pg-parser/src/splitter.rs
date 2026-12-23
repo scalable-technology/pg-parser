@@ -13,15 +13,7 @@ use crate::lexer::{tokenize, TokenKind};
 /// Never use this function to decide whether SQL is valid or what it does.
 /// `split_with_parser` (planned for a later milestone) is the checked splitter.
 pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
-    // The pg_query Rust wrapper rejects interior NULs before calling C, even
-    // inside comments or quoted text that the lexer would otherwise accept.
-    if let Some(offset) = sql.bytes().position(|byte| byte == 0) {
-        return Err(Error::Syntax {
-            message: "SQL input contains a NUL byte".into(),
-            offset,
-        });
-    }
-
+    crate::input::reject_nul(sql)?;
     let tokens = tokenize(sql)?;
     let mut statements = Vec::new();
     let mut stmt_start = 0;

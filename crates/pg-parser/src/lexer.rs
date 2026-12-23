@@ -62,6 +62,7 @@ impl Token {
 /// Token offsets are half-open byte ranges into `sql`. Whitespace is omitted;
 /// token values and keyword categories match `pg_query::scan`.
 pub fn scan(sql: &str) -> Result<ScanResult> {
+    crate::input::reject_nul(sql)?;
     i32::try_from(sql.len()).map_err(|_| Error::Syntax {
         message: "SQL input exceeds PostgreSQL's scanner offset range".into(),
         offset: 0,

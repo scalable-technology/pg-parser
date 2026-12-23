@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod deparse;
 pub mod error;
+mod input;
 pub mod keywords;
 pub mod lexer;
 pub mod parser;

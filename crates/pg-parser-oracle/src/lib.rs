@@ -306,6 +306,46 @@ mod tests {
     }
 
     #[test]
+    fn public_sql_entry_points_reject_nul() {
+        let cases = [
+            ("SELECT '\0'", 8),
+            ("SELECT 1\0", 8),
+            ("-- \0\nSELECT 1", 3),
+            ("\0", 0),
+            ("SELECT $$\0$$", 9),
+            ("SELECT \"a\0\"", 9),
+            ("SELECT 'é\0\0'", 10),
+        ];
+        for (sql, expected_offset) in cases {
+            assert!(pg_query::scan(sql).is_err(), "oracle accepted {sql:?}");
+            diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on {sql:?}: {e}"));
+            assert!(pg_query::split_with_scanner(sql).is_err());
+            let d = diff_split(sql);
+            assert!(d.matched, "split mismatch on {sql:?}: {:?}", d.detail);
+
+            for (name, result) in [
+                ("scan", pg_parser::scan(sql).map(|_| ())),
+                (
+                    "split_with_scanner",
+                    pg_parser::split_with_scanner(sql).map(|_| ()),
+                ),
+                ("parse", pg_parser::parse(sql).map(|_| ())),
+                (
+                    "parse_with_options",
+                    pg_parser::parser::parse_with_options(sql, pg_parser::ParserOptions::default())
+                        .map(|_| ()),
+                ),
+                ("parse_plpgsql", pg_parser::parse_plpgsql(sql).map(|_| ())),
+            ] {
+                assert!(
+                    matches!(result, Err(pg_parser::Error::Syntax { offset, .. }) if offset == expected_offset),
+                    "{name} must reject the first NUL at byte {expected_offset} in {sql:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn oracle_scan_matches_seed_cases() {
         let cases = [
             "SELECT 1, 'hello', $1",
