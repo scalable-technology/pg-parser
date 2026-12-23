@@ -14,14 +14,16 @@ pub mod lexer;
 pub mod parser;
 pub mod plpgsql;
 pub mod protobuf;
+pub mod splitter;
 
 pub use ast::{ParseResult, RawStmt, Statement};
 pub use deparse::deparse;
 pub use error::{Error, Result, Span};
 pub use keywords::lookup_keyword;
-pub use lexer::{scan, split, StatementSpan, Token, TokenKind};
+pub use lexer::{scan, Token, TokenKind};
 pub use parser::{parse, ParserOptions};
 pub use plpgsql::{parse_plpgsql, PlPgSqlFunction};
+pub use splitter::split_with_scanner;
 
 /// PostgreSQL major version targeted by this parser (`170004` = PostgreSQL 17.4).
 pub const PG_VERSION_NUM: u32 = 170004;
