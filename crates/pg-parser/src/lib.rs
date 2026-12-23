@@ -8,6 +8,16 @@
 //! values as `pg_query::protobuf`. The SQL grammar is being rebuilt one slice
 //! at a time; a statement outside what is built so far is rejected with
 //! [`Error::Unsupported`]; see [`parse`] and [`parser`].
+//!
+//! Token values (the text of a string, a name, a number) assume the server
+//! settings libpg_query runs with, its defaults, and the server encoding
+//! UTF8. `standard_conforming_strings = on`: a backslash in `'...'` is an
+//! ordinary character, and only `E'...'` reads backslash escapes.
+//! `backslash_quote = safe_encoding`: `\'` in `E'...'` is a quote, since
+//! UTF8 is a safe encoding. `escape_string_warning = on`: it only adds a
+//! warning when `standard_conforming_strings` is off, so it changes no value
+//! and no error here. A server with other settings can read the same SQL
+//! differently, so check them before you trust a value.
 
 #![forbid(unsafe_code)]
 
