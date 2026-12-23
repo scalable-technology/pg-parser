@@ -26,11 +26,19 @@
 //! tokens; the caller drops comments afterwards. Run on a stream with the
 //! comments already removed, it would accept SQL that libpg_query rejects.
 //!
-//! The `UIDENT`/`USCONST` `UESCAPE` handling, the other half of `base_yylex`,
-//! will be added here in a later slice.
+//! **`UESCAPE`.** The other half of `base_yylex` turns `UIDENT` and
+//! `USCONST` (`U&"..."`, `U&'...'`) into `IDENT` and `SCONST`. It peeks at
+//! the next token; if that is the keyword `UESCAPE`, the token after it names
+//! the escape character and both are consumed. [`unicode_escape`] does that
+//! peek; `values::unicode` decodes the value. Comments block it the same way:
+//! libpg_query rejects `U&'x' /* c */ UESCAPE '!'` (at `'!'`, as the
+//! `UESCAPE` was not taken) and `U&'x' UESCAPE /* c */ '!'` (`UESCAPE must be
+//! followed by a simple string literal`).
 
+use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::Token as PgToken;
+use crate::values::unicode;
 
 /// Apply the `base_yylex` `_LA` rewrites to `tokens` in place.
 ///
@@ -86,9 +94,71 @@ fn rewrite(cur: PgToken, next: PgToken) -> Option<PgToken> {
     }
 }
 
+/// The escape character of a `UIDENT`/`USCONST` token, and how many tokens
+/// after it its `UESCAPE` clause takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnicodeEscape {
+    /// `\` when there is no `UESCAPE` clause.
+    pub escape: char,
+    /// 0 with no clause; 2 for `UESCAPE` and its string.
+    pub consumed: usize,
+}
+
+/// The `base_yylex` `UIDENT`/`USCONST` peek for the token at `tokens[at]`.
+///
+/// `tokens` is the core scanner stream with comment tokens kept, as for
+/// [`apply`]. Only the tokens after `at` are read. If the next token is the
+/// keyword `UESCAPE`, the one after it must be an `SCONST` (a `'...'`,
+/// `E'...'` or dollar-quoted string); `sconst` gives that token's value, and
+/// [`unicode::escape_char`] checks it. Otherwise the escape is `\` and
+/// nothing is consumed.
+pub(crate) fn unicode_escape(
+    tokens: &[Token],
+    at: usize,
+    sconst: impl FnOnce(&Token) -> Result<String>,
+) -> Result<UnicodeEscape> {
+    let none = UnicodeEscape {
+        escape: unicode::DEFAULT_ESCAPE,
+        consumed: 0,
+    };
+    let Some(next) = at.checked_add(1).and_then(|i| tokens.get(i)) else {
+        return Ok(none);
+    };
+    if !matches!(
+        next.kind,
+        TokenKind::Keyword {
+            token: PgToken::Uescape,
+            ..
+        }
+    ) {
+        return Ok(none);
+    }
+    // parser.c: "Yup, so get third token, which had better be SCONST".
+    let third = at.checked_add(2).and_then(|i| tokens.get(i));
+    let Some(string) = third.filter(|t| {
+        matches!(
+            t.kind,
+            TokenKind::StringLiteral
+                | TokenKind::EscapeStringLiteral
+                | TokenKind::DollarQuotedString
+        )
+    }) else {
+        return Err(Error::Syntax {
+            message: "UESCAPE must be followed by a simple string literal".into(),
+            offset: third.map_or(next.span.end, |t| t.span.start),
+        });
+    };
+    let value = sconst(string)?;
+    Ok(UnicodeEscape {
+        escape: unicode::escape_char(&value, string.span.start)?,
+        consumed: 2,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply;
+    use super::{apply, unicode_escape, UnicodeEscape};
+    use crate::error::Error;
     use crate::error::Span;
     use crate::lexer::{Token, TokenKind};
     use crate::protobuf::{KeywordKind, Token as PgToken};
@@ -96,7 +166,8 @@ mod tests {
     /// Lexer tokens for `sql`, built from real `scan()` output (comments kept).
     ///
     /// The filter reads only keyword ids and the position of every other
-    /// token, so a non-keyword that is not a comment becomes `Ident`.
+    /// token, so a non-keyword that is not a comment or a string becomes
+    /// `Ident`. Every `SCONST` becomes `StringLiteral`.
     fn tokens(sql: &str) -> Vec<Token> {
         let scanned = crate::scan(sql).expect("test SQL scans");
         scanned
@@ -108,6 +179,9 @@ mod tests {
                     Ok(KeywordKind::NoKeyword) | Err(_) => match id {
                         PgToken::SqlComment => TokenKind::SqlComment,
                         PgToken::CComment => TokenKind::CComment,
+                        PgToken::Sconst => TokenKind::StringLiteral,
+                        PgToken::Usconst => TokenKind::UnicodeStringLiteral,
+                        PgToken::Uident => TokenKind::UnicodeQuotedIdent,
                         _ => TokenKind::Ident,
                     },
                     Ok(kind) => TokenKind::Keyword { kind, token: id },
@@ -370,5 +444,162 @@ mod tests {
         let mut twice = once.clone();
         apply(&mut twice);
         assert_eq!(once, twice);
+    }
+
+    // UIDENT/USCONST `UESCAPE` peek. Each case was checked with
+    // `pg-parser-oracle dump-ast`.
+
+    /// A plain `'...'` value, enough for these tests.
+    fn plain_sconst(sql: &str) -> impl FnOnce(&Token) -> crate::Result<String> + '_ {
+        move |t| {
+            let text = t.text(sql);
+            Ok(text
+                .strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .unwrap_or("")
+                .replace("''", "'"))
+        }
+    }
+
+    /// The peek for the first `U&` token of `sql`.
+    fn peek(sql: &str) -> crate::Result<UnicodeEscape> {
+        let toks = tokens(sql);
+        let at = toks
+            .iter()
+            .position(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::UnicodeStringLiteral | TokenKind::UnicodeQuotedIdent
+                )
+            })
+            .expect("test SQL has a U& token");
+        unicode_escape(&toks, at, plain_sconst(sql))
+    }
+
+    fn esc(escape: char, consumed: usize) -> crate::Result<UnicodeEscape> {
+        Ok(UnicodeEscape { escape, consumed })
+    }
+
+    fn syntax_message(result: crate::Result<UnicodeEscape>) -> String {
+        match result {
+            Err(Error::Syntax { message, .. }) => message,
+            other => panic!("expected a syntax error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uescape_clause_names_the_escape() {
+        assert_eq!(peek("SELECT U&'d!0061' UESCAPE '!'"), esc('!', 2));
+        assert_eq!(peek("SELECT U&\"d!0061\" uescape '!'"), esc('!', 2));
+        assert_eq!(peek("SELECT U&'x' UESCAPE 'G'"), esc('G', 2));
+        // Only the first clause is taken; the oracle then fails at "'?'".
+        assert_eq!(peek("SELECT U&'x' UESCAPE '!' UESCAPE '?'"), esc('!', 2));
+    }
+
+    #[test]
+    fn no_clause_means_backslash() {
+        for sql in [
+            "SELECT U&'x'",
+            "SELECT U&'x', 1",
+            "SELECT U&'x' AS uescape_",
+            // A quoted "uescape" is an identifier, not the keyword.
+            "SELECT U&'x' \"uescape\" '!'",
+        ] {
+            assert_eq!(peek(sql), esc('\\', 0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn comment_before_uescape_blocks_the_clause() {
+        // Oracle: `SELECT U&'x' /* c */ UESCAPE '!'` fails with
+        // `syntax error at or near "'!'"`: the U& string was decoded with
+        // `\`, and UESCAPE became a column label.
+        assert_eq!(peek("SELECT U&'x' /* c */ UESCAPE '!'"), esc('\\', 0));
+        assert_eq!(peek("SELECT U&'x' -- c\nUESCAPE '!'"), esc('\\', 0));
+    }
+
+    #[test]
+    fn uescape_needs_a_simple_string_next() {
+        // Oracle: each fails with this message (and "at or near" the
+        // comment, "1", "U&'!'", "N", "B'1'", or "at end of input").
+        for sql in [
+            "SELECT U&'x' UESCAPE /* c */ '!'",
+            "SELECT U&'x' UESCAPE -- c\n'!'",
+            "SELECT U&\"x\" UESCAPE /* c */ '!'",
+            "SELECT U&'x' UESCAPE",
+            "SELECT U&'x' UESCAPE 1",
+            "SELECT U&'x' UESCAPE U&'!'",
+            "SELECT U&'x' UESCAPE N'!'",
+            "SELECT U&'x' UESCAPE B'1'",
+            "SELECT U&'x' UESCAPE X'1'",
+        ] {
+            assert_eq!(
+                syntax_message(peek(sql)),
+                "UESCAPE must be followed by a simple string literal",
+                "{sql}"
+            );
+        }
+        // The error points at the third token, or past UESCAPE at the end.
+        let sql = "SELECT U&'x' UESCAPE 1";
+        assert!(matches!(peek(sql), Err(Error::Syntax { offset: 21, .. })));
+        let sql = "SELECT U&'x' UESCAPE";
+        assert!(matches!(peek(sql), Err(Error::Syntax { offset: 20, .. })));
+    }
+
+    #[test]
+    fn uescape_string_must_be_a_valid_escape() {
+        // Oracle: "invalid Unicode escape character at or near ...".
+        for sql in [
+            "SELECT U&'x' UESCAPE 'a'",
+            "SELECT U&'x' UESCAPE '+'",
+            "SELECT U&'x' UESCAPE ''''",
+            "SELECT U&'x' UESCAPE '\"'",
+            "SELECT U&'x' UESCAPE ' '",
+            "SELECT U&'x' UESCAPE '!!'",
+            "SELECT U&'x' UESCAPE ''",
+            "SELECT U&'x' UESCAPE 'é'",
+        ] {
+            assert_eq!(
+                syntax_message(peek(sql)),
+                "invalid Unicode escape character",
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn uescape_value_comes_from_the_sconst_decoder() {
+        // `E'\x21'` and `$$!$$` are SCONST tokens too (oracle: accepted).
+        let sql = "SELECT U&'x' UESCAPE E'\\x21'";
+        let toks = tokens(sql);
+        let got = unicode_escape(&toks, 1, |t| {
+            assert_eq!(t.text(sql), "E'\\x21'");
+            Ok("!".into())
+        });
+        assert_eq!(got, esc('!', 2));
+        // A decoder error is passed through.
+        let sql = "SELECT U&'x' UESCAPE $$!$$";
+        let toks = tokens(sql);
+        let failed = Error::Syntax {
+            message: "decoder".into(),
+            offset: 0,
+        };
+        let got = unicode_escape(&toks, 1, |t| {
+            assert_eq!(t.text(sql), "$$!$$");
+            Err(failed.clone())
+        });
+        assert_eq!(got, Err(failed));
+    }
+
+    #[test]
+    fn peek_at_the_end_or_out_of_range() {
+        let toks = tokens("SELECT U&'x'");
+        assert_eq!(unicode_escape(&toks, 1, |_| unreachable!()), esc('\\', 0));
+        assert_eq!(unicode_escape(&toks, 5, |_| unreachable!()), esc('\\', 0));
+        assert_eq!(
+            unicode_escape(&toks, usize::MAX, |_| unreachable!()),
+            esc('\\', 0)
+        );
+        assert_eq!(unicode_escape(&[], 0, |_| unreachable!()), esc('\\', 0));
     }
 }
