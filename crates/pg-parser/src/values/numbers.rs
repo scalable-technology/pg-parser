@@ -109,7 +109,8 @@ pub fn bit_string(text: &str, offset: usize) -> Result<ConstValue> {
     value.push(marker);
     // Each pass reads one `'...'` segment; `xbinside` and `xhinside` hold no
     // quote. Between segments only scanner whitespace with a newline may
-    // appear. Every step is a linear scan, so the whole decode is too.
+    // appear. Every step is a linear scan of bytes it then moves past, so
+    // the whole decode is too.
     loop {
         let body = rest.strip_prefix('\'').ok_or_else(malformed)?;
         let (contents, after) = body.split_once('\'').ok_or_else(malformed)?;
@@ -118,7 +119,11 @@ pub fn bit_string(text: &str, offset: usize) -> Result<ConstValue> {
             return Ok(ConstValue::BitString(value));
         }
         let next = after.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-        let space = after.strip_suffix(next).unwrap_or_default();
+        // `next` is a suffix of `after`, so the gap is cut by length; a
+        // suffix compare would read the whole rest of the token each pass.
+        let space = after
+            .get(..after.len() - next.len())
+            .ok_or_else(malformed)?;
         if next.is_empty() || !space.contains(['\n', '\r']) {
             return Err(malformed());
         }
@@ -248,6 +253,17 @@ mod tests {
         assert_eq!(bit_string("X'a' \n 'B'", 0), Ok(bits("xaB")));
         assert_eq!(bit_string("X'a'\t\x0b\x0c\r'B'\n''", 0), Ok(bits("xaB")));
         assert_eq!(bit_string("B''\n''\n'1'", 0), Ok(bits("b1")));
+    }
+
+    #[test]
+    fn bit_string_two_mib_of_continuations_is_linear() {
+        // Each segment once compared the whole rest of the token, so this
+        // took about 13 s in a debug build.
+        let text = format!("B''{}", "\n''".repeat((2 << 20) / 3 + 1));
+        assert!(text.len() >= 2 << 20);
+        let started = std::time::Instant::now();
+        assert_eq!(bit_string(&text, 0), Ok(bits("b")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
