@@ -11,25 +11,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-fn collect_sql_files(path: &Path, out: &mut Vec<PathBuf>) {
+/// Appends every `.sql` / `.slt` file under `path` to `out`.
+///
+/// A path that is neither a file nor a readable directory is an error, as is
+/// any directory below it that cannot be read: a silently skipped path would
+/// shrink the N/N count without failing the run.
+fn collect_sql_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if path.is_file() {
         out.push(path.to_path_buf());
-        return;
+        return Ok(());
     }
-    if let Ok(entries) = fs::read_dir(path) {
-        let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        children.sort();
-        for child in children {
-            if child.is_dir() {
-                collect_sql_files(&child, out);
-            } else if child
-                .extension()
-                .is_some_and(|ext| ext == "sql" || ext == "slt")
-            {
-                out.push(child);
-            }
+    let entries = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        if child.is_dir() {
+            collect_sql_files(&child, out)?;
+        } else if child
+            .extension()
+            .is_some_and(|ext| ext == "sql" || ext == "slt")
+        {
+            out.push(child);
         }
     }
+    Ok(())
 }
 
 fn usage() -> ! {
@@ -93,8 +102,20 @@ fn main() {
                 usage();
             }
             let mut files = Vec::new();
+            let mut path_failed = false;
             for p in &paths {
-                collect_sql_files(p, &mut files);
+                let before = files.len();
+                match collect_sql_files(p, &mut files) {
+                    Ok(()) if files.len() == before => {
+                        eprintln!("ERR path {}: no .sql or .slt files found", p.display());
+                        path_failed = true;
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        eprintln!("ERR path {e}");
+                        path_failed = true;
+                    }
+                }
             }
             let mut passed = 0usize;
             let mut total = 0usize;
@@ -176,7 +197,10 @@ fn main() {
                 "oracle[{mode}]: {passed}/{total} blocks passed ({} files, {skipped} skipped records)",
                 files.len()
             );
-            if read_failed || passed != total {
+            if total == 0 {
+                eprintln!("ERR check: 0 blocks collected, nothing was compared");
+            }
+            if path_failed || read_failed || total == 0 || passed != total {
                 process::exit(1);
             }
         }
