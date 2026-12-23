@@ -3,8 +3,10 @@
 //! Handles core PostgreSQL lexical rules:
 //! - `--` line comments and arbitrarily nested `/* /* */ */` block comments
 //! - Standard `'...'` strings with `''` escapes and `E'...'` backslash escapes
+//! - `U&`, `B`, `X`, and `N` prefixes and newline string continuation
 //! - Dollar-quoted strings (`$$...$$` and `$tag$...$tag$`)
 //! - Double-quoted identifiers (`"..."` with `""` escapes)
+//! - Decimal, hex, octal, and binary numbers, underscores, and trailing-junk errors
 //! - Positional parameters (`$1`, `$2`, ...)
 //! - Multi-character punctuation (`::`, `..`, `:=`, `=>`) and custom operators
 
@@ -21,6 +23,12 @@ pub enum TokenKind {
     QuotedIdent,
     StringLiteral,
     EscapeStringLiteral,
+    UnicodeStringLiteral,
+    UnicodeQuotedIdent,
+    BitStringLiteral,
+    HexStringLiteral,
+    NationalChar,
+    Dollar,
     DollarQuotedString,
     IntegerLiteral,
     FloatLiteral,
@@ -61,6 +69,10 @@ impl Token {
 ///
 /// Token offsets are half-open byte ranges into `sql`. Whitespace is omitted;
 /// token values and keyword categories match `pg_query::scan`.
+/// This uses its default `standard_conforming_strings = true`,
+/// `backslash_quote = safe_encoding` (UTF8), and `escape_string_warning = true`.
+/// Like PostgreSQL's core scanner, it leaves `U&`/`UESCAPE` and bit/hex
+/// string content validation to later parser or type-input stages.
 pub fn scan(sql: &str) -> Result<ScanResult> {
     crate::input::reject_nul(sql)?;
     i32::try_from(sql.len()).map_err(|_| Error::Syntax {
@@ -73,6 +85,7 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
             let text = source_text(sql, token.span.start, token.span.end)?;
             let keyword_kind = match token.kind {
                 TokenKind::Keyword(kind) => kind,
+                TokenKind::NationalChar => KeywordKind::ColNameKeyword,
                 _ => KeywordKind::NoKeyword,
             };
             let value = match token.kind {
@@ -88,12 +101,14 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
                 TokenKind::StringLiteral
                 | TokenKind::EscapeStringLiteral
                 | TokenKind::DollarQuotedString => PgToken::Sconst,
+                TokenKind::UnicodeStringLiteral => PgToken::Usconst,
+                TokenKind::UnicodeQuotedIdent => PgToken::Uident,
+                TokenKind::BitStringLiteral => PgToken::Bconst,
+                TokenKind::HexStringLiteral => PgToken::Xconst,
+                TokenKind::NationalChar => PgToken::Nchar,
+                TokenKind::Dollar => PgToken::Ascii36,
                 TokenKind::IntegerLiteral => {
-                    let value = text.bytes().filter(|b| *b != b'_').try_fold(0i32, |n, b| {
-                        n.checked_mul(10)?
-                            .checked_add(i32::from(b.checked_sub(b'0')?))
-                    });
-                    if value.is_some() {
+                    if integer_fits_i32(text) {
                         PgToken::Iconst
                     } else {
                         PgToken::Fconst
@@ -165,13 +180,16 @@ fn source_text(sql: &str, start: usize, end: usize) -> Result<&str> {
 
 fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     let bytes = sql.as_bytes();
+    if let Some(offset) = bytes.iter().position(|b| *b == 0) {
+        return Err(lexical_error(offset, "SQL contains a zero byte"));
+    }
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
 
     while let Some(&b) = bytes.get(i) {
         // Whitespace
-        if b.is_ascii_whitespace() {
+        if is_scanner_space(b) {
             i += 1;
             continue;
         }
@@ -226,96 +244,33 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             continue;
         }
 
-        // Escape string literal: E'...' / e'...'
-        if (b == b'E' || b == b'e') && i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
-            let start = i;
-            i += 2;
-            let mut closed = false;
-            while i < len {
-                if bytes.get(i) == Some(&b'\\') && i + 1 < len {
-                    i += 2;
-                } else if bytes.get(i) == Some(&b'\'') {
-                    if i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(Error::Unterminated {
-                    kind: "escape string literal",
-                    offset: start,
-                });
-            }
+        // Prefix rules precede identifiers, exactly as in scan.l. N emits
+        // NCHAR by itself; the following quote starts a separate SCONST.
+        if matches!(b, b'n' | b'N') && bytes.get(i + 1) == Some(&b'\'') {
             tokens.push(Token {
-                kind: TokenKind::EscapeStringLiteral,
-                span: Span::new(start, i),
+                kind: TokenKind::NationalChar,
+                span: Span::new(i, i + 1),
             });
+            i += 1;
             continue;
         }
-
-        // Standard single-quoted string literal: '...'
-        if b == b'\'' {
+        let quoted = match (b, bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'e' | b'E', Some(b'\''), _) => Some((2, b'\'', TokenKind::EscapeStringLiteral)),
+            (b'b' | b'B', Some(b'\''), _) => Some((2, b'\'', TokenKind::BitStringLiteral)),
+            (b'x' | b'X', Some(b'\''), _) => Some((2, b'\'', TokenKind::HexStringLiteral)),
+            (b'u' | b'U', Some(b'&'), Some(b'\'')) => {
+                Some((3, b'\'', TokenKind::UnicodeStringLiteral))
+            }
+            (b'u' | b'U', Some(b'&'), Some(b'"')) => Some((3, b'"', TokenKind::UnicodeQuotedIdent)),
+            (b'\'', _, _) => Some((1, b'\'', TokenKind::StringLiteral)),
+            (b'"', _, _) => Some((1, b'"', TokenKind::QuotedIdent)),
+            _ => None,
+        };
+        if let Some((prefix, quote, kind)) = quoted {
             let start = i;
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if bytes.get(i) == Some(&b'\'') {
-                    if i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(Error::Unterminated {
-                    kind: "string literal",
-                    offset: start,
-                });
-            }
+            i = scan_quoted(sql, start, i + prefix, quote, &kind)?;
             tokens.push(Token {
-                kind: TokenKind::StringLiteral,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-
-        // Double-quoted identifier: "..."
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if bytes.get(i) == Some(&b'"') {
-                    if i + 1 < len && bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(Error::Unterminated {
-                    kind: "quoted identifier",
-                    offset: start,
-                });
-            }
-            tokens.push(Token {
-                kind: TokenKind::QuotedIdent,
+                kind,
                 span: Span::new(start, i),
             });
             continue;
@@ -330,13 +285,14 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
                 while i < len && bytes.get(i).is_some_and(u8::is_ascii_digit) {
                     i += 1;
                 }
-                let n: u32 =
-                    source_text(sql, num_start, i)?
-                        .parse()
-                        .map_err(|_| Error::Syntax {
-                            message: "parameter number out of range".into(),
-                            offset: start,
-                        })?;
+                // core_yylex accepts arbitrarily large parameter spellings.
+                // Its atol result saturates at INT64_MAX before the int32 cast.
+                let n = source_text(sql, num_start, i)?.bytes().fold(0u64, |n, b| {
+                    n.saturating_mul(10)
+                        .saturating_add(u64::from(b - b'0'))
+                        .min(i64::MAX as u64)
+                });
+                let n = (n & u64::from(u32::MAX)) as u32;
                 tokens.push(Token {
                     kind: TokenKind::Param(n),
                     span: Span::new(start, i),
@@ -346,22 +302,17 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             if let Some((tag_end, tag)) =
                 scan_dollar_tag(bytes, i).and_then(|end| bytes.get(i..=end).map(|tag| (end, tag)))
             {
-                i = tag_end + 1;
-                let mut found = false;
-                while i + tag.len() <= len {
-                    if bytes.get(i..i + tag.len()) == Some(tag) {
-                        i += tag.len();
-                        found = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !found {
-                    return Err(Error::Unterminated {
-                        kind: "dollar-quoted string",
-                        offset: start,
-                    });
-                }
+                let body = tag_end + 1;
+                // str::find uses a linear substring search, including long tags
+                // and repeated near-matches supplied by an untrusted caller.
+                let delimiter = std::str::from_utf8(tag)
+                    .map_err(|_| lexical_error(start, "invalid dollar quote tag"))?;
+                let rest = source_text(sql, body, len)?;
+                let end = rest.find(delimiter).ok_or(Error::Unterminated {
+                    kind: "dollar-quoted string",
+                    offset: start,
+                })?;
+                i = body + end + tag.len();
                 tokens.push(Token {
                     kind: TokenKind::DollarQuotedString,
                     span: Span::new(start, i),
@@ -370,45 +321,22 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             }
         }
 
-        // Numbers (integers & floats)
-        if b.is_ascii_digit()
-            || (b == b'.' && i + 1 < len && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-        {
-            let start = i;
-            let mut is_float = b == b'.';
-            i += 1;
-            while i < len
-                && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
-            {
-                i += 1;
-            }
-            if !is_float
-                && i < len
-                && bytes.get(i) == Some(&b'.')
-                && !(i + 1 < len && bytes.get(i + 1) == Some(&b'.'))
-            {
-                is_float = true;
-                i += 1;
-                while i < len
-                    && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
-                {
-                    i += 1;
-                }
-            }
-            if i < len && (bytes.get(i) == Some(&b'e') || bytes.get(i) == Some(&b'E')) {
-                is_float = true;
-                i += 1;
-                if i < len && (bytes.get(i) == Some(&b'+') || bytes.get(i) == Some(&b'-')) {
-                    i += 1;
-                }
-                while i < len
-                    && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
-                {
-                    i += 1;
-                }
-            }
+        // A bare dollar (including a failed dollar tag) is a scanner token.
+        if b == b'$' {
             tokens.push(Token {
-                kind: if is_float {
+                kind: TokenKind::Dollar,
+                span: Span::new(i, i + 1),
+            });
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            let (end, float) = scan_number(bytes, start)?;
+            i = end;
+            tokens.push(Token {
+                kind: if float {
                     TokenKind::FloatLiteral
                 } else {
                     TokenKind::IntegerLiteral
@@ -515,6 +443,292 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+fn lexical_error(offset: usize, message: &str) -> Error {
+    Error::Syntax {
+        message: message.into(),
+        offset,
+    }
+}
+
+// scan.l's space set, deliberately excluding Unicode whitespace.
+fn is_scanner_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || b.is_ascii_digit() || b == b'$'
+}
+
+fn digit_value(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a') + 10),
+        b'A'..=b'F' => Some(u32::from(b - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn integer_fits_i32(text: &str) -> bool {
+    let (base, skip) = match text.as_bytes().get(..2) {
+        Some([b'0', b'x' | b'X']) => (16, 2),
+        Some([b'0', b'o' | b'O']) => (8, 2),
+        Some([b'0', b'b' | b'B']) => (2, 2),
+        _ => (10, 0),
+    };
+    text.bytes()
+        .skip(skip)
+        .filter(|b| *b != b'_')
+        .try_fold(0i32, |n, b| {
+            let digit = digit_value(b)?;
+            if digit >= base as u32 {
+                return None;
+            }
+            n.checked_mul(base)?.checked_add(digit as i32)
+        })
+        .is_some()
+}
+
+// decinteger, or the (_?digit)+ portion of a based integer. An underscore
+// belongs to the number only when a digit follows it.
+fn digit_run(bytes: &[u8], mut i: usize, base: u32, leading_underscore: bool) -> usize {
+    if leading_underscore
+        && bytes.get(i) == Some(&b'_')
+        && bytes
+            .get(i + 1)
+            .and_then(|b| digit_value(*b))
+            .is_some_and(|d| d < base)
+    {
+        i += 1;
+    }
+    while bytes
+        .get(i)
+        .and_then(|b| digit_value(*b))
+        .is_some_and(|d| d < base)
+    {
+        i += 1;
+        if bytes.get(i) == Some(&b'_')
+            && bytes
+                .get(i + 1)
+                .and_then(|b| digit_value(*b))
+                .is_some_and(|d| d < base)
+        {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn scan_number(bytes: &[u8], start: usize) -> Result<(usize, bool)> {
+    let base = match (bytes.get(start), bytes.get(start + 1)) {
+        (Some(b'0'), Some(b'x' | b'X')) => Some(16),
+        (Some(b'0'), Some(b'o' | b'O')) => Some(8),
+        (Some(b'0'), Some(b'b' | b'B')) => Some(2),
+        _ => None,
+    };
+    if let Some(base) = base {
+        let end = digit_run(bytes, start + 2, base, true);
+        // integer_junk starts with the decimal 0 followed by identifier x/o/b.
+        // Therefore every remaining identifier byte (including $ and a digit
+        // invalid for this base) makes that rule longer than the integer rule.
+        if end == start + 2
+            || bytes
+                .get(end)
+                .is_some_and(|b| is_ident_start(*b) || b.is_ascii_digit() || *b == b'$')
+        {
+            return Err(lexical_error(
+                start,
+                "invalid integer or trailing junk after numeric literal",
+            ));
+        }
+        return Ok((end, false));
+    }
+    let mut i = digit_run(bytes, start, 10, false);
+    let mut float = false;
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.') {
+        float = true;
+        i = digit_run(bytes, i + 1, 10, false);
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        float = true;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let digits = i;
+        i = digit_run(bytes, i, 10, false);
+        if i == digits {
+            return Err(lexical_error(start, "trailing junk after numeric literal"));
+        }
+    }
+    // Flex chooses the longest rule. A junk identifier can start at an
+    // underscore or exponent letter *inside* an otherwise valid number:
+    // 1_000$ matches decinteger(1) + identifier(_000$). A dot or exponent
+    // sign ends that identifier, so 1_000.5$ and 1e+3$ stay separate tokens.
+    let dollar_extends_junk = bytes.get(i) == Some(&b'$')
+        && bytes.get(start..i).is_some_and(|number| {
+            number
+                .iter()
+                .rev()
+                .take_while(|b| is_ident_cont(**b))
+                .any(|b| is_ident_start(*b))
+        });
+    if dollar_extends_junk || bytes.get(i).is_some_and(|b| is_ident_start(*b)) {
+        return Err(lexical_error(start, "trailing junk after numeric literal"));
+    }
+    Ok((i, float))
+}
+
+fn unicode_escape(bytes: &[u8], start: usize) -> Result<(u32, usize)> {
+    let count = match (bytes.get(start), bytes.get(start + 1)) {
+        (Some(b'\\'), Some(b'u')) => 4,
+        (Some(b'\\'), Some(b'U')) => 8,
+        _ => return Err(lexical_error(start, "invalid Unicode surrogate pair")),
+    };
+    let mut value = 0u32;
+    for at in start + 2..start + 2 + count {
+        let digit = bytes
+            .get(at)
+            .and_then(|b| digit_value(*b))
+            .ok_or_else(|| lexical_error(start, "invalid Unicode escape"))?;
+        value = (value << 4) | digit;
+    }
+    Ok((value, start + 2 + count))
+}
+
+fn scan_quoted(
+    sql: &str,
+    start: usize,
+    mut i: usize,
+    quote: u8,
+    kind: &TokenKind,
+) -> Result<usize> {
+    let bytes = sql.as_bytes();
+    let body = i;
+    let escape = *kind == TokenKind::EscapeStringLiteral;
+    let doubled = !matches!(
+        kind,
+        TokenKind::BitStringLiteral | TokenKind::HexStringLiteral
+    );
+    let mut decoded = Vec::new();
+    while let Some(&b) = bytes.get(i) {
+        if b == quote {
+            if doubled && bytes.get(i + 1) == Some(&quote) {
+                if escape {
+                    decoded.push(quote);
+                }
+                i += 2;
+                continue;
+            }
+            if quote == b'"' && i == body {
+                return Err(lexical_error(start, "zero-length delimited identifier"));
+            }
+            i += 1;
+            // Patch 04 removes comments from continuation whitespace. A
+            // continuation inherits the original string's lexical state.
+            if quote == b'\'' {
+                let mut next = i;
+                let mut newline = false;
+                while let Some(&b) = bytes.get(next).filter(|b| is_scanner_space(**b)) {
+                    newline |= matches!(b, b'\n' | b'\r');
+                    next += 1;
+                }
+                if newline && bytes.get(next) == Some(&b'\'') {
+                    i = next + 1;
+                    continue;
+                }
+            }
+            if escape && (decoded.contains(&0) || std::str::from_utf8(&decoded).is_err()) {
+                return Err(lexical_error(
+                    start,
+                    "invalid byte sequence for encoding UTF8",
+                ));
+            }
+            return Ok(i);
+        }
+        if escape && b == b'\\' {
+            let next = *bytes.get(i + 1).ok_or(Error::Unterminated {
+                kind: "escape string literal",
+                offset: start,
+            })?;
+            if matches!(next, b'u' | b'U') {
+                let (mut value, end) = unicode_escape(bytes, i)?;
+                i = end;
+                if (0xd800..=0xdbff).contains(&value) {
+                    let (low, end) = unicode_escape(bytes, i)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err(lexical_error(i, "invalid Unicode surrogate pair"));
+                    }
+                    value = 0x10000 + ((value - 0xd800) << 10) + low - 0xdc00;
+                    i = end;
+                }
+                let ch = char::from_u32(value)
+                    .filter(|c| *c != '\0')
+                    .ok_or_else(|| lexical_error(start, "invalid Unicode escape value"))?;
+                let mut utf8 = [0; 4];
+                decoded.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                continue;
+            }
+            if matches!(next, b'0'..=b'7') {
+                i += 1;
+                let mut value = 0u32;
+                for _ in 0..3 {
+                    match bytes.get(i) {
+                        Some(b @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(*b - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                decoded.push((value & 255) as u8);
+                continue;
+            }
+            if next == b'x' && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+                i += 2;
+                let mut value = 0u32;
+                for _ in 0..2 {
+                    match bytes.get(i).and_then(|b| digit_value(*b)) {
+                        Some(d) => {
+                            value = value * 16 + d;
+                            i += 1;
+                        }
+                        None => break,
+                    }
+                }
+                decoded.push(value as u8);
+                continue;
+            }
+            decoded.push(match next {
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 11,
+                _ => next,
+            });
+            i += 2;
+        } else {
+            if escape {
+                decoded.push(b);
+            }
+            i += 1;
+        }
+    }
+    Err(Error::Unterminated {
+        kind: if quote == b'"' {
+            "quoted identifier"
+        } else {
+            "string literal"
+        },
+        offset: start,
+    })
+}
+
 fn scan_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
     if start + 1 >= len {
@@ -608,5 +822,83 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn literal_scan_tokens_match_pg17() {
+        let sql = "N'a' U&'b' U&\"c\" B'10' X'AF' 0xFF 0o17 0b101 1_000 1. .5 1e-3";
+        let result = scan(sql).expect("valid PG17 literals");
+        let kinds: Vec<_> = result.tokens.iter().map(|t| t.token).collect();
+        assert_eq!(
+            kinds,
+            [
+                PgToken::Nchar,
+                PgToken::Sconst,
+                PgToken::Usconst,
+                PgToken::Uident,
+                PgToken::Bconst,
+                PgToken::Xconst,
+                PgToken::Iconst,
+                PgToken::Iconst,
+                PgToken::Iconst,
+                PgToken::Iconst,
+                PgToken::Fconst,
+                PgToken::Fconst,
+                PgToken::Fconst
+            ]
+            .map(|t| t as i32)
+        );
+        assert_eq!(
+            result
+                .tokens
+                .first()
+                .map(|t| (t.start, t.end, t.keyword_kind)),
+            Some((0, 1, KeywordKind::ColNameKeyword as i32))
+        );
+    }
+
+    #[test]
+    fn rejects_negative_literal_corpus_without_panicking() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/negative/lexer");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root).expect("negative corpus exists") {
+            let path = entry.expect("corpus entry").path();
+            let sql = std::fs::read_to_string(&path).expect("UTF8 SQL");
+            assert!(scan(&sql).is_err(), "accepted {}: {sql:?}", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 40);
+    }
+
+    #[test]
+    fn string_continuation_and_exact_whitespace() {
+        let sql = "'a'\n'b'\x0b\x0c1";
+        let tokens = scan(sql).expect("continuation and PG whitespace").tokens;
+        assert_eq!(tokens.len(), 2);
+        assert_eq!((tokens[0].start, tokens[0].end), (0, 7));
+        assert_eq!(tokens[0].token, PgToken::Sconst as i32);
+        assert_eq!((tokens[1].start, tokens[1].end), (9, 10));
+        // Non-ASCII whitespace is an identifier byte, not scanner whitespace.
+        let token = scan("\u{a0}").expect("high bytes are identifiers").tokens;
+        assert_eq!(token.len(), 1);
+        assert_eq!(
+            (token[0].start, token[0].end, token[0].token),
+            (0, 2, PgToken::Ident as i32)
+        );
+    }
+
+    #[test]
+    fn truncated_utf8_and_large_strings_do_not_panic() {
+        let bytes = "'é'".as_bytes();
+        assert!(std::str::from_utf8(&bytes[..2]).is_err());
+        // The &str API cannot receive invalid UTF8. Test the lossy boundary too.
+        assert!(scan(&String::from_utf8_lossy(&bytes[..2])).is_err());
+        let mib = 1024 * 1024;
+        // Even runs are valid literals. Odd/truncated runs must fail.
+        assert!(scan(&"'".repeat(mib)).is_ok());
+        assert!(scan(&"'".repeat(mib - 1)).is_err());
+        assert!(scan(&"$$".repeat(mib / 2)).is_ok());
+        assert!(scan(&"$$".repeat(mib / 2 - 1)).is_err());
     }
 }
