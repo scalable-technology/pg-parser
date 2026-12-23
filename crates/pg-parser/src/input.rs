@@ -13,18 +13,35 @@ pub(crate) fn reject_nul(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject input whose byte offsets cannot fit PostgreSQL's `i32` locations.
+/// PostgreSQL's `MaxAllocSize`: the largest single `palloc` request.
+const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+
+/// The longest input PostgreSQL 17 scans. `scanner_init` copies the input
+/// into one `palloc(len + 2)` buffer, and `palloc` refuses a request over
+/// `MaxAllocSize`. Proven against the oracle by
+/// `pg-parser-oracle/tests/large_input.rs`: `pg_query::parse` and
+/// `pg_query::scan` accept `0x3ffffffd` bytes and reject `0x3ffffffe`.
+const MAX_INPUT_LEN: usize = MAX_ALLOC_SIZE - 2;
+
+/// Reject input longer than PostgreSQL 17 scans ([`MAX_INPUT_LEN`]).
 ///
-/// `scan()` token offsets and every `location`, `stmt_location` and `stmt_len`
-/// in the parse tree are `i32`, so both entry points call this before they
-/// lex, and no later span-to-`i32` conversion can wrap.
+/// Both `scan()` and `parse()` call this before they lex. The bound is below
+/// `i32::MAX`, so `scan()` token offsets and every `location`, `stmt_location`
+/// and `stmt_len` in the parse tree fit PostgreSQL's `i32`, and no later
+/// span-to-`i32` conversion can wrap.
 pub(crate) fn reject_oversized(sql: &str) -> Result<()> {
     reject_oversized_len(sql.len())
 }
 
 fn reject_oversized_len(len: usize) -> Result<()> {
-    i32::try_from(len).map(|_| ()).map_err(|_| Error::Syntax {
-        message: "SQL input exceeds PostgreSQL's i32 offset range".into(),
+    if len <= MAX_INPUT_LEN {
+        return Ok(());
+    }
+    // The oracle's text is "invalid memory alloc request size {len + 2}".
+    Err(Error::Syntax {
+        message: format!(
+            "SQL input of {len} bytes exceeds PostgreSQL's limit of {MAX_INPUT_LEN} bytes"
+        ),
         offset: 0,
     })
 }
@@ -33,21 +50,26 @@ fn reject_oversized_len(len: usize) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The bound is exactly i32::MAX bytes; the length is tested directly,
-    /// because a 2 GiB string is too large for a unit test.
+    // The bound fits PostgreSQL's i32 offsets.
+    const _: () = assert!(MAX_INPUT_LEN < i32::MAX as usize);
+
+    /// The bound is exactly `MaxAllocSize - 2` bytes. The length is tested
+    /// directly, because a 1 GiB string is too large for a unit test.
     #[test]
-    fn input_longer_than_i32_max_is_rejected() {
-        let max = i32::MAX as usize;
+    fn input_longer_than_max_input_len_is_rejected() {
+        // The oracle's verdicts, as literals: Ok at 0x3ffffffd bytes, an
+        // error at 0x3ffffffe.
         assert_eq!(reject_oversized_len(0), Ok(()));
-        assert_eq!(reject_oversized_len(max), Ok(()));
-        assert!(matches!(
-            reject_oversized_len(max + 1),
-            Err(Error::Syntax { offset: 0, .. })
-        ));
-        assert!(matches!(
-            reject_oversized_len(usize::MAX),
-            Err(Error::Syntax { offset: 0, .. })
-        ));
+        assert_eq!(reject_oversized_len(0x3fff_fffd), Ok(()));
+        for len in [0x3fff_fffe, 0x3fff_ffff, i32::MAX as usize, usize::MAX] {
+            assert!(
+                matches!(
+                    reject_oversized_len(len),
+                    Err(Error::Syntax { offset: 0, .. })
+                ),
+                "{len:#x} must be rejected"
+            );
+        }
         assert_eq!(reject_oversized("SELECT 1"), Ok(()));
     }
 }

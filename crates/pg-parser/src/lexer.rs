@@ -13,6 +13,7 @@
 use crate::error::{Error, Result, Span};
 use crate::keywords::lookup_keyword;
 use crate::protobuf::{KeywordKind, ScanResult, ScanToken, Token as PgToken};
+use crate::values::numbers;
 
 /// Token category used by the SQL parser's internal lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +37,9 @@ pub enum TokenKind {
     DollarQuotedString,
     IntegerLiteral,
     FloatLiteral,
-    Param(u32),
+    /// `$n`: the value `ParamRef.number` gets, as scan.l computes it with
+    /// `(int) atol(...)`: the digits saturate to `i64`, then wrap to `i32`.
+    Param(i32),
     Typecast,  // ::
     DotDot,    // ..
     ColonEq,   // :=
@@ -104,7 +107,8 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
                 TokenKind::NationalChar => PgToken::Nchar as i32,
                 TokenKind::Dollar => PgToken::Ascii36 as i32,
                 TokenKind::IntegerLiteral => {
-                    if integer_fits_i32(text) {
+                    // process_integer_literal: ICONST if it fits int32.
+                    if numbers::integer(text).is_some() {
                         PgToken::Iconst as i32
                     } else {
                         PgToken::Fconst as i32
@@ -165,9 +169,34 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
     })
 }
 
+/// The number of a `$digits` parameter, bit for bit as scan.l's `{param}`
+/// rule computes it: `yylval->ival = atol(yytext + 1)`. PostgreSQL 17 and
+/// pg_query 6.1.1 accept any digit count. On LP64, `atol` is `strtol`, which
+/// saturates at `i64::MAX`; assigning that `long` to the `int` field keeps
+/// the low 32 bits. So `$2147483648` is `-2147483648`, `$4294967296` is `0`
+/// and `$9223372036854775808` is `-1`. One pass, no allocation.
+fn param_number(digits: &[u8]) -> i32 {
+    let n = digits.iter().fold(0i64, |n, b| {
+        n.saturating_mul(10)
+            .saturating_add(i64::from(b.wrapping_sub(b'0')))
+    });
+    // A wrapping cast on purpose: it is C's long-to-int truncation, and
+    // callers check ParamRef numbers, so they must equal PostgreSQL's.
+    n as i32
+}
+
 /// Tokenize SQL for the parser, skipping whitespace and comments.
 pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
     lex(sql, false)
+}
+
+/// Tokenize SQL for the parser, skipping whitespace but keeping comments.
+///
+/// libpg_query's patch 04 makes comments `core_yylex` tokens, so
+/// `base_yylex`'s one-token peek sees them: the parser runs the lookahead
+/// filter ([`crate::lookahead`]) on this stream and drops comments after.
+pub(crate) fn tokenize_with_comments(sql: &str) -> Result<Vec<Token>> {
+    lex(sql, true)
 }
 
 fn source_text(sql: &str, start: usize, end: usize) -> Result<&str> {
@@ -284,16 +313,10 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
                 while i < len && bytes.get(i).is_some_and(u8::is_ascii_digit) {
                     i += 1;
                 }
-                // core_yylex accepts arbitrarily large parameter spellings.
-                // Its atol result saturates at INT64_MAX before the int32 cast.
-                let n = source_text(sql, num_start, i)?.bytes().fold(0u64, |n, b| {
-                    n.saturating_mul(10)
-                        .saturating_add(u64::from(b - b'0'))
-                        .min(i64::MAX as u64)
-                });
-                let n = (n & u64::from(u32::MAX)) as u32;
                 tokens.push(Token {
-                    kind: TokenKind::Param(n),
+                    kind: TokenKind::Param(param_number(
+                        source_text(sql, num_start, i)?.as_bytes(),
+                    )),
                     span: Span::new(start, i),
                 });
                 continue;
@@ -352,9 +375,7 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             // the whole run also preserves UTF-8 boundaries without decoding.
             i += 1;
             while let Some(&nb) = bytes.get(i) {
-                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
-                    i += 1;
-                } else if nb >= 0x80 {
+                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' || nb >= 0x80 {
                     i += 1;
                 } else {
                     break;
@@ -506,26 +527,6 @@ fn digit_value(b: u8) -> Option<u32> {
         b'A'..=b'F' => Some(u32::from(b - b'A') + 10),
         _ => None,
     }
-}
-
-fn integer_fits_i32(text: &str) -> bool {
-    let (base, skip) = match text.as_bytes().get(..2) {
-        Some([b'0', b'x' | b'X']) => (16, 2),
-        Some([b'0', b'o' | b'O']) => (8, 2),
-        Some([b'0', b'b' | b'B']) => (2, 2),
-        _ => (10, 0),
-    };
-    text.bytes()
-        .skip(skip)
-        .filter(|b| *b != b'_')
-        .try_fold(0i32, |n, b| {
-            let digit = digit_value(b)?;
-            if digit >= base as u32 {
-                return None;
-            }
-            n.checked_mul(base)?.checked_add(digit as i32)
-        })
-        .is_some()
 }
 
 // decinteger, or the (_?digit)+ portion of a based integer. An underscore
@@ -820,7 +821,8 @@ mod tests {
     #[test]
     fn operator_scan_tokens_match_pg17() {
         // Expected spans and token values come from pg_query 6.1.1 dump-scan.
-        let cases: &[(&str, &[(i32, i32, PgToken)])] = &[
+        type Case = (&'static str, &'static [(i32, i32, PgToken)]);
+        let cases: &[Case] = &[
             (
                 "a+-b",
                 &[
@@ -935,6 +937,81 @@ mod tests {
                 TokenKind::Param(1),
             ]
         );
+    }
+
+    /// Lexes `SELECT $<digits>` and returns the Param value and its span.
+    /// Each expected value below was read from pg_query 6.1.1 with
+    /// `pg-parser-oracle dump-ast` (ParamRef.number), and `dump-scan`
+    /// shows the same text as one PARAM token.
+    fn param(digits: &str) -> (i32, Span) {
+        let sql = format!("SELECT ${digits}");
+        let tokens = tokenize(&sql).expect("param lexes");
+        assert_eq!(tokens.len(), 2, "{sql:?}");
+        let TokenKind::Param(n) = tokens[1].kind else {
+            panic!("{sql:?} lexed to {:?}", tokens[1].kind);
+        };
+        let scanned = scan(&sql).expect("param scans").tokens;
+        assert_eq!(scanned[1].token, PgToken::Param as i32, "{sql:?}");
+        (n, tokens[1].span)
+    }
+
+    #[test]
+    fn param_zero() {
+        assert_eq!(param("0"), (0, Span::new(7, 9)));
+    }
+
+    #[test]
+    fn param_one() {
+        assert_eq!(param("1"), (1, Span::new(7, 9)));
+    }
+
+    #[test]
+    fn param_i32_max() {
+        assert_eq!(param("2147483647").0, i32::MAX);
+    }
+
+    #[test]
+    fn param_i32_max_plus_one_wraps_to_i32_min() {
+        assert_eq!(param("2147483648").0, i32::MIN);
+    }
+
+    #[test]
+    fn param_u32_max_wraps_to_minus_one() {
+        assert_eq!(param("4294967295").0, -1);
+    }
+
+    #[test]
+    fn param_two_pow_32_wraps_to_zero() {
+        assert_eq!(param("4294967296").0, 0);
+    }
+
+    #[test]
+    fn param_i64_max_keeps_low_32_bits() {
+        assert_eq!(param("9223372036854775807").0, -1);
+    }
+
+    #[test]
+    fn param_i64_max_plus_one_saturates_then_wraps() {
+        assert_eq!(param("9223372036854775808").0, -1);
+    }
+
+    #[test]
+    fn param_twenty_nines_saturates_then_wraps() {
+        assert_eq!(param("99999999999999999999").0, -1);
+    }
+
+    #[test]
+    fn param_leading_zeros() {
+        let digits = "00000000001";
+        assert_eq!(param(digits), (1, Span::new(7, 7 + 1 + digits.len())));
+    }
+
+    #[test]
+    fn param_one_mib_of_digits_is_linear_and_saturates() {
+        let digits = "9".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        assert_eq!(param(&digits).0, -1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

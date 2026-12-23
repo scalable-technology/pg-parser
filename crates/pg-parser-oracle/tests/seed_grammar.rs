@@ -1,5 +1,5 @@
-//! M2a-8 seed grammar against the oracle: `SELECT` of small decimal integers
-//! and bare names, with aliases, over one or many statements.
+//! The seed grammar against the oracle: `SELECT` of constants, names and
+//! `$n` (M2a-8, M2b-13), with aliases, over one or many statements.
 //!
 //! `check --mode parse` parses each statement of a corpus file on its own, so
 //! it never sees `stmt_location` / `stmt_len` of a second statement. These
@@ -30,7 +30,7 @@ fn assert_equal_tree(sql: &str, stmts: usize) {
         d.detail
     );
     let tree = pg_parser::parse(sql).expect("pg_parser accepted above");
-    assert_eq!(tree.stmts.len(), stmts, "{sql:?}");
+    assert_eq!(tree.protobuf.stmts.len(), stmts, "{sql:?}");
 }
 
 /// The whole seed corpus file parsed as ONE input: every statement's
@@ -67,19 +67,34 @@ fn multi_statement_locations_match_the_oracle() {
     }
 }
 
-/// The negatives under corpus/negative/m2/: PostgreSQL rejects each one, and
-/// pg-parser rejects each with a syntax error (not Unsupported, which a
-/// missing grammar would also give).
+/// M2b-13: the corpus of decoded values parsed as ONE input, so every
+/// statement's `stmt_location` and `stmt_len` is compared too.
+#[test]
+fn values_corpus_as_one_input_is_equal() {
+    let path = corpus("sql/m2b/values.sql");
+    let sql = fs::read_to_string(&path).expect("read values.sql");
+    let oracle = pg_query::parse(&sql).expect("oracle accepts values.sql");
+    assert!(oracle.protobuf.stmts.len() >= 25, "values.sql is dense");
+    assert_equal_tree(&sql, oracle.protobuf.stmts.len());
+}
+
+/// The negatives under corpus/negative/m2/ (M2a) and corpus/negative/m2b/
+/// (decoded values, M2b-13): PostgreSQL rejects each one, and pg-parser
+/// rejects each with a syntax error (not Unsupported, which a missing
+/// grammar would also give).
 #[test]
 fn seed_negatives_are_syntax_errors_in_both() {
-    let dir = corpus("negative/m2");
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("read negative/m2")
-        .map(|e| e.expect("dir entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "sql"))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (rel, at_least) in [("negative/m2", 10), ("negative/m2b", 40)] {
+        let found: Vec<PathBuf> = fs::read_dir(corpus(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+            .map(|e| e.expect("dir entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .collect();
+        assert!(found.len() >= at_least, "{rel}: found {}", found.len());
+        files.extend(found);
+    }
     files.sort();
-    assert!(files.len() >= 10, "found {} negatives", files.len());
     for path in files {
         let sql = fs::read_to_string(&path).expect("read negative");
         let oracle = pg_query::parse(&sql);
