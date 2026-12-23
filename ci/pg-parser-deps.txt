@@ -1,0 +1,10 @@
+pg-parser
+proc-macro2
+quote
+serde
+serde_core
+serde_derive
+syn
+thiserror
+thiserror-impl
+unicode-ident
