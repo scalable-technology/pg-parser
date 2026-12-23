@@ -9,13 +9,14 @@
 //! - Multi-character punctuation (`::`, `..`, `:=`, `=>`) and custom operators
 
 use crate::error::{Error, Result, Span};
-use crate::keywords::{lookup_keyword, KeywordCategory};
+use crate::keywords::lookup_keyword;
+use crate::protobuf::KeywordKind;
 
 /// Token category emitted by [`scan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TokenKind {
-    Keyword(KeywordCategory),
+    Keyword(KeywordKind),
     Ident,
     QuotedIdent,
     StringLiteral,
@@ -311,7 +312,7 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
                 }
             }
             let kind = match lookup_keyword(&sql[start..i]) {
-                Some(kw) => TokenKind::Keyword(kw.category),
+                Some(kw) => TokenKind::Keyword(kw.kind),
                 None => TokenKind::Ident,
             };
             tokens.push(Token {
@@ -487,10 +488,10 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                TokenKind::Keyword(KeywordCategory::Reserved),
+                TokenKind::Keyword(KeywordKind::ReservedKeyword),
                 TokenKind::DollarQuotedString,
                 TokenKind::Typecast,
-                TokenKind::Ident,
+                TokenKind::Keyword(KeywordKind::UnreservedKeyword),
                 TokenKind::Comma,
                 TokenKind::Param(1),
             ]
