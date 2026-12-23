@@ -46,7 +46,8 @@ pub enum TokenKind {
     Semicolon, // ;
     Dot,       // .
     Colon,     // :
-    Backslash, // \
+    /// A remaining ASCII byte, returned verbatim by scan.l's `{other}` rule.
+    Other(u8),
     SqlComment,
     CComment,
 }
@@ -96,57 +97,59 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
                             message: "unknown keyword token".into(),
                             offset: token.span.start,
                         })?
-                        .token
+                        .token as i32
                 }
-                TokenKind::Ident | TokenKind::QuotedIdent => PgToken::Ident,
+                TokenKind::Ident | TokenKind::QuotedIdent => PgToken::Ident as i32,
                 TokenKind::StringLiteral
                 | TokenKind::EscapeStringLiteral
-                | TokenKind::DollarQuotedString => PgToken::Sconst,
-                TokenKind::UnicodeStringLiteral => PgToken::Usconst,
-                TokenKind::UnicodeQuotedIdent => PgToken::Uident,
-                TokenKind::BitStringLiteral => PgToken::Bconst,
-                TokenKind::HexStringLiteral => PgToken::Xconst,
-                TokenKind::NationalChar => PgToken::Nchar,
-                TokenKind::Dollar => PgToken::Ascii36,
+                | TokenKind::DollarQuotedString => PgToken::Sconst as i32,
+                TokenKind::UnicodeStringLiteral => PgToken::Usconst as i32,
+                TokenKind::UnicodeQuotedIdent => PgToken::Uident as i32,
+                TokenKind::BitStringLiteral => PgToken::Bconst as i32,
+                TokenKind::HexStringLiteral => PgToken::Xconst as i32,
+                TokenKind::NationalChar => PgToken::Nchar as i32,
+                TokenKind::Dollar => PgToken::Ascii36 as i32,
                 TokenKind::IntegerLiteral => {
                     if integer_fits_i32(text) {
-                        PgToken::Iconst
+                        PgToken::Iconst as i32
                     } else {
-                        PgToken::Fconst
+                        PgToken::Fconst as i32
                     }
                 }
-                TokenKind::FloatLiteral => PgToken::Fconst,
-                TokenKind::Param(_) => PgToken::Param,
-                TokenKind::Typecast => PgToken::Typecast,
-                TokenKind::DotDot => PgToken::DotDot,
-                TokenKind::ColonEq => PgToken::ColonEquals,
-                TokenKind::EqualsGt => PgToken::EqualsGreater,
-                TokenKind::Operator => match text {
-                    "<=" => PgToken::LessEquals,
-                    ">=" => PgToken::GreaterEquals,
-                    "<>" | "!=" => PgToken::NotEquals,
-                    "+" => PgToken::Ascii43,
-                    "-" => PgToken::Ascii45,
-                    "*" => PgToken::Ascii42,
-                    "/" => PgToken::Ascii47,
-                    "%" => PgToken::Ascii37,
-                    "^" => PgToken::Ascii94,
-                    "<" => PgToken::Ascii60,
-                    ">" => PgToken::Ascii62,
-                    "=" => PgToken::Ascii61,
-                    _ => PgToken::Op,
-                },
-                TokenKind::LParen => PgToken::Ascii40,
-                TokenKind::RParen => PgToken::Ascii41,
-                TokenKind::LBracket => PgToken::Ascii91,
-                TokenKind::RBracket => PgToken::Ascii93,
-                TokenKind::Comma => PgToken::Ascii44,
-                TokenKind::Semicolon => PgToken::Ascii59,
-                TokenKind::Dot => PgToken::Ascii46,
-                TokenKind::Colon => PgToken::Ascii58,
-                TokenKind::Backslash => PgToken::Ascii92,
-                TokenKind::SqlComment => PgToken::SqlComment,
-                TokenKind::CComment => PgToken::CComment,
+                TokenKind::FloatLiteral => PgToken::Fconst as i32,
+                TokenKind::Param(_) => PgToken::Param as i32,
+                TokenKind::Typecast => PgToken::Typecast as i32,
+                TokenKind::DotDot => PgToken::DotDot as i32,
+                TokenKind::ColonEq => PgToken::ColonEquals as i32,
+                TokenKind::EqualsGt => PgToken::EqualsGreater as i32,
+                TokenKind::Operator => {
+                    (match text {
+                        "<=" => PgToken::LessEquals,
+                        ">=" => PgToken::GreaterEquals,
+                        "<>" | "!=" => PgToken::NotEquals,
+                        "+" => PgToken::Ascii43,
+                        "-" => PgToken::Ascii45,
+                        "*" => PgToken::Ascii42,
+                        "/" => PgToken::Ascii47,
+                        "%" => PgToken::Ascii37,
+                        "^" => PgToken::Ascii94,
+                        "<" => PgToken::Ascii60,
+                        ">" => PgToken::Ascii62,
+                        "=" => PgToken::Ascii61,
+                        _ => PgToken::Op,
+                    }) as i32
+                }
+                TokenKind::LParen => PgToken::Ascii40 as i32,
+                TokenKind::RParen => PgToken::Ascii41 as i32,
+                TokenKind::LBracket => PgToken::Ascii91 as i32,
+                TokenKind::RBracket => PgToken::Ascii93 as i32,
+                TokenKind::Comma => PgToken::Ascii44 as i32,
+                TokenKind::Semicolon => PgToken::Ascii59 as i32,
+                TokenKind::Dot => PgToken::Ascii46 as i32,
+                TokenKind::Colon => PgToken::Ascii58 as i32,
+                TokenKind::Other(byte) => i32::from(byte),
+                TokenKind::SqlComment => PgToken::SqlComment as i32,
+                TokenKind::CComment => PgToken::CComment as i32,
             };
             let offset = |value| {
                 i32::try_from(value).map_err(|_| Error::Syntax {
@@ -157,7 +160,7 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
             Ok(ScanToken {
                 start: offset(token.span.start)?,
                 end: offset(token.span.end)?,
-                token: value as i32,
+                token: value,
                 keyword_kind: keyword_kind as i32,
             })
         })
@@ -403,8 +406,6 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             b';' => Some(TokenKind::Semicolon),
             b'.' => Some(TokenKind::Dot),
             b':' => Some(TokenKind::Colon),
-            // scan.l's {other} rule returns this byte as ASCII_92.
-            b'\\' => Some(TokenKind::Backslash),
             _ => None,
         };
         if let Some(kind) = single {
@@ -470,10 +471,12 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             continue;
         }
 
-        return Err(Error::Syntax {
-            message: format!("unexpected character '{}'", char::from(b)),
-            offset: i,
+        // scan.l's final {other} rule returns any remaining ASCII byte itself.
+        tokens.push(Token {
+            kind: TokenKind::Other(b),
+            span: Span::new(i, i + 1),
         });
+        i += 1;
     }
 
     Ok(tokens)
