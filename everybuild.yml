@@ -37,7 +37,7 @@ pipelines:
           git rev-parse --is-inside-work-tree >/dev/null
           cargo test -p pg-parser-codegen
           cargo run -p pg-parser-codegen
-          git diff --exit-code -- crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs
+          git diff --exit-code -- crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs
           echo "PG-PARSER CODEGEN GATE: PASS"
           EOF
         needs: [setup]

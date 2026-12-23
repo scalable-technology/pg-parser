@@ -26,6 +26,11 @@ pub fn type_name(name: &str) -> String {
     identifier(name.to_upper_camel_case())
 }
 
+/// The Rust name prost-build gives a field, a oneof or a message's module.
+pub(crate) fn snake_name(name: &str) -> String {
+    identifier(name.to_snake_case())
+}
+
 pub(crate) fn variant_name(enumeration: &Enumeration, proto_name: &str) -> String {
     let prefix = type_name(&enumeration.name);
     let name = type_name(proto_name);
@@ -136,14 +141,14 @@ fn render_message(
     out.push_str(SERDE);
     out.push_str("#[derive(Clone, PartialEq, Debug, Default)]\n");
     let name = type_name(&message.name);
-    let module = identifier(message.name.to_snake_case());
+    let module = snake_name(&message.name);
     if message.fields.is_empty() && message.oneofs.is_empty() {
         writeln!(out, "pub struct {name} {{}}").unwrap();
     } else {
         writeln!(out, "pub struct {name} {{").unwrap();
         // prost-build renders the plain fields first, then each oneof.
         for field in &message.fields {
-            let field_name = identifier(field.name.to_snake_case());
+            let field_name = snake_name(&field.name);
             let ty = field_type(schema, graph, &message.name, field, "", false);
             if let Some(json_name) = &field.json_name {
                 writeln!(out, "    /// Protobuf JSON name: `{json_name}`.").unwrap();
@@ -151,7 +156,7 @@ fn render_message(
             writeln!(out, "    pub {field_name}: {ty},").unwrap();
         }
         for oneof in &message.oneofs {
-            let field_name = identifier(oneof.name.to_snake_case());
+            let field_name = snake_name(&oneof.name);
             let ty = type_name(&oneof.name);
             writeln!(out, "    pub {field_name}: Option<{module}::{ty}>,").unwrap();
         }
@@ -174,7 +179,7 @@ fn render_message(
             if index > 0 {
                 out.push('\n');
             }
-            let field_name = identifier(field.name.to_snake_case());
+            let field_name = snake_name(&field.name);
             let setter = identifier(format!("set_{}", field.name.to_snake_case()));
             let ty = type_name(&enumeration.name);
             writeln!(out, "    /// Return the enum value, or its default for an unknown integer.\n    pub fn {field_name}(&self) -> {ty} {{\n        {ty}::try_from(self.{field_name}).unwrap_or_default()\n    }}\n\n    /// Set the integer field to a known enum value.\n    pub fn {setter}(&mut self, value: {ty}) {{\n        self.{field_name} = value as i32;\n    }}").unwrap();
