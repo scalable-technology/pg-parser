@@ -5,8 +5,8 @@
 //! turn a token's text into its value (an identifier's name, a string's
 //! contents, a number's spelling) exactly as `scan.l` and `scansup.c` do, with
 //! the server encoding UTF8, as libpg_query runs. Each file is one decoder
-//! slice, so the slices stay file-disjoint. The parser starts using them in
-//! M2b-13.
+//! slice, so the slices stay file-disjoint. The parser (`parser.rs`) and the
+//! lexer's `ICONST`/`FCONST` choice use them.
 
 pub mod escapes;
 pub mod ident;

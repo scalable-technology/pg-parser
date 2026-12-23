@@ -1,0 +1,1 @@
+SELECT U&"a" 1

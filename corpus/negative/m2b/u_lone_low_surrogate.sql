@@ -1,0 +1,1 @@
+SELECT U&'\DC00'

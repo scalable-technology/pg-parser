@@ -17,27 +17,20 @@
 //! - For a `UIDENT`, `truncate_identifier` runs only after the escapes are
 //!   decoded, so the 63-byte limit counts decoded bytes.
 //!
-//! # Use (M2b-13)
+//! # Use
 //!
-//! For the token at `tokens[i]` (comment tokens still in the stream):
-//!
-//! ```text
-//! let esc = lookahead::unicode_escape(tokens, i, |t| <SCONST value of t>)?;
-//! let value = match tokens[i].kind {
-//!     TokenKind::UnicodeStringLiteral => unicode::usconst(text, esc.escape, start)?, // SCONST
-//!     TokenKind::UnicodeQuotedIdent => unicode::uident(text, esc.escape, start)?,    // IDENT
-//! };
-//! // then skip `esc.consumed` tokens (0, or 2 for `UESCAPE 'x'`).
-//! ```
+//! The parser's `base_tokens` (`parser.rs`) does this for every `U&` token,
+//! on the stream that still holds its comment tokens: it calls
+//! [`crate::lookahead::unicode_escape`] for the escape, then [`usconst`] or
+//! [`uident`] for the value, and drops the `UESCAPE` clause it consumed.
 //!
 //! `text` is the token's source text and `start` its first byte in the SQL.
 //! Errors are [`Error::Syntax`] with PostgreSQL's message text; offsets
 //! follow `str_udeescape` (`start + 3 +` the byte index in the literal).
 
 use crate::error::{Error, Result};
-
-/// `NAMEDATALEN` in PostgreSQL 17's `pg_config_manual.h`.
-const NAMEDATALEN: usize = 64;
+use crate::values::ident::{delimited_body, truncate_identifier};
+use crate::values::strings::string_literal;
 
 /// The escape character `str_udeescape` uses when there is no `UESCAPE`.
 pub const DEFAULT_ESCAPE: char = '\\';
@@ -47,17 +40,18 @@ pub const DEFAULT_ESCAPE: char = '\\';
 /// `text` is the token's source text (`U&'...'`, continuations included),
 /// `escape` the escape character, and `offset` the token's start byte.
 pub fn usconst(text: &str, escape: char, offset: usize) -> Result<String> {
-    let literal = literal(text, '\'', offset)?;
+    // `<xus>` builds the literal as `<xq>` does: `''` is one quote, and a
+    // continuation adds nothing (values::strings).
+    let literal = string_literal(strip_prefix(text, offset)?, offset)?;
     udeescape(&literal, escape, offset)
 }
 
 /// The value of a `U&"..."` token (`UIDENT`), which becomes an `IDENT`: the
 /// escapes decoded first, then the name cut to 63 bytes.
 pub fn uident(text: &str, escape: char, offset: usize) -> Result<String> {
-    let literal = literal(text, '"', offset)?;
-    if literal.is_empty() {
-        return Err(syntax("zero-length delimited identifier", offset));
-    }
+    // `<xui>` builds the literal as `<xd>` does: `""` is one quote, and an
+    // empty name is an error (values::ident).
+    let literal = delimited_body(strip_prefix(text, offset)?, offset)?;
     let mut name = udeescape(&literal, escape, offset)?;
     truncate_identifier(&mut name);
     Ok(name)
@@ -181,67 +175,18 @@ fn syntax(message: &str, offset: usize) -> Error {
     }
 }
 
-/// The literal of a `U&` token as `scan.l` builds it: `quote` doubled is one
-/// quote; for `'`, a continuation (a quote, scanner whitespace that holds a
-/// newline, a quote) adds nothing. Text that is not one whole token of this
-/// kind is an error, never a panic.
-fn literal(text: &str, quote: char, offset: usize) -> Result<String> {
-    let malformed = || syntax("invalid Unicode escape token", offset);
-    let body = text
-        .strip_prefix("U&")
+/// The token text after its `U&` (or `u&`) prefix. Text with no prefix is
+/// an error, never a panic.
+fn strip_prefix(text: &str, offset: usize) -> Result<&str> {
+    text.strip_prefix("U&")
         .or_else(|| text.strip_prefix("u&"))
-        .and_then(|rest| rest.strip_prefix(quote))
-        .ok_or_else(malformed)?;
-    let mut value = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != quote {
-            value.push(ch);
-            continue;
-        }
-        if chars.next_if_eq(&quote).is_some() {
-            value.push(quote);
-            continue;
-        }
-        // A closing quote: the end of the token, or a continuation.
-        if chars.peek().is_none() {
-            return Ok(value);
-        }
-        if quote != '\'' {
-            return Err(malformed());
-        }
-        let mut newline = false;
-        while let Some(space) =
-            chars.next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'))
-        {
-            newline |= matches!(space, '\n' | '\r');
-        }
-        if !newline || chars.next_if_eq(&quote).is_none() {
-            return Err(malformed());
-        }
-    }
-    // No closing quote.
-    Err(malformed())
-}
-
-/// scansup.c `truncate_identifier`: keep the longest prefix of at most
-/// `NAMEDATALEN - 1` bytes that ends on a character boundary.
-///
-/// The same rule as `values::ident`, whose copy is private to that file.
-fn truncate_identifier(name: &mut String) {
-    if name.len() < NAMEDATALEN {
-        return;
-    }
-    let cut = (0..NAMEDATALEN)
-        .rev()
-        .find(|&i| name.is_char_boundary(i))
-        .unwrap_or(0);
-    name.truncate(cut);
+        .ok_or_else(|| syntax("invalid Unicode escape token", offset))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::values::ident::NAMEDATALEN;
 
     fn s(text: &str) -> Result<String> {
         usconst(text, DEFAULT_ESCAPE, 0)

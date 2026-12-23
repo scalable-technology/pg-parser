@@ -52,7 +52,7 @@ pub fn number(text: &str) -> ConstValue {
 /// digit. `None` if the text is anything else or the value exceeds
 /// `i32::MAX`. One pass that stops at the first overflow, so a long digit
 /// string costs only its length.
-fn integer(text: &str) -> Option<i32> {
+pub(crate) fn integer(text: &str) -> Option<i32> {
     let bytes = text.as_bytes();
     let (radix, digits) = match bytes {
         [b'0', b'x' | b'X', rest @ ..] => (16, rest),

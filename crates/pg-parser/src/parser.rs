@@ -2,39 +2,50 @@
 //!
 //! [`parse`] returns [`ParseResult`], whose `protobuf` field is the
 //! `pg_query.proto` tree, as `pg_query::parse` returns it. The grammar is being rebuilt on these types one
-//! slice at a time. Today (M2a-8, the seed grammar) it parses:
+//! slice at a time. Today (the seed grammar: M2a-8, M2a-9, M2b-13) it parses:
 //!
 //! - `SELECT [target [, target]*]`, where a target is an expression with an
 //!   optional `AS alias` or bare `alias`;
-//! - an expression is a decimal integer literal that fits `i32` (an `AConst`
-//!   with `ival`), a bare name (a `ColumnRef` with one `String` field), or an
-//!   expression in parentheses (M2a-9). Parentheses make no `Node`, as in
-//!   PostgreSQL: the value keeps its own location, the target the location
-//!   of its first token (the outermost `(`);
-//! - a bare name (and an alias) is an unquoted, non-keyword ASCII identifier
-//!   of at most 63 bytes, downcased as PostgreSQL downcases ASCII;
+//! - an expression is one of:
+//!   - a constant (an `AConst`): a number (`ival` if it fits `i32`, else
+//!     `fval` with the source text), a string (`sval`: `'...'`, `E'...'`,
+//!     `$$...$$`, or `U&'...'` with an optional `UESCAPE`), a bit string
+//!     (`bsval`: `B'...'`, `X'...'`), `TRUE` or `FALSE` (`boolval`), or
+//!     `NULL` (`isnull`);
+//!   - a name (a `ColumnRef` with one `String` field);
+//!   - a parameter `$n` (a `ParamRef`);
+//!   - an expression in parentheses. Parentheses make no `Node`, as in
+//!     PostgreSQL: the value keeps its own location, the target the location
+//!     of its first token (the outermost `(`);
+//! - a name (and an alias) is an identifier that is not a keyword
+//!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
+//!   as PostgreSQL cuts it. A keyword used as a name is not built yet;
 //! - any number of statements separated by `;`, with PostgreSQL's exact
 //!   `stmt_location` / `stmt_len`.
 //!
+//! Token values come from the crate's `values` decoders, which mirror
+//! `scan.l`; the grammar reads the token stream that `base_yylex` makes
+//! (comments seen by its lookahead, then dropped).
+//!
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
-//! [`Error::Unsupported`] at the first token that could not be handled.
+//! [`Error::Unsupported`] at the first token that could not be handled: a
+//! typed literal (`text 'x'`, `a $1`), an operator, a keyword used as a name.
 //!
 //! Every recursive descent goes through one depth guard, which bounds it by
 //! [`ParserOptions::max_depth`], so hostile nesting is
 //! [`Error::RecursionLimit`], never a stack overflow.
 
 use crate::error::{Error, Result};
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{tokenize_with_comments, Token, TokenKind};
+use crate::lookahead;
 use crate::protobuf::{
-    self, a_const, node, AConst, ColumnRef, Integer, LimitOption, Node, RawStmt, ResTarget,
-    SelectStmt, SetOperation, String as PgString, Token as PgToken,
+    self, a_const, node, AConst, BitString, Boolean, ColumnRef, Float, Integer, LimitOption, Node,
+    ParamRef, RawStmt, ResTarget, SelectStmt, SetOperation, String as PgString, Token as PgToken,
 };
+use crate::values::numbers::{self, ConstValue};
+use crate::values::{escapes, ident, strings, unicode};
 use crate::PG_VERSION_NUM;
-
-/// PostgreSQL truncates a longer identifier (`NAMEDATALEN - 1`); the seed
-/// grammar does not, so a longer name is Unsupported.
-const MAX_IDENT_BYTES: usize = 63;
 
 /// What [`parse`] returns: the shape of `pg_query::ParseResult` (6.1.1).
 ///
@@ -109,8 +120,9 @@ impl Default for ParserOptions {
 ///     Ok(protobuf::ParseResult { version: 170004, stmts: vec![] })
 /// );
 /// assert_eq!(parse("SELECT 1, a AS b").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert_eq!(parse("SELECT 'x', $1, NULL").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
-/// assert!(matches!(parse("SELECT 'x'"), Err(Error::Unsupported { offset: 7, .. })));
+/// assert!(matches!(parse("SELECT 'x'::text"), Err(Error::Unsupported { offset: 10, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
 /// assert!(matches!(parse(&deep), Err(Error::RecursionLimit { limit: 256, .. })));
@@ -123,10 +135,11 @@ pub fn parse(sql: &str) -> Result<ParseResult> {
 pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult> {
     crate::input::reject_nul(sql)?;
     crate::input::reject_oversized(sql)?;
-    let tokens = tokenize(sql)?;
+    let base = base_tokens(sql)?;
     let stmts = Parser {
         sql,
-        tokens: &tokens,
+        tokens: &base.tokens,
+        unicode: &base.unicode,
         pos: 0,
         depth: 0,
         max_depth: opts.max_depth,
@@ -140,6 +153,98 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     })
 }
 
+/// The tokens `base_yylex` (parser.c) hands the grammar, and the values of
+/// its `U&` tokens.
+struct BaseTokens {
+    /// The core scanner's tokens after the `_LA` rewrites, without comments
+    /// and without the `UESCAPE` clauses that `U&` tokens took.
+    tokens: Vec<Token>,
+    /// The decoded value of each `U&'...'` and `U&"..."` token, as
+    /// `(index in tokens, value)`, in index order.
+    unicode: Vec<(usize, String)>,
+}
+
+/// `base_yylex` over the whole input, as parser.c runs it:
+/// 1. lex with comments kept. libpg_query's patch 04 makes comments core
+///    scanner tokens, so the one-token peek of steps 2 and 3 sees them, and
+///    a comment blocks a rewrite or a `UESCAPE` clause: libpg_query rejects
+///    `SELECT 1 NOT /* c */ IN (1)` and `SELECT U&'x' /* c */ UESCAPE '!'`;
+/// 2. the `_LA` rewrites ([`lookahead::apply`]);
+/// 3. each `U&` token takes the `UESCAPE` clause right after it, if any
+///    ([`lookahead::unicode_escape`]), and is decoded ([`unicode`]);
+/// 4. drop the comments: the grammar never reads them.
+///
+/// `base_yylex` decodes a `U&` token when the grammar reads it, and the
+/// grammar reads every token unless an earlier one is a syntax error. So a
+/// bad `U&` token anywhere means PostgreSQL rejects the input, and its error
+/// is a syntax error here, like a lexer error.
+fn base_tokens(sql: &str) -> Result<BaseTokens> {
+    let mut core = tokenize_with_comments(sql)?;
+    lookahead::apply(&mut core);
+    let mut tokens = Vec::with_capacity(core.len());
+    let mut unicode = Vec::new();
+    let mut at = 0;
+    while let Some(token) = core.get(at) {
+        let mut next = at + 1;
+        match token.kind {
+            TokenKind::SqlComment | TokenKind::CComment => {
+                at = next;
+                continue;
+            }
+            TokenKind::UnicodeStringLiteral | TokenKind::UnicodeQuotedIdent => {
+                let clause = lookahead::unicode_escape(&core, at, |t| sconst_value(sql, t))?;
+                let (text, start) = (token.text(sql), token.span.start);
+                let value = if token.kind == TokenKind::UnicodeStringLiteral {
+                    unicode::usconst(text, clause.escape, start)?
+                } else {
+                    unicode::uident(text, clause.escape, start)?
+                };
+                unicode.push((tokens.len(), value));
+                next += clause.consumed;
+            }
+            _ => {}
+        }
+        tokens.push(token.clone());
+        at = next;
+    }
+    Ok(BaseTokens { tokens, unicode })
+}
+
+/// The value of an `SCONST` token that the scanner makes itself: `'...'`,
+/// `E'...'` or a dollar-quoted string. (`U&'...'` becomes an `SCONST` only
+/// in [`base_tokens`].)
+fn sconst_value(sql: &str, token: &Token) -> Result<String> {
+    let (text, start) = (token.text(sql), token.span.start);
+    match token.kind {
+        TokenKind::StringLiteral => strings::string_literal(text, start),
+        TokenKind::EscapeStringLiteral => escapes::escape_string(text, start),
+        TokenKind::DollarQuotedString => strings::dollar_quoted_string(text, start),
+        _ => Err(internal(
+            start,
+            "a string value of a token that is not a string",
+        )),
+    }
+}
+
+/// A broken invariant of this parser, never a verdict on the SQL: it fails
+/// closed as Unsupported.
+#[cold]
+fn internal(offset: usize, what: &str) -> Error {
+    Error::Unsupported {
+        feature: format!("internal: {what}"),
+        offset,
+    }
+}
+
+/// The `AConst` value of a decoded number or bit string.
+fn const_val(value: ConstValue) -> a_const::Val {
+    match value {
+        ConstValue::Integer(ival) => a_const::Val::Ival(Integer { ival }),
+        ConstValue::Float(fval) => a_const::Val::Fval(Float { fval }),
+        ConstValue::BitString(bsval) => a_const::Val::Bsval(BitString { bsval }),
+    }
+}
+
 /// A byte offset as the tree's `i32`. In range once `input::reject_oversized`
 /// passed; checked again so no cast can wrap.
 fn offset_i32(offset: usize) -> Result<i32> {
@@ -149,10 +254,62 @@ fn offset_i32(offset: usize) -> Result<i32> {
     })
 }
 
-/// A cursor over the comment-free tokens of one input.
+/// The gram.y token a lexer token is, for the checks of what may follow an
+/// expression. Lexer kinds that `base_yylex` hands the grammar as the same
+/// token are one class, so a rule proven for one holds for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// `ICONST` or `FCONST`.
+    Number,
+    /// `BCONST` or `XCONST`.
+    BitString,
+    /// `SCONST`: `'...'`, `E'...'`, a dollar-quoted string, or `U&'...'`.
+    String,
+    /// `PARAM`: `$n`.
+    Param,
+    /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`.
+    Name,
+    /// Anything else.
+    Other,
+}
+
+fn class(token: &Token) -> Class {
+    match token.kind {
+        TokenKind::IntegerLiteral | TokenKind::FloatLiteral => Class::Number,
+        TokenKind::BitStringLiteral | TokenKind::HexStringLiteral => Class::BitString,
+        TokenKind::StringLiteral
+        | TokenKind::EscapeStringLiteral
+        | TokenKind::DollarQuotedString
+        | TokenKind::UnicodeStringLiteral => Class::String,
+        TokenKind::Param(_) => Class::Param,
+        TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent => Class::Name,
+        _ => Class::Other,
+    }
+}
+
+/// Whether the oracle rejects `token` right after a complete expression
+/// (`SELECT e <token>`, `SELECT (e <token>)`) or after an alias. Proven for
+/// each class with `dump-ast` (corpus/negative/m2 and m2b):
+/// - a number or bit string: always (`SELECT 'a' 1`, `SELECT a B'1'`);
+/// - a name: always inside parentheses (`SELECT (a "b")`) and after an
+///   alias (`SELECT 1 "a" b`); right after a target it is the alias;
+/// - a string or `$n`: unless `bare_name`, i.e. the expression is exactly
+///   one name token, not in parentheses. Then it is a typed literal
+///   (`SELECT a 'x'`, `SELECT "a" $1`), which is not built yet (M2c).
+fn ends_expression(token: &Token, bare_name: bool) -> bool {
+    match class(token) {
+        Class::Number | Class::BitString | Class::Name => true,
+        Class::String | Class::Param => !bare_name,
+        Class::Other => false,
+    }
+}
+
+/// A cursor over the tokens [`base_tokens`] gives.
 struct Parser<'a> {
     sql: &'a str,
     tokens: &'a [Token],
+    /// [`BaseTokens::unicode`].
+    unicode: &'a [(usize, String)],
     pos: usize,
     /// Nesting levels open now (see [`Parser::enter`]).
     depth: usize,
@@ -241,13 +398,13 @@ impl<'a> Parser<'a> {
         let mut target_list = Vec::new();
         if !self.at_stmt_end() {
             loop {
-                let (target, has_alias) = self.parse_target()?;
+                let (target, bare_name) = self.parse_target()?;
                 target_list.push(target);
                 match self.peek() {
                     None => break,
                     Some(t) if t.kind == TokenKind::Semicolon => break,
                     Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) => return Err(self.after_target(t, has_alias)),
+                    Some(t) => return Err(self.after_target(t, bare_name)),
                 }
             }
         }
@@ -262,46 +419,40 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `expr [[AS] alias]` as a `ResTarget`, and whether it has an alias.
+    /// `expr [[AS] alias]` as a `ResTarget`, and whether the target is one
+    /// bare name with no alias (see [`ends_expression`]).
     fn parse_target(&mut self) -> Result<(Node, bool)> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
+        let start = self.pos;
         let val = self.parse_expr()?;
+        let bare_name = self.is_bare_name(start);
 
         let name = match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
                 self.bump();
                 match self.peek() {
-                    Some(alias) => match self.bare_name(alias) {
-                        Some(name) => {
-                            self.bump();
-                            Some(name)
-                        }
-                        // PostgreSQL: `SELECT 1 AS ,`, `SELECT 1 AS;`, `SELECT 1 AS 2`.
-                        None if matches!(alias.kind, TokenKind::Comma | TokenKind::Semicolon)
-                            || self.seed_integer(alias).is_some() =>
-                        {
-                            return Err(self.syntax(Some(alias)));
-                        }
-                        None => return Err(self.unsupported(alias, "alias after AS")),
-                    },
+                    Some(alias) if class(alias) == Class::Name => Some(self.take_name(alias)?),
+                    // PostgreSQL: `SELECT 1 AS ,`, `SELECT 1 AS;`, `SELECT 1 AS 2`,
+                    // `AS 1.5`, `AS 'x'`, `AS B'1'`, `AS $1`.
+                    Some(alias)
+                        if matches!(alias.kind, TokenKind::Comma | TokenKind::Semicolon)
+                            || ends_expression(alias, false) =>
+                    {
+                        return Err(self.syntax(Some(alias)));
+                    }
+                    Some(alias) => return Err(self.unsupported(alias, "alias after AS")),
                     // PostgreSQL: `SELECT 1 AS` is a syntax error at end of input.
                     None => return Err(self.syntax(None)),
                 }
             }
-            Some(t) => match self.bare_name(t) {
-                Some(name) => {
-                    self.bump();
-                    Some(name)
-                }
-                None => None,
-            },
-            None => None,
+            Some(t) if class(t) == Class::Name => Some(self.take_name(t)?),
+            _ => None,
         };
-        let has_alias = name.is_some();
+        let bare_name = bare_name && name.is_none();
         let target = ResTarget {
             name: name.unwrap_or_default(),
             indirection: Vec::new(),
@@ -312,11 +463,21 @@ impl<'a> Parser<'a> {
             Node {
                 node: Some(node::Node::ResTarget(Box::new(target))),
             },
-            has_alias,
+            bare_name,
         ))
     }
 
-    /// `integer | name | '(' expr ')'`. Parentheses make no `Node`.
+    /// Whether the expression that started at token `start` and ended just
+    /// before the cursor is one name token, with no parentheses.
+    fn is_bare_name(&self, start: usize) -> bool {
+        self.pos == start + 1
+            && self
+                .tokens
+                .get(start)
+                .is_some_and(|t| class(t) == Class::Name)
+    }
+
+    /// constant | name | `$n` | '(' expr ')'. Parentheses make no `Node`.
     ///
     /// The recursion (this and [`Parser::parse_paren_expr`]) passes only a
     /// `Box`: a `Node` is 584 bytes, and a debug frame holding a few of them
@@ -329,7 +490,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An expression that is not parenthesized, at `token`.
+    /// An expression that is not parenthesized, at `token` (the cursor).
     ///
     /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
     /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
@@ -340,37 +501,66 @@ impl<'a> Parser<'a> {
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
-        let node = if let Some(ival) = self.seed_integer(token) {
+        let text = token.text(self.sql);
+        let constant = |val| {
             node::Node::AConst(AConst {
                 isnull: false,
                 location,
-                val: Some(a_const::Val::Ival(Integer { ival })),
+                val: Some(val),
             })
-        } else if let Some(sval) = self.bare_name(token) {
-            node::Node::ColumnRef(ColumnRef {
-                fields: vec![Node {
-                    node: Some(node::Node::String(PgString { sval })),
-                }],
+        };
+        let string = |sval| constant(a_const::Val::Sval(PgString { sval }));
+        let boolean = |boolval| constant(a_const::Val::Boolval(Boolean { boolval }));
+        let node = match token.kind {
+            // process_integer_literal: ival if it fits int32, else fval.
+            TokenKind::IntegerLiteral => constant(const_val(numbers::number(text))),
+            // scan.l {numeric} and {real}: always fval, the text verbatim.
+            TokenKind::FloatLiteral => constant(const_val(ConstValue::Float(text.to_owned()))),
+            TokenKind::BitStringLiteral | TokenKind::HexStringLiteral => {
+                constant(const_val(numbers::bit_string(text, token.span.start)?))
+            }
+            TokenKind::StringLiteral
+            | TokenKind::EscapeStringLiteral
+            | TokenKind::DollarQuotedString => string(sconst_value(self.sql, token)?),
+            TokenKind::UnicodeStringLiteral => string(self.unicode_value(token)?),
+            // gram.y `PARAM`: the number scan.l computed, unchecked.
+            TokenKind::Param(number) => node::Node::ParamRef(ParamRef { number, location }),
+            TokenKind::Keyword {
+                token: PgToken::TrueP,
+                ..
+            } => boolean(true),
+            TokenKind::Keyword {
+                token: PgToken::FalseP,
+                ..
+            } => boolean(false),
+            TokenKind::Keyword {
+                token: PgToken::NullP,
+                ..
+            } => node::Node::AConst(AConst {
+                isnull: true,
                 location,
-            })
-        } else if matches!(
-            token.kind,
-            TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen
-        ) {
-            return Err(self.syntax(Some(token)));
-        } else {
-            return Err(self.unsupported(token, "expression"));
+                val: None,
+            }),
+            TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent => {
+                node::Node::ColumnRef(ColumnRef {
+                    fields: vec![Node {
+                        node: Some(node::Node::String(PgString {
+                            sval: self.name_value(token)?,
+                        })),
+                    }],
+                    location,
+                })
+            }
+            TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen => {
+                return Err(self.syntax(Some(token)));
+            }
+            _ => return Err(self.unsupported(token, "expression")),
         };
         self.bump();
         Ok(Box::new(Node { node: Some(node) }))
     }
 
     /// `'(' expr ')'`, at the `(` token `open`, one nesting level deeper.
-    ///
-    /// After the inner expression the oracle rejects an integer or a name
-    /// (`SELECT (1 2)`, `SELECT (1 a)`, `SELECT (a b)`, `SELECT ((1) 2)`), `;`
-    /// (`SELECT (1;`) and the end of input (`SELECT (1`). Anything else may
-    /// be valid (`,` makes a row, an operator, `.`, ...), so it is Unsupported.
     ///
     /// This frame is on the recursion, so it holds as little as it can (no
     /// `?`, whose temporaries cost stack in a debug build); the checks after
@@ -382,17 +572,26 @@ impl<'a> Parser<'a> {
             return Err(e);
         }
         self.bump();
+        let start = self.pos;
         let inner = self.parse_expr();
         self.leave();
         match inner {
-            Ok(inner) => self.close_paren(inner),
+            Ok(inner) => self.close_paren(inner, start),
             Err(e) => Err(e),
         }
     }
 
-    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`].
+    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`],
+    /// which started at token `start`.
+    ///
+    /// After the inner expression the oracle rejects what
+    /// [`ends_expression`] names (`SELECT (1 2)`, `SELECT (a b)`,
+    /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`) and the
+    /// end of input (`SELECT (1`). Anything else may be valid (`,` makes a
+    /// row, an operator, `.`, a typed literal `(a 'x')`, ...), so it is
+    /// Unsupported.
     #[inline(never)]
-    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
+    fn close_paren(&mut self, inner: Box<Node>, start: usize) -> Result<Box<Node>> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
@@ -400,8 +599,7 @@ impl<'a> Parser<'a> {
             }
             Some(t)
                 if t.kind == TokenKind::Semicolon
-                    || self.seed_integer(t).is_some()
-                    || self.bare_name(t).is_some() =>
+                    || ends_expression(t, self.is_bare_name(start)) =>
             {
                 Err(self.syntax(Some(t)))
             }
@@ -411,15 +609,13 @@ impl<'a> Parser<'a> {
     }
 
     /// A token after a whole target that is not `,`, `;` or the end. The oracle
-    /// rejects an integer there (`SELECT 1 1`, `SELECT a 1`, `SELECT 1 a 2`),
-    /// a name after an alias (`SELECT 1 a b`, `SELECT 1 AS a b`) and `)` with
-    /// no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`). Anything else
-    /// may be valid (an operator, `FROM`, `::`, ...), so it is Unsupported.
-    fn after_target(&self, token: &Token, has_alias: bool) -> Error {
-        if token.kind == TokenKind::RParen
-            || self.seed_integer(token).is_some()
-            || (has_alias && self.bare_name(token).is_some())
-        {
+    /// rejects `)` with no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`)
+    /// and what [`ends_expression`] names (`SELECT 1 1`, `SELECT 1 a b`,
+    /// `SELECT 'a' 'b'`, `SELECT 1 a 'x'`). Anything else may be valid (an
+    /// operator, `FROM`, `::`, a keyword label, a typed literal, ...), so it
+    /// is Unsupported.
+    fn after_target(&self, token: &Token, bare_name: bool) -> Error {
+        if token.kind == TokenKind::RParen || ends_expression(token, bare_name) {
             self.syntax(Some(token))
         } else {
             self.unsupported(token, "token after a target")
@@ -430,33 +626,38 @@ impl<'a> Parser<'a> {
         self.peek().is_none_or(|t| t.kind == TokenKind::Semicolon)
     }
 
-    /// A decimal integer literal (digits only) that fits `i32`, so PostgreSQL
-    /// makes it an `Integer` (leading zeros included: `007` is 7). Hex, octal,
-    /// binary, underscores and overflow (a `Float`) are not the seed grammar.
-    fn seed_integer(&self, token: &Token) -> Option<i32> {
-        if token.kind != TokenKind::IntegerLiteral {
-            return None;
-        }
-        let text = token.text(self.sql);
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        text.bytes().try_fold(0i32, |n, b| {
-            n.checked_mul(10)?.checked_add(i32::from(b - b'0'))
-        })
+    /// The name of the [`Class::Name`] token `token` at the cursor, and move
+    /// past it.
+    fn take_name(&mut self, token: &Token) -> Result<String> {
+        let name = self.name_value(token)?;
+        self.bump();
+        Ok(name)
     }
 
-    /// An unquoted, non-keyword, ASCII identifier of at most 63 bytes,
-    /// downcased the way PostgreSQL downcases ASCII.
-    fn bare_name(&self, token: &Token) -> Option<String> {
-        if token.kind != TokenKind::Ident {
-            return None;
+    /// The name a [`Class::Name`] token at the cursor stands for: downcased
+    /// if it is not quoted, and cut to 63 bytes ([`ident`], [`unicode`]).
+    fn name_value(&self, token: &Token) -> Result<String> {
+        let (text, start) = (token.text(self.sql), token.span.start);
+        match token.kind {
+            TokenKind::Ident => Ok(ident::ident(text)),
+            TokenKind::QuotedIdent => ident::quoted_ident(text, start),
+            TokenKind::UnicodeQuotedIdent => self.unicode_value(token),
+            _ => Err(internal(
+                start,
+                "a name value of a token that is not a name",
+            )),
         }
-        let text = token.text(self.sql);
-        if text.is_empty() || text.len() > MAX_IDENT_BYTES || !text.is_ascii() {
-            return None;
-        }
-        Some(text.to_ascii_lowercase())
+    }
+
+    /// The value [`base_tokens`] decoded for the `U&` token `token` at the
+    /// cursor.
+    fn unicode_value(&self, token: &Token) -> Result<String> {
+        self.unicode
+            .binary_search_by_key(&self.pos, |(at, _)| *at)
+            .ok()
+            .and_then(|i| self.unicode.get(i))
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| internal(token.span.start, "a U& token with no decoded value"))
     }
 
     /// PostgreSQL's message for a token it cannot shift, or for end of input.
@@ -726,48 +927,265 @@ mod tests {
         }
     }
 
+    fn aconst(val: Option<a_const::Val>, location: i32) -> Node {
+        Node {
+            node: Some(node::Node::AConst(AConst {
+                isnull: val.is_none(),
+                location,
+                val,
+            })),
+        }
+    }
+
+    fn sval(sval: &str) -> Option<a_const::Val> {
+        Some(a_const::Val::Sval(PgString { sval: sval.into() }))
+    }
+
+    fn fval(fval: &str) -> Option<a_const::Val> {
+        Some(a_const::Val::Fval(Float { fval: fval.into() }))
+    }
+
+    fn bsval(bsval: &str) -> Option<a_const::Val> {
+        Some(a_const::Val::Bsval(BitString {
+            bsval: bsval.into(),
+        }))
+    }
+
+    fn ival(ival: i32) -> Option<a_const::Val> {
+        Some(a_const::Val::Ival(Integer { ival }))
+    }
+
+    fn boolval(boolval: bool) -> Option<a_const::Val> {
+        Some(a_const::Val::Boolval(Boolean { boolval }))
+    }
+
+    fn param(number: i32, location: i32) -> Node {
+        Node {
+            node: Some(node::Node::ParamRef(ParamRef { number, location })),
+        }
+    }
+
+    /// The byte offset of the first `needle` in `sql`, as a tree location.
+    fn at(sql: &str, needle: &str) -> i32 {
+        let offset = sql.find(needle).expect("needle is in the SQL");
+        i32::try_from(offset).expect("small offset")
+    }
+
+    /// One `SELECT` whose targets are `(value, alias, needle)`: each target
+    /// and its value start at `needle`.
+    fn one_select(
+        sql: &str,
+        targets: &[(Option<a_const::Val>, &str, &str)],
+    ) -> protobuf::ParseResult {
+        let targets = targets
+            .iter()
+            .map(|(val, name, needle)| {
+                target(aconst(val.clone(), at(sql, needle)), name, at(sql, needle))
+            })
+            .collect();
+        protobuf::ParseResult {
+            version: 170004,
+            stmts: vec![select(targets, 0, 0)],
+        }
+    }
+
+    /// Constants, each value as the oracle prints it (`dump-ast`; the
+    /// corpus gate compares many more in corpus/sql/m2b/values.sql).
+    #[test]
+    fn constant_values_match_the_oracle_dump() {
+        let sql = "SELECT 'a''b', E'\\x41\\n', $t$x$$y$t$, U&'d!0061t' UESCAPE '!' AS u, 'p'\n'q'";
+        assert_eq!(
+            tree(sql),
+            Ok(one_select(
+                sql,
+                &[
+                    (sval("a'b"), "", "'a"),
+                    (sval("A\n"), "", "E'"),
+                    (sval("x$$y"), "", "$t$"),
+                    (sval("dat"), "u", "U&"),
+                    (sval("pq"), "", "'p'"),
+                ]
+            ))
+        );
+        let sql = "SELECT 2147483648, 0x1F, 1_000.5_0, 0x8000_0000, .25, B'12', X'G', b'1'\n'0'";
+        assert_eq!(
+            tree(sql),
+            Ok(one_select(
+                sql,
+                &[
+                    (fval("2147483648"), "", "2147"),
+                    (ival(31), "", "0x1F"),
+                    (fval("1_000.5_0"), "", "1_000"),
+                    (fval("0x8000_0000"), "", "0x8"),
+                    (fval(".25"), "", ".25"),
+                    (bsval("b12"), "", "B'"),
+                    (bsval("xG"), "", "X'"),
+                    (bsval("b10"), "", "b'"),
+                ]
+            ))
+        );
+        let sql = "SELECT TRUE, false AS f, NULL n";
+        assert_eq!(
+            tree(sql),
+            Ok(one_select(
+                sql,
+                &[
+                    (boolval(true), "", "TRUE"),
+                    (boolval(false), "f", "false"),
+                    (None, "n", "NULL"),
+                ]
+            ))
+        );
+    }
+
+    /// `$n` is a ParamRef with the number scan.l computed: no range check.
+    #[test]
+    fn params_match_the_oracle_dump() {
+        let sql = "SELECT $0, $1 AS a, $2147483648 b, ($4294967296)";
+        let expected = protobuf::ParseResult {
+            version: 170004,
+            stmts: vec![select(
+                vec![
+                    target(param(0, 7), "", 7),
+                    target(param(1, 11), "a", 11),
+                    target(param(i32::MIN, 20), "b", 20),
+                    target(param(0, 36), "", 35),
+                ],
+                0,
+                0,
+            )],
+        };
+        assert_eq!(tree(sql), Ok(expected));
+    }
+
+    /// Quoted names keep their case, `U&` names are decoded and then cut,
+    /// unquoted names are downcased (ASCII only) and cut to 63 bytes.
+    #[test]
+    fn name_values_match_the_oracle_dump() {
+        let a64 = "A".repeat(64);
+        let a63 = "a".repeat(63);
+        let u = format!("U&\"{}\\00e9bcd\"", "a".repeat(60));
+        let sql = format!(
+            "SELECT \"Quoted\", \"a\"\"b\" \"Y\", ÉCOLE AS U&\"!0041\" UESCAPE '!', {a64}, {u}"
+        );
+        let cut = format!("{}éb", "a".repeat(60));
+        let expected = protobuf::ParseResult {
+            version: 170004,
+            stmts: vec![select(
+                vec![
+                    target(col("Quoted", 7), "", 7),
+                    target(col("a\"b", 17), "Y", 17),
+                    target(col("École", 29), "A", 29),
+                    target(col(&a63, at(&sql, &a64)), "", at(&sql, &a64)),
+                    target(col(&cut, at(&sql, "U&\"aaa")), "", at(&sql, "U&\"aaa")),
+                ],
+                0,
+                0,
+            )],
+        };
+        assert_eq!(tree(&sql), Ok(expected));
+    }
+
+    /// The `UESCAPE` peek runs on the stream with comments, as in
+    /// libpg_query (patch 04): a comment before `UESCAPE` leaves it a label
+    /// (Unsupported here), and one after it is the base_yylex error.
+    #[test]
+    fn comments_block_the_uescape_clause() {
+        let sql = "SELECT U&'x' UESCAPE /* c */ '!'";
+        assert_eq!(
+            parse(sql),
+            Err(Error::Syntax {
+                message: "UESCAPE must be followed by a simple string literal".into(),
+                offset: 21,
+            })
+        );
+        for sql in [
+            "SELECT U&'x' /* c */ UESCAPE '!'",
+            "SELECT U&'x' -- ccc\n UESCAPE '!'",
+        ] {
+            assert!(
+                matches!(parse(sql), Err(Error::Unsupported { offset: 21, .. })),
+                "{sql:?}: {:?}",
+                parse(sql)
+            );
+        }
+        let sql = "SELECT U&'!0041' UESCAPE '!' /* c */ a";
+        assert_eq!(tree(sql), Ok(one_select(sql, &[(sval("A"), "a", "U&")])));
+    }
+
+    /// Values PostgreSQL rejects, in a form the lexer accepts: the decoders
+    /// and the base_yylex peek reject them as syntax errors, wherever they
+    /// are in the input (each checked with dump-ast; corpus/negative/m2b).
+    #[test]
+    fn invalid_values_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT U&'\\0000'", 10),
+            ("SELECT U&'\\00G0'", 10),
+            ("SELECT U&'\\D800'", 15),
+            ("SELECT U&'\\+110000'", 10),
+            ("SELECT U&\"\\0000\"", 10),
+            ("SELECT U&'!0000' UESCAPE '!'", 10),
+            ("SELECT U&'x' UESCAPE 1", 21),
+            ("SELECT U&'x' UESCAPE U&'!'", 21),
+            ("SELECT U&'x' UESCAPE 'a'", 21),
+            ("SELECT U&'x' UESCAPE '!!'", 21),
+            ("SELECT U&'x' UESCAPE", 20),
+            ("SELECT 1; SELECT U&'\\0000'", 20),
+            ("SELECT 'x'::int, U&'\\0000'", 20),
+            ("SELECT U&'x' UESCAPE '!' '!'", 25),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
     /// Outside the seed grammar, input that PostgreSQL may accept is
     /// Unsupported (never Syntax, never Ok) at the first token not handled.
     #[test]
     fn outside_the_seed_grammar_is_unsupported() {
-        let name64 = "a".repeat(64);
         for (sql, offset) in [
             ("SELEC 2", 0),
             ("1", 0),
             ("( ;", 0),
             ("\"N\"'x'", 0),
-            ("; ; select null, TRUE, False", 11),
             ("VALUES (1)", 0),
-            ("SELECT 'x'", 7),
-            ("SELECT 1 AS one, 'hi'", 17),
-            ("SELECT \"Quoted\"", 7),
             ("SELECT *", 7),
             ("SELECT 1 + 2", 9),
             ("SELECT a.b", 8),
             ("SELECT a::int", 8),
+            ("SELECT 'x'::text", 10),
             ("SELECT a FROM t", 9),
             ("SELECT 1 AS AS", 12),
             ("SELECT 1 AS a AS b", 14),
-            ("SELECT 1 AS \"A\"", 12),
             ("SELECT 1 from", 9),
-            ("SELECT 2147483648", 7),
-            ("SELECT 1_000", 7),
-            ("SELECT 0x1F", 7),
-            ("SELECT 1.5", 7),
-            ("SELECT café", 7),
-            (&format!("SELECT {name64}"), 7),
-            (&format!("SELECT 1 AS {name64}"), 12),
-            (&format!("SELECT 1 {name64}"), 9),
             ("SELECT (1, 2)", 9),
             ("SELECT (a).b", 10),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
-            ("SELECT ('x')", 8),
             ("SELECT (SELECT 1)", 8),
             ("SELECT (1 + 2)", 10),
             ("SELECT -1", 7),
-            ("SELECT $1", 7),
-            ("SELECT 1; SELECT 'x'; SELECT 1 1", 17),
+            // A string or $n right after one bare name is a typed literal
+            // (M2c), in or out of parentheses.
+            ("SELECT a 'x'", 9),
+            ("SELECT \"a\" E'x'", 11),
+            ("SELECT U&\"a\" $$x$$", 13),
+            ("SELECT a $1", 9),
+            ("SELECT (a 'x')", 10),
+            ("SELECT int 'x'", 7),
+            ("SELECT N'x'", 7),
+            // A keyword used as a name or label is not built yet.
+            ("SELECT 1 TRUE", 9),
+            ("SELECT 1 AS TRUE", 12),
+            ("SELECT 1 uescape", 9),
+            ("SELECT name", 7),
+            // The comment blocks the UESCAPE clause, so UESCAPE is a label.
+            ("SELECT U&'x' /* c */ UESCAPE '!'", 21),
+            ("SELECT U&'x' /* c */ UESCAPE", 21),
+            ("SELECT 1; SELECT 'x'::int; SELECT 1 1", 20),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),

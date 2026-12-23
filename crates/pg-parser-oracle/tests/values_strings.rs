@@ -6,7 +6,7 @@
 //! token text that `pg_parser::scan` cuts out. When the oracle rejects the
 //! SQL, pg-parser must not produce a value either.
 //!
-//! `pg_parser::values` is private until the parser uses it (M2b-13), so this
+//! `pg_parser::values` is private (only its parser and lexer use it), so this
 //! test compiles the same source file as its own module. `crate::error` in
 //! that file resolves to `pg_parser::error` through the `use` below.
 

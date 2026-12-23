@@ -8,7 +8,7 @@
 //! with `values::unicode`. Both must give the same value, or both must reject
 //! with the same message.
 //!
-//! `values` and `lookahead` are private until the parser uses them (M2b-13),
+//! `values` and `lookahead` are private to pg-parser (its parser uses them),
 //! so this test compiles the same source files as its own modules, as
 //! `values_ident.rs` does. The `use` items below make their `crate::` paths
 //! resolve to `pg_parser`. The `UESCAPE` string's own value comes from the
@@ -22,6 +22,11 @@ use pg_query::NodeEnum;
 
 #[path = "../../pg-parser/src/values"]
 mod values {
+    // unicode.rs builds its literals with these two decoders.
+    #[allow(dead_code)]
+    pub mod ident;
+    #[allow(dead_code)]
+    pub mod strings;
     #[allow(dead_code)]
     pub mod unicode;
 }
