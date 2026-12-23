@@ -20,6 +20,8 @@ pub mod parser;
 pub mod plpgsql;
 pub mod protobuf;
 pub mod splitter;
+#[cfg_attr(not(test), allow(dead_code))] // Unused until the parser wires it in (M2b-13).
+mod values;
 
 pub use deparse::deparse;
 pub use error::{Error, Result, Span};
