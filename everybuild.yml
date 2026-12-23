@@ -80,6 +80,7 @@ pipelines:
           set -euo pipefail
           if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
           cargo test -p pg-parser-oracle
+          cargo run -p pg-parser-oracle -- check --mode parse --baseline corpus/parse-unsupported.txt corpus/
           echo "PG-PARSER ORACLE GATE: PASS"
           EOF
         needs: [setup]

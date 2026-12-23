@@ -127,22 +127,15 @@ const PARSE_STACK: usize = 256 * 1024 * 1024;
 /// is rebuilt (M2a-8), so input with a statement that the oracle accepts is a
 /// mismatch here; only statement-free input and rejected input match.
 pub fn diff_parse(sql: &str) -> ParseDiff {
-    std::thread::scope(|scope| {
-        let spawned = std::thread::Builder::new()
-            .stack_size(PARSE_STACK)
-            .spawn_scoped(scope, || diff_parse_on_this_thread(sql));
-        match spawned {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(e) => ParseDiff {
-                oracle_ok: false,
-                pure_ok: false,
-                matched: false,
-                detail: Some(format!("could not start the parse thread: {e}")),
-            },
-        }
-    })
+    on_parse_stack(
+        || diff_parse_on_this_thread(sql),
+        |e| ParseDiff {
+            oracle_ok: false,
+            pure_ok: false,
+            matched: false,
+            detail: Some(e),
+        },
+    )
 }
 
 fn diff_parse_on_this_thread(sql: &str) -> ParseDiff {
@@ -178,6 +171,188 @@ fn diff_parse_on_this_thread(sql: &str) -> ParseDiff {
                 "FAIL-OPEN: oracle rejected ({oe}), pg_parser accepted"
             )),
         },
+    }
+}
+
+/// Where `check --mode parse` puts one unit (one statement, or a whole block
+/// that the oracle cannot split). See [`classify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Both accept with exactly equal trees, or both reject (pg-parser with a
+    /// real syntax or lexer error, not Unsupported and not RecursionLimit).
+    Equal,
+    /// pg-parser returned [`pg_parser::Error::Unsupported`]: the grammar is
+    /// not built yet. Never a pass, even when the oracle also rejects.
+    Unsupported,
+    /// Both accept with different trees, or the oracle accepts and pg-parser
+    /// rejects with a syntax or lexer error (or RecursionLimit on a tree that
+    /// is not deep).
+    Mismatch(String),
+    /// The oracle rejects and pg-parser accepts. The worst bucket.
+    FailOpen(String),
+    /// pg-parser hit its depth bound ([`pg_parser::Error::RecursionLimit`]),
+    /// and the oracle's tree is deeper than that bound, or the oracle rejects.
+    Depth,
+    /// The oracle failed without a PostgreSQL verdict (for example a protobuf
+    /// decode error). A failure, so it is investigated, never binned.
+    OracleError(String),
+}
+
+impl Outcome {
+    /// True for the buckets that fail the check: mismatch, fail-open and
+    /// oracle-error.
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Mismatch(_) | Outcome::FailOpen(_) | Outcome::OracleError(_)
+        )
+    }
+}
+
+/// Sort one unit into a bucket from the two parsers' results. Pure: it parses
+/// nothing, so a test can feed it fabricated results.
+///
+/// The order of the checks decides the overlaps:
+/// 1. An oracle error that is not a PostgreSQL rejection is `OracleError`,
+///    whatever pg-parser did, so it is never hidden in `Unsupported`.
+/// 2. pg-parser `Unsupported` is `Unsupported`, whatever the oracle did.
+/// 3. pg-parser `RecursionLimit` is `Depth` if the oracle rejects or its tree
+///    nests more [`Node`](pg_query::protobuf::Node)s than the default
+///    [`pg_parser::ParserOptions::max_depth`]; on a shallower tree it is a
+///    `Mismatch` (the bound fired on valid SQL it should have parsed).
+/// 4. Then accept/reject parity and, if both accept, [`compare_trees`].
+///
+/// A deep tree needs a big stack (the comparison recurses); call this on a
+/// thread like [`check_parse_block`]'s.
+pub fn classify(
+    oracle: &Result<pg_query::protobuf::ParseResult, pg_query::Error>,
+    pure: &pg_parser::Result<pg_parser::protobuf::ParseResult>,
+) -> Outcome {
+    use pg_parser::Error as E;
+    let oracle = match oracle {
+        Ok(tree) => Ok(tree),
+        Err(pg_query::Error::Parse(message)) => Err(message),
+        Err(e) => return Outcome::OracleError(format!("oracle failed without a verdict: {e}")),
+    };
+    match (oracle, pure) {
+        (_, Err(E::Unsupported { .. })) => Outcome::Unsupported,
+        (Err(_), Err(E::RecursionLimit { .. })) => Outcome::Depth,
+        (Ok(tree), Err(pe @ E::RecursionLimit { .. })) => {
+            let max = pg_parser::ParserOptions::default().max_depth;
+            match node_depth(tree) {
+                Ok(depth) if depth > max => Outcome::Depth,
+                Ok(depth) => Outcome::Mismatch(format!(
+                    "oracle accepted a tree {depth} Nodes deep (bound {max}), pg_parser rejected: {pe}"
+                )),
+                Err(e) => Outcome::OracleError(format!("oracle tree depth: {e}")),
+            }
+        }
+        (Err(_), Err(_)) => Outcome::Equal,
+        (Ok(_), Err(pe)) => Outcome::Mismatch(format!("oracle accepted, pg_parser rejected: {pe}")),
+        (Err(oe), Ok(_)) => {
+            Outcome::FailOpen(format!("oracle rejected ({oe}), pg_parser accepted"))
+        }
+        (Ok(o), Ok(p)) => match compare_trees(p, o) {
+            Ok(()) => Outcome::Equal,
+            Err(e) => Outcome::Mismatch(e.to_string()),
+        },
+    }
+}
+
+/// Split `block` into parse units and [`classify`] each one.
+///
+/// If `pg_query::split_with_parser(block)` succeeds with at least one
+/// statement, each statement's text is one unit: both parsers parse that same
+/// substring. Otherwise (the oracle rejects the block, or it holds no
+/// statement, e.g. only comments) the whole block is one unit.
+///
+/// Runs on its own thread with a 256 MiB stack, like [`diff_parse`].
+pub fn check_parse_block(block: &str) -> Vec<Outcome> {
+    on_parse_stack(
+        || check_parse_block_on_this_thread(block),
+        |e| vec![Outcome::OracleError(e)],
+    )
+}
+
+fn check_parse_block_on_this_thread(block: &str) -> Vec<Outcome> {
+    let units = match pg_query::split_with_parser(block) {
+        Ok(stmts) if !stmts.is_empty() => stmts,
+        _ => vec![block],
+    };
+    units
+        .into_iter()
+        .map(|unit| {
+            let oracle = pg_query::parse(unit).map(|r| r.protobuf);
+            let pure = pg_parser::parse(unit);
+            classify(&oracle, &pure)
+        })
+        .collect()
+}
+
+/// Run `f` on a thread with a [`PARSE_STACK`] stack; `on_spawn_error` builds
+/// the result if the thread cannot start. A panic in `f` is re-raised here.
+fn on_parse_stack<'a, T: Send>(
+    f: impl FnOnce() -> T + Send + 'a,
+    on_spawn_error: impl FnOnce(String) -> T,
+) -> T {
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .stack_size(PARSE_STACK)
+            .spawn_scoped(scope, f);
+        match spawned {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(e) => on_spawn_error(format!("could not start the parse thread: {e}")),
+        }
+    })
+}
+
+/// The deepest chain of nested [`Node`](pg_query::protobuf::Node)s in `tree`.
+///
+/// A `Node` is the `{"node": {"<Variant>": {...}}}` wrapper in the tree's
+/// serde JSON. The JSON is walked with its own stack, so depth never grows
+/// the thread's stack (serialization itself still recurses).
+pub fn node_depth(tree: &pg_query::protobuf::ParseResult) -> Result<usize, String> {
+    use serde_json::Value;
+    let json = serde_json::to_value(tree).map_err(|e| e.to_string())?;
+    let mut deepest = 0;
+    // (value, Nodes above and including it)
+    let mut work = vec![(&json, 0usize)];
+    while let Some((value, depth)) = work.pop() {
+        match value {
+            Value::Object(map) => {
+                let depth = if is_node_wrapper(map) {
+                    depth + 1
+                } else {
+                    depth
+                };
+                deepest = deepest.max(depth);
+                work.extend(map.values().map(|v| (v, depth)));
+            }
+            Value::Array(items) => work.extend(items.iter().map(|v| (v, depth))),
+            _ => {}
+        }
+    }
+    Ok(deepest)
+}
+
+/// A `Node` in serde JSON: exactly one key, `node`, holding null or a
+/// one-key object named for a variant (`AExpr`, `SelectStmt`, ...). SortBy's
+/// own `node` field holds `{"node": ...}` (lowercase), so it is not one.
+fn is_node_wrapper(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if map.len() != 1 {
+        return false;
+    }
+    match map.get("node") {
+        Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(inner)) => {
+            inner.len() == 1
+                && inner
+                    .keys()
+                    .all(|k| k.starts_with(|c: char| c.is_ascii_uppercase()))
+        }
+        _ => false,
     }
 }
 
@@ -1037,6 +1212,212 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("deep walk thread panicked");
+    }
+
+    // ---- classify: one fabricated case per bucket ----
+
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(PARSE_STACK)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("test thread panicked")
+    }
+
+    fn oracle_tree(sql: &str) -> theirs::ParseResult {
+        pg_query::parse(sql)
+            .unwrap_or_else(|e| panic!("oracle rejected {sql:?}: {e}"))
+            .protobuf
+    }
+
+    /// A real PostgreSQL rejection, as pg_query reports one.
+    fn pg_rejects() -> Result<theirs::ParseResult, pg_query::Error> {
+        let e = pg_query::parse("SELECT FROM;").expect_err("oracle rejects SELECT FROM;");
+        assert!(matches!(e, pg_query::Error::Parse(_)), "{e:?}");
+        Err(e)
+    }
+
+    fn unsupported() -> pg_parser::Result<ours::ParseResult> {
+        Err(pg_parser::Error::Unsupported {
+            feature: "x".into(),
+            offset: 0,
+        })
+    }
+
+    fn syntax() -> pg_parser::Result<ours::ParseResult> {
+        Err(pg_parser::Error::Syntax {
+            message: "x".into(),
+            offset: 0,
+        })
+    }
+
+    fn recursion_limit() -> pg_parser::Result<ours::ParseResult> {
+        Err(pg_parser::Error::RecursionLimit {
+            limit: pg_parser::ParserOptions::default().max_depth,
+            offset: 0,
+        })
+    }
+
+    fn decode_error() -> Result<theirs::ParseResult, pg_query::Error> {
+        Err(pg_query::Error::Decode(prost::DecodeError::new(
+            "failed to decode Protobuf message",
+        )))
+    }
+
+    #[test]
+    fn classify_equal_trees_is_equal() {
+        let (pure, oracle) = trees("SELECT a FROM t WHERE b = 1");
+        assert_eq!(classify(&Ok(oracle), &Ok(pure)), Outcome::Equal);
+    }
+
+    #[test]
+    fn classify_agreed_rejection_is_equal() {
+        assert_eq!(classify(&pg_rejects(), &syntax()), Outcome::Equal);
+        let unterminated = Err(pg_parser::Error::Unterminated {
+            kind: "quoted string",
+            offset: 0,
+        });
+        assert_eq!(classify(&pg_rejects(), &unterminated), Outcome::Equal);
+    }
+
+    #[test]
+    fn classify_unsupported_whatever_the_oracle_did() {
+        let (_, oracle) = trees("SELECT 1");
+        assert_eq!(classify(&Ok(oracle), &unsupported()), Outcome::Unsupported);
+        // Not a pass of a negative: a rejection by both is still Unsupported.
+        assert_eq!(
+            classify(&pg_rejects(), &unsupported()),
+            Outcome::Unsupported
+        );
+        assert!(!Outcome::Unsupported.is_failure());
+    }
+
+    #[test]
+    fn classify_different_trees_is_a_mismatch() {
+        let (mut pure, oracle) = trees("SELECT 1 + 2");
+        assert_eq!(swap_operands_ours(&mut pure), 1);
+        let got = classify(&Ok(oracle), &Ok(pure));
+        assert!(
+            matches!(&got, Outcome::Mismatch(d) if d.contains("AExpr.lexpr")),
+            "{got:?}"
+        );
+        assert!(got.is_failure());
+    }
+
+    #[test]
+    fn classify_oracle_accepts_pure_syntax_error_is_a_mismatch() {
+        let (_, oracle) = trees("SELECT 1");
+        let got = classify(&Ok(oracle), &syntax());
+        assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
+        assert!(got.is_failure());
+    }
+
+    #[test]
+    fn classify_oracle_rejects_pure_accepts_is_fail_open() {
+        let (pure, _) = trees("SELECT 1");
+        let got = classify(&pg_rejects(), &Ok(pure));
+        assert!(matches!(got, Outcome::FailOpen(_)), "{got:?}");
+        assert!(got.is_failure());
+        // An empty tree accepted against a rejection is fail-open too.
+        let empty = Ok(ours::ParseResult {
+            version: 170004,
+            stmts: vec![],
+        });
+        assert!(matches!(
+            classify(&pg_rejects(), &empty),
+            Outcome::FailOpen(_)
+        ));
+    }
+
+    #[test]
+    fn classify_oracle_decode_error_is_an_oracle_error() {
+        let (pure, _) = trees("SELECT 1");
+        for p in [Ok(pure), unsupported(), syntax(), recursion_limit()] {
+            let got = classify(&decode_error(), &p);
+            assert!(
+                matches!(&got, Outcome::OracleError(d) if d.contains("Error decoding result")),
+                "{p:?}: {got:?}"
+            );
+            assert!(got.is_failure());
+        }
+    }
+
+    /// RecursionLimit is Depth only on a tree deeper than the bound; on a
+    /// shallow tree the bound fired on SQL it should have parsed.
+    #[test]
+    fn classify_recursion_limit_is_depth_only_on_a_deep_tree() {
+        let max = pg_parser::ParserOptions::default().max_depth;
+        on_big_stack(move || {
+            let deep = oracle_tree(&chained_plus(max + 10));
+            assert!(node_depth(&deep).expect("depth") > max);
+            assert_eq!(classify(&Ok(deep), &recursion_limit()), Outcome::Depth);
+
+            let shallow = oracle_tree("SELECT 1 + 1");
+            let got = classify(&Ok(shallow), &recursion_limit());
+            assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
+
+            // A tree exactly at the bound is not deeper than it: n terms
+            // nest n + 2 Nodes.
+            let at_bound = oracle_tree(&chained_plus(max - 2));
+            assert_eq!(node_depth(&at_bound), Ok(max));
+            let got = classify(&Ok(at_bound), &recursion_limit());
+            assert!(matches!(got, Outcome::Mismatch(_)), "{got:?}");
+            let over = oracle_tree(&chained_plus(max - 1));
+            assert_eq!(classify(&Ok(over), &recursion_limit()), Outcome::Depth);
+        });
+        assert_eq!(classify(&pg_rejects(), &recursion_limit()), Outcome::Depth);
+        assert!(!Outcome::Depth.is_failure());
+    }
+
+    fn chained_plus(terms: usize) -> String {
+        let mut sql = String::from("SELECT 1");
+        for _ in 1..terms {
+            sql.push_str(" + 1");
+        }
+        sql
+    }
+
+    /// A block the oracle splits gives one unit per statement; a block it
+    /// cannot split, or one with no statement, is one unit.
+    #[test]
+    fn check_parse_block_units() {
+        assert_eq!(
+            check_parse_block("SELECT 1; -- c\nSELECT 2;"),
+            vec![Outcome::Unsupported, Outcome::Unsupported]
+        );
+        assert_eq!(
+            check_parse_block("-- only a comment\n;"),
+            vec![Outcome::Equal]
+        );
+        assert_eq!(check_parse_block(""), vec![Outcome::Equal]);
+        // The oracle rejects, so no split: one unit, an agreed lexer rejection.
+        assert_eq!(
+            check_parse_block("SELECT 1; SELECT 'unterminated"),
+            vec![Outcome::Equal]
+        );
+        // Rejected by both, but pg_parser only for a missing grammar.
+        assert_eq!(
+            check_parse_block("SELECT 1; SELECT FROM;"),
+            vec![Outcome::Unsupported]
+        );
+    }
+
+    /// Node depth counts `Node` wrappers, not JSON objects: SortBy has its own
+    /// field named `node`, which must not count twice.
+    #[test]
+    fn node_depth_counts_node_wrappers() {
+        // RawStmt.stmt -> SelectStmt -> ResTarget -> AConst.
+        assert_eq!(node_depth(&oracle_tree("SELECT 1")), Ok(3));
+        // SelectStmt -> SortBy -> ColumnRef -> String.
+        assert_eq!(node_depth(&oracle_tree("SELECT 1 ORDER BY b")), Ok(4));
+        assert_eq!(node_depth(&oracle_tree("")), Ok(0));
+        // SelectStmt -> ResTarget -> AExpr x2 -> AConst.
+        assert_eq!(node_depth(&oracle_tree("SELECT 1 + 1 + 1")), Ok(5));
+        on_big_stack(|| {
+            let deep = oracle_tree(&chained_plus(5000));
+            assert_eq!(node_depth(&deep), Ok(5000 + 2));
+        });
     }
 
     /// diff_parse gives itself a big stack: a deep statement on this small
