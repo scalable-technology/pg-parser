@@ -4,37 +4,98 @@
 //!   pg-parser-oracle dump-scan <sql>
 //!   pg-parser-oracle dump-ast <sql>
 //!   pg-parser-oracle dump-plpgsql <sql>
-//!   pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> <file-or-dir> [...]
+//!   pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]
+//!
+//! `--mode parse` sorts every unit into a bucket (see
+//! `pg_parser_oracle::classify`) and, with `--baseline`, requires the
+//! unsupported count to equal the one integer in that file.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-fn collect_sql_files(path: &Path, out: &mut Vec<PathBuf>) {
+/// Appends every `.sql` / `.slt` file under `path` to `out`.
+///
+/// A path that is neither a file nor a readable directory is an error, as is
+/// any directory below it that cannot be read: a silently skipped path would
+/// shrink the N/N count without failing the run.
+fn collect_sql_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if path.is_file() {
         out.push(path.to_path_buf());
-        return;
+        return Ok(());
     }
-    if let Ok(entries) = fs::read_dir(path) {
-        let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        children.sort();
-        for child in children {
-            if child.is_dir() {
-                collect_sql_files(&child, out);
-            } else if child
-                .extension()
-                .is_some_and(|ext| ext == "sql" || ext == "slt")
-            {
-                out.push(child);
-            }
+    let entries = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        if child.is_dir() {
+            collect_sql_files(&child, out)?;
+        } else if child
+            .extension()
+            .is_some_and(|ext| ext == "sql" || ext == "slt")
+        {
+            out.push(child);
         }
+    }
+    Ok(())
+}
+
+/// The one integer in a `--baseline` file (surrounding whitespace allowed).
+fn read_baseline(path: &Path) -> Result<usize, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.trim()
+        .parse()
+        .map_err(|e| format!("{}: not one integer ({e}): {text:?}", path.display()))
+}
+
+/// The `--mode parse` counts, one per bucket of
+/// [`pg_parser_oracle::Outcome`].
+#[derive(Default)]
+struct ParseBuckets {
+    equal: usize,
+    unsupported: usize,
+    mismatch: usize,
+    fail_open: usize,
+    depth: usize,
+    oracle_error: usize,
+}
+
+impl ParseBuckets {
+    /// Count `outcome`; print an ERR line for each failing bucket.
+    fn add(&mut self, outcome: &pg_parser_oracle::Outcome, location: &str, unit: usize) {
+        use pg_parser_oracle::Outcome as O;
+        let (count, failure) = match outcome {
+            O::Equal => (&mut self.equal, None),
+            O::Unsupported => (&mut self.unsupported, None),
+            O::Depth => (&mut self.depth, None),
+            O::Mismatch(d) => (&mut self.mismatch, Some(("mismatch", d))),
+            O::FailOpen(d) => (&mut self.fail_open, Some(("fail-open", d))),
+            O::OracleError(d) => (&mut self.oracle_error, Some(("oracle-error", d))),
+        };
+        *count += 1;
+        if let Some((bucket, detail)) = failure {
+            eprintln!("ERR [parse] {bucket} {location} unit {unit}: {detail}");
+        }
+    }
+
+    fn units(&self) -> usize {
+        self.equal
+            + self.unsupported
+            + self.mismatch
+            + self.fail_open
+            + self.depth
+            + self.oracle_error
     }
 }
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> <file-or-dir> [...]"
+        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]"
     );
     process::exit(2);
 }
@@ -78,12 +139,16 @@ fn main() {
         }
         "check" => {
             let mut mode = "split".to_string();
+            let mut baseline_path = None;
             let mut paths = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--mode" {
                     i += 1;
                     mode = args.get(i).cloned().unwrap_or_else(|| usage());
+                } else if args[i] == "--baseline" {
+                    i += 1;
+                    baseline_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
                 } else {
                     paths.push(PathBuf::from(&args[i]));
                 }
@@ -92,14 +157,42 @@ fn main() {
             if paths.is_empty() {
                 usage();
             }
+            if baseline_path.is_some() && mode != "parse" {
+                eprintln!("--baseline is only for --mode parse");
+                usage();
+            }
+            // Read before the run, so a bad baseline fails fast.
+            let baseline = match &baseline_path {
+                None => None,
+                Some(p) => match read_baseline(p) {
+                    Ok(b) => Some((p, b)),
+                    Err(e) => {
+                        eprintln!("ERR baseline {e}");
+                        process::exit(1);
+                    }
+                },
+            };
             let mut files = Vec::new();
+            let mut path_failed = false;
             for p in &paths {
-                collect_sql_files(p, &mut files);
+                let before = files.len();
+                match collect_sql_files(p, &mut files) {
+                    Ok(()) if files.len() == before => {
+                        eprintln!("ERR path {}: no .sql or .slt files found", p.display());
+                        path_failed = true;
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        eprintln!("ERR path {e}");
+                        path_failed = true;
+                    }
+                }
             }
             let mut passed = 0usize;
             let mut total = 0usize;
             let mut skipped = 0usize;
             let mut read_failed = false;
+            let mut buckets = ParseBuckets::default();
             for file in &files {
                 let text = match fs::read_to_string(file) {
                     Ok(s) => s,
@@ -142,11 +235,11 @@ fn main() {
                             d.matched
                         }
                         "parse" => {
-                            let d = pg_parser_oracle::diff_parse(sql);
-                            if !d.matched {
-                                eprintln!("DIFF [parse] {location}: {:?}", d.detail);
+                            let outcomes = pg_parser_oracle::check_parse_block(sql);
+                            for (unit, outcome) in outcomes.iter().enumerate() {
+                                buckets.add(outcome, &location, unit);
                             }
-                            d.matched
+                            outcomes.iter().all(|o| !o.is_failure())
                         }
                         "plpgsql" => match pg_parser_oracle::diff_plpgsql(sql) {
                             Ok(()) => true,
@@ -172,11 +265,35 @@ fn main() {
                     }
                 }
             }
-            println!(
-                "oracle[{mode}]: {passed}/{total} blocks passed ({} files, {skipped} skipped records)",
-                files.len()
-            );
-            if read_failed || passed != total {
+            let mut baseline_failed = false;
+            if mode == "parse" {
+                let b = &buckets;
+                println!(
+                    "oracle[parse]: equal={} unsupported={} mismatch={} fail-open={} depth={} oracle-error={} ({} units, {} files, {skipped} skipped records)",
+                    b.equal, b.unsupported, b.mismatch, b.fail_open, b.depth, b.oracle_error,
+                    b.units(),
+                    files.len()
+                );
+                if let Some((path, expected)) = baseline {
+                    if b.unsupported != expected {
+                        eprintln!(
+                            "ERR baseline: unsupported={} but baseline={expected}: update {}",
+                            b.unsupported,
+                            path.display()
+                        );
+                        baseline_failed = true;
+                    }
+                }
+            } else {
+                println!(
+                    "oracle[{mode}]: {passed}/{total} blocks passed ({} files, {skipped} skipped records)",
+                    files.len()
+                );
+            }
+            if total == 0 {
+                eprintln!("ERR check: 0 blocks collected, nothing was compared");
+            }
+            if path_failed || read_failed || baseline_failed || total == 0 || passed != total {
                 process::exit(1);
             }
         }

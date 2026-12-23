@@ -1,9 +1,11 @@
 //! Dev-only generator. Run `cargo run -p pg-parser-codegen` from the repo root.
-//! Reads the pinned proto and kwlist; emits enums, scan messages, and keywords.
+//! Reads the pinned proto and kwlist; emits every message, oneof and enum, and
+//! the keyword table.
 //! No protoc, C, build script, network, or runtime protobuf library is used.
 
 #![forbid(unsafe_code)]
 
+mod convert;
 mod emit;
 mod keywords;
 mod schema;
@@ -18,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Render everything before writing, so unsupported input leaves output alone.
     let protobuf = emit::protobuf(&schema)?;
     let tests = emit::oracle_tests(&schema);
+    let converters = convert::converters(&schema);
     let keywords = keywords::generate(&kwlist, &schema)?;
     fs::write(root.join("crates/pg-parser/src/protobuf.rs"), protobuf)?;
     fs::write(
@@ -25,9 +28,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tests,
     )?;
     fs::write(root.join("crates/pg-parser/src/keywords.rs"), keywords)?;
+    fs::write(
+        root.join("crates/pg-parser-oracle/src/convert.rs"),
+        converters,
+    )?;
     eprintln!(
-        "Parsed {} messages and {} enums; emitted all enums, ScanResult, ScanToken, keywords, and oracle tests.",
-        schema.messages.len(), schema.enums.len()
+        "Emitted {} messages, {} oneofs and {} enums, keywords, oracle tests and converters.",
+        schema.messages.len(),
+        schema
+            .messages
+            .iter()
+            .map(|m| m.oneofs.len())
+            .sum::<usize>(),
+        schema.enums.len()
     );
     Ok(())
 }

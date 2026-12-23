@@ -9,5 +9,15 @@ publish = false
 [dependencies]
 pg-parser = { path = "../pg-parser" }
 pg_query = "=6.1.1"
+# Not used directly. pg_query decodes its parse tree with prost, whose default
+# recursion limit (100 nested messages) rejects a tree deeper than about 50
+# levels, e.g. `SELECT 1 + 1 + ...` with 50 terms. Without this feature the
+# oracle calls PostgreSQL-valid SQL "rejected". Cargo unifies features, so this
+# line turns the limit off for the prost that pg_query uses (pin it to the same
+# version; pg_query enables prost's default features itself). See
+# tests/deep_trees.rs.
+# Feature unification is workspace-wide in one build: crates/pg-parser must
+# never depend on prost (or pg_query). CI checks `cargo tree -p pg-parser`.
+prost = { version = "=0.13.5", default-features = false, features = ["no-recursion-limit"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -25,7 +25,47 @@ pipelines:
           cargo fmt --all -- --check
           cargo test -p pg-parser --all-targets
           cargo check -p pg-parser --target wasm32-unknown-unknown
+          cargo check -p pg-parser --no-default-features --target wasm32-unknown-unknown
           echo "PG-PARSER PURE-RUST GATE: PASS"
+          EOF
+        needs: [setup]
+      - name: codegen-fresh
+        run: |
+          bash <<'EOF'
+          set -euo pipefail
+          if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
+          # The source arrives as `git archive` output, with no .git, so compare
+          # against a snapshot of the committed files instead of `git diff`.
+          generated="crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs"
+          snapshot="$(mktemp -d)"
+          for f in $generated; do
+            mkdir -p "$snapshot/$(dirname "$f")"
+            cp "$f" "$snapshot/$f"
+          done
+          cargo test -p pg-parser-codegen
+          cargo run -p pg-parser-codegen
+          for f in $generated; do
+            cmp "$snapshot/$f" "$f" || { echo "FAIL: $f is stale; run cargo run -p pg-parser-codegen" >&2; exit 1; }
+          done
+          echo "PG-PARSER CODEGEN GATE: PASS"
+          EOF
+        needs: [setup]
+      # The oracle turns on prost's no-recursion-limit feature, and Cargo
+      # unifies features. pg-parser must never pull in prost or pg_query, and
+      # CLAUDE.md bans C crates in every dependency kind, dev included.
+      - name: dependency-gate
+        run: |
+          bash <<'EOF'
+          set -euo pipefail
+          if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
+          crates="$(cargo tree -p pg-parser --all-features --target all -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          printf '%s\n' "$crates"
+          banned="$(printf '%s\n' "$crates" | grep -Ex 'prost.*|pg_query.*|cc|bindgen|libc|.*-sys' || true)"
+          if [ -n "$banned" ]; then
+            echo "FAIL: pg-parser depends on banned crates: $banned" >&2
+            exit 1
+          fi
+          echo "PG-PARSER DEPENDENCY GATE: PASS"
           EOF
         needs: [setup]
 
@@ -51,6 +91,7 @@ pipelines:
           set -euo pipefail
           if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
           cargo test -p pg-parser-oracle
+          cargo run -p pg-parser-oracle -- check --mode parse --baseline corpus/parse-unsupported.txt corpus/
           echo "PG-PARSER ORACLE GATE: PASS"
           EOF
         needs: [setup]

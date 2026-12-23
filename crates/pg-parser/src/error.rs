@@ -27,6 +27,7 @@ impl Span {
 /// Errors returned by the lexer, splitter, SQL parser, or PL/pgSQL parser.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Error {
+    /// The input is not valid PostgreSQL 17 SQL.
     #[error("syntax error at byte {offset}: {message}")]
     Syntax { message: String, offset: usize },
 
@@ -36,6 +37,18 @@ pub enum Error {
     #[error("parser recursion depth limit ({limit}) exceeded at byte {offset}")]
     RecursionLimit { limit: usize, offset: usize },
 
+    /// pg-parser cannot handle this input yet: the grammar for it is not built.
+    ///
+    /// This never means "this SQL is invalid". It says nothing about whether
+    /// PostgreSQL 17 accepts the input. Callers must treat it as a rejection,
+    /// exactly like [`Error::Syntax`], and must never run or trust the input.
+    /// It is kept apart from `Syntax` so tests can tell "rejected because it is
+    /// invalid" from "rejected because the feature is missing": a test that
+    /// expects `Syntax` on invalid SQL must not pass only because the grammar
+    /// is missing.
+    ///
+    /// `feature` describes what was not handled; `offset` is the byte offset
+    /// of the first token that could not be handled.
     #[error("unsupported PostgreSQL syntax at byte {offset}: {feature}")]
     Unsupported { feature: String, offset: usize },
 

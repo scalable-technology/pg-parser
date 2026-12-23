@@ -42,6 +42,49 @@ so `crates/pg-parser-oracle` compares them by **exact equality**:
 
 If a comparison seems to need normalizing, the output type is wrong: fix the type, never the comparison.
 
+## `check --mode parse`: Buckets and the Unsupported Baseline
+
+"Rejected by both" passes even with no grammar at all, so `--mode parse` does
+not print one pass count. It sorts every **unit** into a bucket:
+
+- A **unit** is one statement: if `pg_query::split_with_parser(block)` succeeds
+  with at least one statement, each statement's text is a unit, and both
+  parsers parse that same text. Otherwise (the oracle rejects the block, or it
+  holds only comments and `;`) the whole block is one unit. A `.sql` file is one
+  block; an `.slt` file gives one block per record.
+- Buckets (`pg_parser_oracle::classify`, checked in this order):
+
+| Bucket | When | Fails the run |
+| --- | --- | --- |
+| `oracle-error` | pg_query failed without a PostgreSQL verdict (any error but `Error::Parse`, e.g. `Error decoding result`) | yes |
+| `unsupported` | pg-parser returned `Error::Unsupported` (grammar not built), whatever the oracle did | only via the baseline |
+| `depth` | pg-parser returned `Error::RecursionLimit`, and the oracle rejects, or its tree nests more `Node`s than `ParserOptions::default().max_depth`, or the unit's brackets (`(` `)` `[` `]` from `pg_query::scan` tokens) nest deeper than it. Parentheses make no `Node`, so deep parens are a shallow tree. | no |
+| `equal` | both accept with exactly equal trees ([`compare_trees`](#exact-comparisons-no-normalizer)), or both reject (pg-parser with a syntax or lexer error) | no |
+| `mismatch` | trees differ; or the oracle accepts and pg-parser rejects (a syntax/lexer error, or `RecursionLimit` on a tree and brackets no deeper than the bound) | yes |
+| `fail-open` | the oracle rejects and pg-parser accepts: the worst bucket | yes |
+
+Output is one summary line plus one `ERR [parse] <bucket> <file[:line]> unit <i>: <detail>`
+line per failing unit:
+
+```text
+oracle[parse]: equal=58 unsupported=22 mismatch=0 fail-open=0 depth=0 oracle-error=0 (80 units, 65 files, 0 skipped records)
+```
+
+The run exits 1 if `mismatch + fail-open + oracle-error > 0`.
+
+**The baseline.** `--baseline <file>` names a file with one integer. The run
+exits 1 unless `unsupported` equals it exactly, and prints
+`unsupported=U but baseline=B: update <file>`. CI runs:
+
+```bash
+cargo run -p pg-parser-oracle -- check --mode parse --baseline corpus/parse-unsupported.txt corpus/
+```
+
+So every grammar slice lowers `corpus/parse-unsupported.txt` in the same commit
+that makes statements parse, and the count can never drift up unnoticed. A
+slice that adds corpus files updates it too. Without `--baseline` there is no
+ratchet (use that for external corpora).
+
 ## Running Against External Real-World Corpora (Local Checkouts)
 
 Never commit private external repos into `pg-parser`. Run the oracle CLI directly against local paths:
