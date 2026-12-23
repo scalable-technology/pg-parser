@@ -22,7 +22,10 @@ fn collect_sql_files(path: &Path, out: &mut Vec<PathBuf>) {
         for child in children {
             if child.is_dir() {
                 collect_sql_files(&child, out);
-            } else if child.extension().is_some_and(|ext| ext == "sql") {
+            } else if child
+                .extension()
+                .is_some_and(|ext| ext == "sql" || ext == "slt")
+            {
                 out.push(child);
             }
         }
@@ -94,61 +97,86 @@ fn main() {
                 collect_sql_files(p, &mut files);
             }
             let mut passed = 0usize;
+            let mut total = 0usize;
+            let mut skipped = 0usize;
+            let mut read_failed = false;
             for file in &files {
-                let sql = match fs::read_to_string(file) {
+                let text = match fs::read_to_string(file) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("ERR read {}: {e}", file.display());
+                        read_failed = true;
                         continue;
                     }
                 };
-                let ok = match mode.as_str() {
-                    "scan" => match pg_parser_oracle::diff_scan(&sql) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("DIFF [scan] {}: {e}", file.display());
-                            false
-                        }
-                    },
-                    "split" => {
-                        let d = pg_parser_oracle::diff_split(&sql);
-                        if !d.matched {
-                            eprintln!("DIFF [split] {}: {:?}", file.display(), d.detail);
-                        }
-                        d.matched
-                    }
-                    "parse" => {
-                        let d = pg_parser_oracle::diff_parse(&sql);
-                        if !d.matched {
-                            eprintln!("DIFF [parse] {}: {:?}", file.display(), d.detail);
-                        }
-                        d.matched
-                    }
-                    "plpgsql" => match pg_parser_oracle::diff_plpgsql(&sql) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("DIFF [plpgsql] {}: {e}", file.display());
-                            false
-                        }
-                    },
-                    "deparse" => match pg_parser_oracle::diff_deparse(&sql) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("DIFF [deparse] {}: {e}", file.display());
-                            false
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown mode: {other}");
-                        usage();
-                    }
+                let is_slt = file.extension().is_some_and(|ext| ext == "slt");
+                let blocks = if is_slt {
+                    let (blocks, file_skipped) =
+                        pg_parser_oracle::slt::extract_slt_with_skipped(&text);
+                    skipped += file_skipped;
+                    blocks
+                } else {
+                    vec![pg_parser_oracle::slt::SltBlock { line: 1, sql: text }]
                 };
-                if ok {
-                    passed += 1;
+                for block in blocks {
+                    total += 1;
+                    let sql = &block.sql;
+                    let location = if is_slt {
+                        format!("{}:{}", file.display(), block.line)
+                    } else {
+                        file.display().to_string()
+                    };
+                    let ok = match mode.as_str() {
+                        "scan" => match pg_parser_oracle::diff_scan(sql) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("DIFF [scan] {location}: {e}");
+                                false
+                            }
+                        },
+                        "split" => {
+                            let d = pg_parser_oracle::diff_split(sql);
+                            if !d.matched {
+                                eprintln!("DIFF [split] {location}: {:?}", d.detail);
+                            }
+                            d.matched
+                        }
+                        "parse" => {
+                            let d = pg_parser_oracle::diff_parse(sql);
+                            if !d.matched {
+                                eprintln!("DIFF [parse] {location}: {:?}", d.detail);
+                            }
+                            d.matched
+                        }
+                        "plpgsql" => match pg_parser_oracle::diff_plpgsql(sql) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("DIFF [plpgsql] {location}: {e}");
+                                false
+                            }
+                        },
+                        "deparse" => match pg_parser_oracle::diff_deparse(sql) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("DIFF [deparse] {location}: {e}");
+                                false
+                            }
+                        },
+                        other => {
+                            eprintln!("unknown mode: {other}");
+                            usage();
+                        }
+                    };
+                    if ok {
+                        passed += 1;
+                    }
                 }
             }
-            println!("oracle[{mode}]: {passed}/{} files passed", files.len());
-            if passed != files.len() {
+            println!(
+                "oracle[{mode}]: {passed}/{total} blocks passed ({} files, {skipped} skipped records)",
+                files.len()
+            );
+            if read_failed || passed != total {
                 process::exit(1);
             }
         }

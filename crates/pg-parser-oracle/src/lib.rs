@@ -1,6 +1,8 @@
 //! Differential verification harness comparing pure-Rust [`pg_parser`]
 //! against PostgreSQL 17 [`pg_query`] (`libpg_query`) as the ground-truth oracle.
 
+pub mod slt;
+
 /// Outcome of comparing `pg_parser::split` against `pg_query::split_with_parser`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDiff {

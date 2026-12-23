@@ -6,13 +6,27 @@
 
 ## 1. Core Architectural Decisions
 
-### Decision 1 — Canonical PostgreSQL 17 AST (`parsenodes.h` / `pg_query`-aligned)
-`pg-parser`'s AST mirrors PostgreSQL 17's canonical `parsenodes.h` / `pg_query` protobuf node taxonomy (`ParseResult`, `RawStmt`, `SelectStmt`, `InsertStmt`, `UpdateStmt`, `DeleteStmt`, `MergeStmt`, `CreateStmt`, `AlterTableStmt`, `AExpr`, `BoolExpr`, `FuncCall`, `TypeCast`, `ColumnRef`, `RangeVar`, `ResTarget`, `TypeName`, `PLpgSQL_function`, etc.) as **idiomatic native Rust structs and enums**:
+### Decision 1 — Generated AST, isomorphic to `pg_query.proto` (Ty, 2026-12-23)
+`pg-parser`'s public AST is the same type set the `pg_query` crate (6.1.1) exposes as
+`pg_query::protobuf`: every message, field and enum of libpg_query's `pg_query.proto`
+(`ParseResult`, `RawStmt`, `Node`, `SelectStmt`, `AExpr`, `ScanResult`, `Token`, ...),
+with the names, field types and `i32` enum numbers that prost renders for it.
 
-- **Why not invent an unrelated bespoke AST?**
-  1. **Mechanical differential oracle:** `pg-parser-oracle` converts both `libpg_query` (`pg_query::protobuf::ParseResult`) and `pg-parser` (`pg_parser::ast::ParseResult`) into a normalized JSON tree and compares them **field-for-field**. Every missing clause or wrong precedence level surfaces as an exact structural diff — zero guesswork.
-  2. **Drop-in migration path:** Consumers currently pinned to C `pg_query.rs` (including `everydb`'s 13k-line `pg_parser.rs`, `plpgsql.rs`, `param_refs.rs`, and `pinned_relation_check.rs`, plus the broader Rust/Postgres ecosystem) can adopt `pg-parser` without rewriting their SQL semantic layers.
-  3. **Zero runtime protobuf cost:** `pg-parser` builds native Rust AST nodes directly with zero C heap allocations and zero protobuf encode/decode overhead (`serde` JSON serialization is optional behind the `serde` feature flag).
+- **Generated once, committed.** The dev-only crate `crates/pg-parser-codegen` reads
+  `third_party/libpg_query/pg_query.proto` and writes `crates/pg-parser/src/protobuf.rs`.
+  No `build.rs`, no `protoc`, no prost dependency, no runtime protobuf encode/decode.
+- **Walkers and helpers on top.** `NodeEnum` / `NodeRef` walkers match `pg_query`'s, and
+  ergonomic helpers (`tables()`, `functions()`, ...) sit above them.
+- **Why.**
+  1. *Exact oracle.* `pg-parser-oracle` compares `pg_parser`'s tree with `pg_query`'s by
+     exact equality. There is no hand-written normalizer that could hide a real parse
+     differential (see the threat model in §3).
+  2. *Drop-in.* `everydb` (`pg_parser.rs`, `plpgsql.rs`, `param_refs.rs`,
+     `pinned_relation_check.rs`) and other `pg_query` users switch crates with near
+     search-and-replace.
+- **Rejected:** an idiomatic bespoke AST plus a normalizer, because the normalizer can
+  hide exactly the difference the threat model forbids, and every consumer would have to
+  rewrite its semantic layer.
 
 ### Decision 2 — Modular Recursive Descent + Pratt Expression Parser + Exact PG17 `base_yylex` Lookahead
 PostgreSQL's `gram.y` is ~19k lines of Bison LALR(1) grammar with 490+ keywords across 4 reservation classes plus a 2-token lookahead filter (`base_yylex` in `src/backend/parser/parser.c`).
@@ -26,7 +40,7 @@ Rather than generating giant opaque LALR tables (which bloat WASM and still requ
 
 ### Decision 3 — Strict Isolation of the C Oracle (`crates/pg-parser-oracle`)
 - `crates/pg-parser` has `#![forbid(unsafe_code)]`, **zero C dependencies**, and **never depends on `pg_query`** (not even in `[dev-dependencies]`).
-- `crates/pg-parser-oracle` (`publish = false`) is a separate workspace member linking `pg_query = "6.1"` (PostgreSQL 17) strictly for differential testing and corpus benchmarking.
+- `crates/pg-parser-oracle` (`publish = false`) is a separate workspace member linking `pg_query = "=6.1.1"` (libpg_query 17-6.1.0, PostgreSQL 17.4, the release `everydb` ships) strictly for differential testing and corpus benchmarking.
 - This guarantees `cargo check -p pg-parser --target wasm32-unknown-unknown` and `aarch64-apple-ios` stay 100% pure Rust forever.
 
 ---
@@ -41,16 +55,10 @@ crates/pg-parser/src/
 ├── error.rs               # Error, Span, Result, PG SQLSTATE mapping
 ├── keywords.rs            # [M1] Full PG17 kwlist.h (~490 keywords, 4 categories, token IDs)
 ├── lexer.rs               # [M1] Full PG17 scan.l lexer
-├── lookahead.rs           # [M1] PG17 base_yylex 2-token lookahead combiner
-├── splitter.rs            # [M1] Statement splitter (100% parity with pg_query::split_with_parser)
-├── ast/
-│   ├── mod.rs             # [M2] ParseResult, RawStmt, Node enum
-│   ├── common.rs          # [M2] RangeVar, ColumnRef, TypeName, ResTarget, Alias, SortBy, WindowDef, LockingClause
-│   ├── expr.rs            # [M2] AExpr, BoolExpr, FuncCall, TypeCast, CaseExpr, SubLink, Coalesce, Array, Row, Json*
-│   ├── query.rs           # [M3] SelectStmt, WithClause, CTE, JoinExpr, RangeSubselect, RangeFunction, RangeTableFunc
-│   ├── dml.rs             # [M3] InsertStmt, UpdateStmt, DeleteStmt, MergeStmt, OnConflictClause, Returning
-│   ├── ddl.rs             # [M4] Table, ColumnDef, Constraint, AlterTable, Index, View, Function, Trigger, Policy, Seq, Grant, Role, Schema, Type/Domain
-│   └── utility.rs         # [M4] Transaction, Set/Show/Reset, Explain, Copy, Do, Listen/Notify, Truncate, Comment, Lock, Prepare/Execute, Discard, Vacuum/Analyze
+├── lookahead.rs           # [M2] PG17 base_yylex 2-token lookahead combiner
+├── splitter.rs            # [M1] split_with_scanner (exact pg_query parity, quirks included); split_with_parser once parse covers the corpus
+├── protobuf.rs           # [M1→M2] @generated by pg-parser-codegen from pg_query.proto: enums + ScanResult (M1), every message (M2)
+├── nodes.rs              # [M2] NodeEnum / NodeRef / NodeMut walkers, matching pg_query
 ├── parser/
 │   ├── mod.rs             # [M2] Cursor, recursion guard (MAX_DEPTH), error helpers, top-level stmt dispatch
 │   ├── ident.rs           # [M2] ColId, ColLabel, AttrName, qualified_name, any_name, Indirection, TypeName
@@ -76,7 +84,14 @@ crates/pg-parser/src/
 
 ---
 
-## 3. Anti-DoS & Security Invariants
+## 3. Threat Model & Security Invariants
+
+**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that PostgreSQL 17 rejects; or a result (tokens, statements, tree) that differs from what PostgreSQL 17 produces for the same input. A caller such as everydb checks the tree we return, and Postgres executes its own; any difference is a security bug.
+**Out of scope:** the build machine, the toolchain and the crate's dependencies. Whoever controls them already controls the binary.
+
+(Approved by Ty, 2026-12-23. Every builder and reviewer brief copies these two lines word for word.)
+
+### Invariants
 
 `pg-parser` parses untrusted SQL on servers, browsers (WASM), and mobile devices:
 1. **`#![forbid(unsafe_code)]`** at crate root.
