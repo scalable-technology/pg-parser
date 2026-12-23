@@ -1,0 +1,55 @@
+name: pg-parser
+
+pipelines:
+  test:
+    runner:
+      image: rust:1.99.0-bookworm
+      memory: 4096M
+      workspace_disk: 16G
+      cpus: 4
+      timeout: "20m"
+      storage: build-cache
+    steps:
+      - name: setup
+        run: |
+          rustc --version && cargo --version
+          rustup target add wasm32-unknown-unknown
+          [ -e /etc/hosts ] || printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > /etc/hosts
+          chmod 1777 /tmp
+      - name: pure-rust-gate
+        run: |
+          bash <<'EOF'
+          set -euo pipefail
+          if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
+          cargo fmt --all -- --check
+          cargo test -p pg-parser --all-targets
+          cargo check -p pg-parser --target wasm32-unknown-unknown
+          echo "PG-PARSER PURE-RUST GATE: PASS"
+          EOF
+        needs: [setup]
+
+  oracle:
+    runner:
+      image: rust:1.99.0-bookworm
+      memory: 4096M
+      workspace_disk: 16G
+      cpus: 4
+      timeout: "30m"
+      storage: build-cache
+    steps:
+      - name: setup
+        run: |
+          rustc --version && cargo --version
+          [ -e /etc/hosts ] || printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > /etc/hosts
+          chmod 1777 /tmp
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential clang libclang-dev pkg-config >/dev/null
+      - name: differential-oracle
+        run: |
+          bash <<'EOF'
+          set -euo pipefail
+          if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
+          cargo test -p pg-parser-oracle
+          echo "PG-PARSER ORACLE GATE: PASS"
+          EOF
+        needs: [setup]

@@ -1,0 +1,13 @@
+[package]
+name = "pg-parser-oracle"
+description = "Dev-only differential testing oracle comparing pg-parser against PostgreSQL 17 libpg_query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pg-parser = { path = "../pg-parser" }
+pg_query = "6.1"
+serde.workspace = true
+serde_json.workspace = true

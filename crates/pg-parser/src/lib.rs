@@ -1,0 +1,26 @@
+//! Pure-Rust PostgreSQL 17 SQL & PL/pgSQL parser, lexer, splitter, and deparser.
+//!
+//! `pg-parser` contains **zero C code** and **`#![forbid(unsafe_code)]`**, targeting
+//! exact PostgreSQL 17 grammar and lexer compatibility (differentially verified
+//! against `libpg_query` via the workspace's dev-only `pg-parser-oracle` crate).
+
+#![forbid(unsafe_code)]
+
+pub mod ast;
+pub mod deparse;
+pub mod error;
+pub mod keywords;
+pub mod lexer;
+pub mod parser;
+pub mod plpgsql;
+
+pub use ast::{ParseResult, RawStmt, Statement};
+pub use deparse::deparse;
+pub use error::{Error, Result, Span};
+pub use keywords::{lookup_keyword, KeywordCategory};
+pub use lexer::{scan, split, StatementSpan, Token, TokenKind};
+pub use parser::{parse, ParserOptions};
+pub use plpgsql::{parse_plpgsql, PlPgSqlFunction};
+
+/// PostgreSQL major version targeted by this parser (`170004` = PostgreSQL 17.4).
+pub const PG_VERSION_NUM: u32 = 170004;

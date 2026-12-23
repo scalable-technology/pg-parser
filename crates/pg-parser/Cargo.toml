@@ -1,0 +1,19 @@
+[package]
+name = "pg-parser"
+description = "Pure-Rust PostgreSQL 17 SQL and PL/pgSQL parser, lexer, splitter, and deparser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
