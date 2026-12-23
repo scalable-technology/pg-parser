@@ -142,7 +142,7 @@ fn diff_parse_on_this_thread(sql: &str) -> ParseDiff {
     let pure = pg_parser::parse(sql);
     match (oracle, pure) {
         (Ok(o), Ok(p)) => {
-            let compared = compare_trees(&p, &o.protobuf);
+            let compared = compare_trees(&p.protobuf, &o.protobuf);
             ParseDiff {
                 oracle_ok: true,
                 pure_ok: true,
@@ -295,7 +295,7 @@ fn check_parse_block_on_this_thread(block: &str) -> Vec<Outcome> {
         .into_iter()
         .map(|unit| {
             let oracle = pg_query::parse(unit).map(|r| r.protobuf);
-            let pure = pg_parser::parse(unit);
+            let pure = pg_parser::parse(unit).map(|r| r.protobuf);
             classify(unit, &oracle, &pure)
         })
         .collect()
@@ -620,8 +620,8 @@ pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
 /// statement, else with "pg_parser::deparse failed".
 pub fn diff_deparse(sql: &str) -> Result<(), String> {
     let parsed = pg_parser::parse(sql).map_err(|e| format!("pg_parser::parse failed: {e}"))?;
-    let deparsed =
-        pg_parser::deparse(&parsed).map_err(|e| format!("pg_parser::deparse failed: {e}"))?;
+    let deparsed = pg_parser::deparse(&parsed.protobuf)
+        .map_err(|e| format!("pg_parser::deparse failed: {e}"))?;
     pg_query::parse(&deparsed)
         .map_err(|e| format!("deparsed SQL rejected by PG17 oracle (`{deparsed}`): {e}"))?;
     Ok(())
@@ -843,8 +843,8 @@ mod tests {
         assert_eq!(oracle.protobuf.version, 170004);
         assert!(oracle.protobuf.stmts.is_empty());
         assert_eq!(
-            pg_parser::parse(sql),
-            Ok(pg_parser::ParseResult {
+            pg_parser::parse(sql).map(|r| r.protobuf),
+            Ok(pg_parser::protobuf::ParseResult {
                 version: 170004,
                 stmts: vec![],
             })
@@ -882,8 +882,9 @@ mod tests {
                 oracle.stmts.is_empty(),
                 "oracle stmts on {sql:?}: {oracle:?}"
             );
-            let pure =
-                pg_parser::parse(sql).unwrap_or_else(|e| panic!("pg_parser rejected {sql:?}: {e}"));
+            let pure = pg_parser::parse(sql)
+                .unwrap_or_else(|e| panic!("pg_parser rejected {sql:?}: {e}"))
+                .protobuf;
             assert_eq!(pure.version, oracle.version, "version on {sql:?}");
             assert_eq!(pure.stmts.len(), oracle.stmts.len(), "stmts on {sql:?}");
             let d = diff_parse(sql);
@@ -1441,7 +1442,7 @@ mod tests {
                 Outcome::Depth
             );
             // pg_parser's own result for that input is RecursionLimit.
-            let pure = pg_parser::parse(&sql);
+            let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
             assert!(
                 matches!(pure, Err(pg_parser::Error::RecursionLimit { .. })),
                 "{pure:?}"

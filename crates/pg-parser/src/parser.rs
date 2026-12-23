@@ -1,7 +1,7 @@
 //! PostgreSQL 17 SQL parser entry points.
 //!
-//! [`parse`] returns [`ParseResult`], the `pg_query.proto` tree that
-//! `pg_query::parse` returns. The grammar is being rebuilt on these types one
+//! [`parse`] returns [`ParseResult`], whose `protobuf` field is the
+//! `pg_query.proto` tree, as `pg_query::parse` returns it. The grammar is being rebuilt on these types one
 //! slice at a time. Today (M2a-8, the seed grammar) it parses:
 //!
 //! - `SELECT [target [, target]*]`, where a target is an expression with an
@@ -27,7 +27,7 @@
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::protobuf::{
-    a_const, node, AConst, ColumnRef, Integer, LimitOption, Node, ParseResult, RawStmt, ResTarget,
+    self, a_const, node, AConst, ColumnRef, Integer, LimitOption, Node, RawStmt, ResTarget,
     SelectStmt, SetOperation, String as PgString, Token as PgToken,
 };
 use crate::PG_VERSION_NUM;
@@ -35,6 +35,29 @@ use crate::PG_VERSION_NUM;
 /// PostgreSQL truncates a longer identifier (`NAMEDATALEN - 1`); the seed
 /// grammar does not, so a longer name is Unsupported.
 const MAX_IDENT_BYTES: usize = 63;
+
+/// What [`parse`] returns: the shape of `pg_query::ParseResult` (6.1.1).
+///
+/// [`protobuf`](Self::protobuf) is the `pg_query.proto` tree, equal to
+/// `pg_query::parse(sql)?.protobuf`, so `parse(sql)?.protobuf.stmts` reads
+/// the same as with pg_query. Render it back to SQL with
+/// [`deparse`](Self::deparse) (Unsupported until Milestone 6).
+///
+/// The struct is `#[non_exhaustive]`: fields such as pg_query's table and
+/// function lists are added later without a breaking change. So code outside
+/// this crate reads the fields but cannot build the struct with a literal:
+///
+/// ```compile_fail,E0639
+/// let _ = pg_parser::ParseResult {
+///     protobuf: pg_parser::protobuf::ParseResult::default(),
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParseResult {
+    /// The `pg_query.proto` parse tree.
+    pub protobuf: protobuf::ParseResult,
+}
 
 /// Configuration options for [`parse_with_options`].
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +84,8 @@ impl Default for ParserOptions {
 
 /// Parse PostgreSQL 17 SQL into a [`ParseResult`] using default options.
 ///
-/// The tree has the shape and values of `pg_query::parse(sql)?.protobuf`.
+/// Its [`protobuf`](ParseResult::protobuf) tree has the shape and values of
+/// `pg_query::parse(sql)?.protobuf`.
 /// Input with only whitespace, comments and `;` is the empty tree. See the
 /// [module docs](self) for the grammar built so far.
 ///
@@ -78,13 +102,13 @@ impl Default for ParserOptions {
 ///   accept the input.
 ///
 /// ```
-/// use pg_parser::{parse, Error, ParseResult};
+/// use pg_parser::{parse, protobuf, Error};
 ///
 /// assert_eq!(
-///     parse("-- only a comment\n;"),
-///     Ok(ParseResult { version: 170004, stmts: vec![] })
+///     parse("-- only a comment\n;").map(|r| r.protobuf),
+///     Ok(protobuf::ParseResult { version: 170004, stmts: vec![] })
 /// );
-/// assert_eq!(parse("SELECT 1, a AS b").map(|t| t.stmts.len()), Ok(1));
+/// assert_eq!(parse("SELECT 1, a AS b").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
 /// assert!(matches!(parse("SELECT 'x'"), Err(Error::Unsupported { offset: 7, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
@@ -109,8 +133,10 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
-        version: PG_VERSION_NUM as i32,
-        stmts,
+        protobuf: protobuf::ParseResult {
+            version: PG_VERSION_NUM as i32,
+            stmts,
+        },
     })
 }
 
@@ -466,10 +492,19 @@ fn is_keyword(token: &Token, id: PgToken) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protobuf::ParseResult;
 
-    fn empty_tree() -> ParseResult {
-        ParseResult {
+    /// The `pg_query.proto` tree [`parse`] wraps, so the tree tests below
+    /// compare exactly what `pg_query::parse(sql)?.protobuf` holds.
+    fn tree(sql: &str) -> Result<protobuf::ParseResult> {
+        parse(sql).map(|result| result.protobuf)
+    }
+
+    fn tree_with_options(sql: &str, opts: ParserOptions) -> Result<protobuf::ParseResult> {
+        parse_with_options(sql, opts).map(|result| result.protobuf)
+    }
+
+    fn empty_tree() -> protobuf::ParseResult {
+        protobuf::ParseResult {
             version: 170004,
             stmts: vec![],
         }
@@ -490,9 +525,9 @@ mod tests {
             "/* a /* nested */ b */",
             " ; /* c */ ; -- d\n ; ",
         ] {
-            assert_eq!(parse(sql), Ok(empty_tree()), "parse({sql:?})");
+            assert_eq!(tree(sql), Ok(empty_tree()), "parse({sql:?})");
             assert_eq!(
-                parse_with_options(sql, ParserOptions::default()),
+                tree_with_options(sql, ParserOptions::default()),
                 Ok(empty_tree()),
                 "parse_with_options({sql:?})"
             );
@@ -551,7 +586,7 @@ mod tests {
     #[test]
     fn seed_select_tree_matches_the_oracle_dump() {
         let sql = "  SELECT 1, a AS b; /* c */ select x y ;SELECT";
-        let expected = ParseResult {
+        let expected = protobuf::ParseResult {
             version: 170004,
             stmts: vec![
                 select(
@@ -563,7 +598,7 @@ mod tests {
                 select(vec![], 40, 0),
             ],
         };
-        assert_eq!(parse(sql), Ok(expected));
+        assert_eq!(tree(sql), Ok(expected));
     }
 
     /// Values the oracle prints: leading zeros stay an Integer, i32::MAX fits,
@@ -632,11 +667,11 @@ mod tests {
                 vec![select(vec![target(col(name63, 7), "", 7)], 0, 0)],
             ),
         ] {
-            let expected = ParseResult {
+            let expected = protobuf::ParseResult {
                 version: 170004,
                 stmts,
             };
-            assert_eq!(parse(sql), Ok(expected), "parse({sql:?})");
+            assert_eq!(tree(sql), Ok(expected), "parse({sql:?})");
         }
     }
 
@@ -757,9 +792,9 @@ mod tests {
     /// The tree pg_query 6.1.1 gives for [`nested_parens`]: the `1` at byte
     /// `7 + depth`, the target at the outermost '(' (oracle side:
     /// tests/seed_grammar.rs `nested_parens_match_the_oracle`).
-    fn nested_parens_tree(depth: usize) -> ParseResult {
+    fn nested_parens_tree(depth: usize) -> protobuf::ParseResult {
         let inner = i32::try_from(7 + depth).expect("small depth");
-        ParseResult {
+        protobuf::ParseResult {
             version: 170004,
             stmts: vec![select(vec![target(int(1, inner), "", 7)], 0, 0)],
         }
@@ -802,7 +837,7 @@ mod tests {
     fn parens_exactly_max_depth_deep_parse_and_one_more_does_not() {
         let max = ParserOptions::default().max_depth;
         assert_eq!(max, 256);
-        let at_bound = on_small_stack(move || parse(&nested_parens(max)));
+        let at_bound = on_small_stack(move || tree(&nested_parens(max)));
         assert_eq!(at_bound, Ok(nested_parens_tree(max)));
         let over = on_small_stack(move || parse(&nested_parens(max + 1)));
         assert_eq!(
@@ -822,7 +857,7 @@ mod tests {
         for max_depth in [0, 1, 3] {
             let opts = ParserOptions { max_depth };
             assert_eq!(
-                parse_with_options(&nested_parens(max_depth), opts),
+                tree_with_options(&nested_parens(max_depth), opts),
                 Ok(nested_parens_tree(max_depth)),
                 "max_depth {max_depth}"
             );
@@ -837,8 +872,8 @@ mod tests {
         }
         let opts = ParserOptions { max_depth: 2 };
         let siblings = "SELECT ((1)), ((2)) AS b, ((c)); SELECT ((3)), ((4))";
-        let tree = parse_with_options(siblings, opts).expect("each level closes");
-        assert_eq!(tree.stmts.len(), 2);
+        let both = tree_with_options(siblings, opts).expect("each level closes");
+        assert_eq!(both.stmts.len(), 2);
         assert_eq!(parse_with_options(siblings, opts), parse(siblings));
         assert_eq!(
             parse_with_options("SELECT ((1)), (((2)))", opts),
@@ -870,5 +905,34 @@ mod tests {
                 "parse({sql:?}) must fail in the lexer: {result:?}"
             );
         }
+    }
+
+    /// parse() and parse_with_options() return the wrapper, and its
+    /// `protobuf` field is the tree on its own: the shape everydb reads as
+    /// `pg_query::parse(sql)?.protobuf.stmts`.
+    #[test]
+    fn parse_returns_the_wrapper_around_the_tree() {
+        let sql = "SELECT 1, a AS b; select x";
+        let expected = tree(sql).expect("seed grammar parses");
+        assert_eq!(expected.version, 170004);
+        assert_eq!(expected.stmts.len(), 2);
+        let wrapped = parse(sql).expect("seed grammar parses");
+        assert_eq!(wrapped.protobuf.stmts, expected.stmts);
+        assert_eq!(
+            wrapped,
+            ParseResult {
+                protobuf: expected.clone()
+            }
+        );
+        assert_eq!(
+            parse_with_options(sql, ParserOptions::default()),
+            Ok(ParseResult { protobuf: expected })
+        );
+        assert_eq!(
+            parse(""),
+            Ok(ParseResult {
+                protobuf: empty_tree()
+            })
+        );
     }
 }

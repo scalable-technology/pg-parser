@@ -33,21 +33,31 @@ let tokens = scan("SELECT $tag$hello;world$tag$::text")?;
 let stmts = split_with_parser("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
 let fast = split_with_scanner("SELECT 1; SELECT 2;")?;
 
-// 3. Parse PostgreSQL 17 SQL into a pg_parser::ParseResult: the pg_query.proto
-//    tree (pg_parser::protobuf), equal to pg_query::parse(sql)?.protobuf.
+// 3. Parse PostgreSQL 17 SQL into a pg_parser::ParseResult, the same shape as
+//    pg_query::ParseResult. Its `protobuf` field is the pg_query.proto tree
+//    (pg_parser::protobuf), equal to pg_query::parse(sql)?.protobuf, so
+//    `parsed.protobuf.stmts` reads as it does with pg_query.
 //    Today the grammar is a seed: SELECT of integers, bare names, aliases and
 //    parentheses. Any other statement returns Error::Unsupported, which callers
 //    must treat as a rejection.
 let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
+let count = parsed.protobuf.stmts.len();
 
 // 4. Parse PL/pgSQL function bodies / DO blocks
 let func = parse_plpgsql(
     "CREATE FUNCTION double_it(x INT) RETURNS INT AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql",
 )?;
 
-// 5. Deparse the whole tree back into canonical PostgreSQL SQL
-//    (Error::Unsupported until the deparser is built)
-let sql = deparse(&parsed)?;
+// 5. Deparse back into canonical PostgreSQL SQL, as with pg_query: the whole
+//    result, its tree, or one node. Each returns Error::Unsupported until the
+//    deparser is built.
+let sql = parsed.deparse()?;
+let same = deparse(&parsed.protobuf)?;
+for raw in &parsed.protobuf.stmts {
+    if let Some(node) = &raw.stmt {
+        let one = node.deparse()?;
+    }
+}
 ```
 
 ## Workspace Structure
