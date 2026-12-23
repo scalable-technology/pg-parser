@@ -37,8 +37,8 @@ pub enum TokenKind {
     DollarQuotedString,
     IntegerLiteral,
     FloatLiteral,
-    /// `$n`: the value `ParamRef.number` gets, as scan.l computes it
-    /// (see [`param_number`]).
+    /// `$n`: the value `ParamRef.number` gets, as scan.l computes it with
+    /// `(int) atol(...)`: the digits saturate to `i64`, then wrap to `i32`.
     Param(i32),
     Typecast,  // ::
     DotDot,    // ..
