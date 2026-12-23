@@ -113,32 +113,49 @@ fn scan_slice(sql: &str, start: i32, end: i32) -> Option<&str> {
     sql.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
 }
 
-/// Compare accept/reject parity (and statement count) between `pg_parser::parse`
-/// and `pg_query::parse`. M2a-4 replaces this with an exact tree comparison.
+/// Stack for [`diff_parse`]'s thread. pg_query's C parser, prost's decoder,
+/// the converter and serde all recurse once per tree level, on the calling
+/// thread's stack; a deep statement must not overflow it.
+const PARSE_STACK: usize = 256 * 1024 * 1024;
+
+/// Compare `pg_parser::parse` against `pg_query::parse`: accept/reject parity,
+/// and for input both accept, the exact tree (see [`compare_trees`]).
+///
+/// Runs on its own thread with a 256 MiB stack, so callers need none.
 ///
 /// `pg_parser::parse` rejects every statement as Unsupported until the grammar
 /// is rebuilt (M2a-8), so input with a statement that the oracle accepts is a
 /// mismatch here; only statement-free input and rejected input match.
 pub fn diff_parse(sql: &str) -> ParseDiff {
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .stack_size(PARSE_STACK)
+            .spawn_scoped(scope, || diff_parse_on_this_thread(sql));
+        match spawned {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(e) => ParseDiff {
+                oracle_ok: false,
+                pure_ok: false,
+                matched: false,
+                detail: Some(format!("could not start the parse thread: {e}")),
+            },
+        }
+    })
+}
+
+fn diff_parse_on_this_thread(sql: &str) -> ParseDiff {
     let oracle = pg_query::parse(sql);
     let pure = pg_parser::parse(sql);
     match (oracle, pure) {
         (Ok(o), Ok(p)) => {
-            let o_len = o.protobuf.stmts.len();
-            let p_len = p.stmts.len();
-            let matched = o_len == p_len;
-            let detail = if matched {
-                None
-            } else {
-                Some(format!(
-                    "stmt count mismatch: oracle={o_len} vs pg_parser={p_len}"
-                ))
-            };
+            let compared = compare_trees(&p, &o.protobuf);
             ParseDiff {
                 oracle_ok: true,
                 pure_ok: true,
-                matched,
-                detail,
+                matched: compared.is_ok(),
+                detail: compared.err().map(|e| e.to_string()),
             }
         }
         (Err(_), Err(_)) => ParseDiff {
@@ -162,6 +179,210 @@ pub fn diff_parse(sql: &str) -> ParseDiff {
             )),
         },
     }
+}
+
+/// The first place two trees differ in their serde JSON form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonDiff {
+    /// For example `stmts[0].stmt.node.SelectStmt.where_clause.node.AExpr.location`.
+    pub path: String,
+    /// pg-parser's value at `path` as JSON (cut to [`JSON_VALUE_CAP`] bytes),
+    /// or `<missing>`.
+    pub pure: String,
+    /// pg_query's value at `path`, in the same form.
+    pub oracle: String,
+}
+
+/// The most bytes of one value that a [`JsonDiff`] keeps.
+pub const JSON_VALUE_CAP: usize = 200;
+
+/// Why [`compare_trees`] rejected a pair of trees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeMismatch {
+    /// Both comparisons see a difference; this is the first one in JSON.
+    Differ(JsonDiff),
+    /// The converter path says equal but the JSON path finds this difference:
+    /// the converter (or a serde shape) is wrong.
+    ConverterSaysEqual(JsonDiff),
+    /// The converter path says different but the JSON path says equal: a
+    /// serde shape (or the converter) is wrong. `converted` is the first JSON
+    /// difference between the converted tree and pg_query's, if JSON shows one.
+    JsonSaysEqual { converted: Option<JsonDiff> },
+    /// A tree did not serialize to JSON.
+    Serialize(String),
+}
+
+impl std::fmt::Display for JsonDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "at {}: pg_parser={} vs oracle={}",
+            self.path, self.pure, self.oracle
+        )
+    }
+}
+
+impl std::fmt::Display for TreeMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TreeMismatch::Differ(d) => write!(f, "tree mismatch {d}"),
+            TreeMismatch::ConverterSaysEqual(d) => write!(
+                f,
+                "comparison paths disagree: converter says equal, JSON differs {d}"
+            ),
+            TreeMismatch::JsonSaysEqual { converted: Some(d) } => write!(
+                f,
+                "comparison paths disagree: JSON says equal, converter differs; converted tree {d}"
+            ),
+            TreeMismatch::JsonSaysEqual { converted: None } => write!(
+                f,
+                "comparison paths disagree: JSON says equal, converter differs"
+            ),
+            TreeMismatch::Serialize(e) => write!(f, "tree did not serialize: {e}"),
+        }
+    }
+}
+
+/// Compare a pg-parser tree with pg_query's exactly, twice:
+///
+/// 1. through the generated converter: `to_oracle(pure) == *oracle`;
+/// 2. through serde JSON, with no use of the converter:
+///    `to_value(pure) == to_value(oracle)`.
+///
+/// The second path exists because the converter has a blind spot: two
+/// same-typed fields swapped inside it (say `lexpr` and `rexpr`) compile and
+/// round-trip. Both paths must agree; if they do not, that is a failure too.
+///
+/// The converter, serde and drop recurse once per tree level, so a deep tree
+/// needs a big stack. [`diff_parse`] runs this on one.
+pub fn compare_trees(
+    pure: &pg_parser::protobuf::ParseResult,
+    oracle: &pg_query::protobuf::ParseResult,
+) -> Result<(), TreeMismatch> {
+    compare_trees_with(pure, oracle, convert::to_oracle)
+}
+
+/// [`compare_trees`] with the converter given, so a test can prove that the
+/// JSON path does not depend on it.
+fn compare_trees_with(
+    pure: &pg_parser::protobuf::ParseResult,
+    oracle: &pg_query::protobuf::ParseResult,
+    convert: impl FnOnce(&pg_parser::protobuf::ParseResult) -> pg_query::protobuf::ParseResult,
+) -> Result<(), TreeMismatch> {
+    let converted = convert(pure);
+    let converter_equal = converted == *oracle;
+    let pure_json = serde_json::to_value(pure)
+        .map_err(|e| TreeMismatch::Serialize(format!("pg_parser tree: {e}")))?;
+    let oracle_json = serde_json::to_value(oracle)
+        .map_err(|e| TreeMismatch::Serialize(format!("oracle tree: {e}")))?;
+    match (converter_equal, json_diff(&pure_json, &oracle_json)) {
+        (true, None) => Ok(()),
+        (false, Some(d)) => Err(TreeMismatch::Differ(d)),
+        (true, Some(d)) => Err(TreeMismatch::ConverterSaysEqual(d)),
+        (false, None) => {
+            let converted = serde_json::to_value(&converted)
+                .map_err(|e| TreeMismatch::Serialize(format!("converted tree: {e}")))?;
+            Err(TreeMismatch::JsonSaysEqual {
+                converted: json_diff(&converted, &oracle_json),
+            })
+        }
+    }
+}
+
+/// One step of a JSON path: an object key or an array index.
+enum PathStep<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// The first difference between two JSON values, in document order (an
+/// object's keys in `pure`'s order, then keys only `oracle` has). The walk
+/// uses its own stack, so tree depth never grows the thread's stack.
+fn json_diff(pure: &serde_json::Value, oracle: &serde_json::Value) -> Option<JsonDiff> {
+    use serde_json::Value;
+    // Each path step, with the index of its parent step; 0 is the root.
+    let mut steps: Vec<(usize, PathStep)> = vec![(0, PathStep::Index(0))];
+    // (step, pure value, oracle value); None is a missing key or element.
+    let mut work: Vec<(usize, Option<&Value>, Option<&Value>)> =
+        vec![(0, Some(pure), Some(oracle))];
+    let mut children = Vec::new();
+    while let Some((step, p, o)) = work.pop() {
+        match (p, o) {
+            (Some(Value::Object(pm)), Some(Value::Object(om))) => {
+                for (key, pv) in pm {
+                    children.push((PathStep::Key(key), Some(pv), om.get(key)));
+                }
+                for (key, ov) in om {
+                    if !pm.contains_key(key) {
+                        children.push((PathStep::Key(key), None, Some(ov)));
+                    }
+                }
+            }
+            (Some(Value::Array(pa)), Some(Value::Array(oa))) => {
+                for i in 0..pa.len().max(oa.len()) {
+                    children.push((PathStep::Index(i), pa.get(i), oa.get(i)));
+                }
+            }
+            (Some(pv), Some(ov)) if pv == ov => {}
+            _ => {
+                return Some(JsonDiff {
+                    path: json_path(&steps, step),
+                    pure: json_value_text(p),
+                    oracle: json_value_text(o),
+                })
+            }
+        }
+        // Push in reverse so the first child is compared first.
+        for (child, p, o) in children.drain(..).rev() {
+            steps.push((step, child));
+            work.push((steps.len() - 1, p, o));
+        }
+    }
+    None
+}
+
+/// Render the path ending at `step`, e.g. `stmts[0].stmt.node`; the root is
+/// `<root>`.
+fn json_path(steps: &[(usize, PathStep)], mut step: usize) -> String {
+    let mut chain = Vec::new();
+    while step != 0 {
+        let (parent, ref s) = steps[step];
+        chain.push(s);
+        step = parent;
+    }
+    if chain.is_empty() {
+        return "<root>".into();
+    }
+    let mut path = String::new();
+    for s in chain.into_iter().rev() {
+        match s {
+            PathStep::Key(key) => {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+            }
+            PathStep::Index(i) => path.push_str(&format!("[{i}]")),
+        }
+    }
+    path
+}
+
+/// A value as compact JSON, cut to [`JSON_VALUE_CAP`] bytes plus `...`.
+fn json_value_text(value: Option<&serde_json::Value>) -> String {
+    let Some(value) = value else {
+        return "<missing>".into();
+    };
+    let mut text = value.to_string();
+    if text.len() > JSON_VALUE_CAP {
+        let mut cut = JSON_VALUE_CAP;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("...");
+    }
+    text
 }
 
 /// Compare PL/pgSQL parsing between `pg_parser::parse_plpgsql` and `pg_query::parse_plpgsql`.
@@ -537,5 +758,306 @@ mod tests {
         assert!(e.contains("pg_parser::parse failed"), "{e}");
         let e = diff_deparse("").expect_err("deparse is Unsupported");
         assert!(e.contains("pg_parser::deparse failed"), "{e}");
+    }
+
+    use pg_parser::protobuf as ours;
+    use pg_query::protobuf as theirs;
+
+    /// pg_query's tree for `sql`, and pg-parser's equal tree built from it
+    /// (pg_parser::parse has no grammar until M2a-8).
+    fn trees(sql: &str) -> (ours::ParseResult, theirs::ParseResult) {
+        let oracle = pg_query::parse(sql)
+            .unwrap_or_else(|e| panic!("oracle rejected {sql:?}: {e}"))
+            .protobuf;
+        (convert::from_oracle(&oracle), oracle)
+    }
+
+    /// Visit, in pre-order, every node reachable through the fields the test
+    /// statements use: SelectStmt targets and WHERE, ResTarget values and
+    /// AExpr operands.
+    fn visit_ours(tree: &mut ours::ParseResult, f: &mut dyn FnMut(&mut ours::node::Node)) {
+        fn walk(node: &mut ours::Node, f: &mut dyn FnMut(&mut ours::node::Node)) {
+            let Some(inner) = node.node.as_mut() else {
+                return;
+            };
+            f(inner);
+            match inner {
+                ours::node::Node::SelectStmt(s) => {
+                    s.target_list.iter_mut().for_each(|n| walk(n, f));
+                    if let Some(n) = s.where_clause.as_deref_mut() {
+                        walk(n, f);
+                    }
+                }
+                ours::node::Node::ResTarget(r) => {
+                    if let Some(n) = r.val.as_deref_mut() {
+                        walk(n, f);
+                    }
+                }
+                ours::node::Node::AExpr(e) => {
+                    for n in [e.lexpr.as_deref_mut(), e.rexpr.as_deref_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk(n, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for raw in &mut tree.stmts {
+            if let Some(n) = raw.stmt.as_deref_mut() {
+                walk(n, f);
+            }
+        }
+    }
+
+    /// [`visit_ours`] for pg_query's types.
+    fn visit_theirs(tree: &mut theirs::ParseResult, f: &mut dyn FnMut(&mut theirs::node::Node)) {
+        fn walk(node: &mut theirs::Node, f: &mut dyn FnMut(&mut theirs::node::Node)) {
+            let Some(inner) = node.node.as_mut() else {
+                return;
+            };
+            f(inner);
+            match inner {
+                theirs::node::Node::SelectStmt(s) => {
+                    s.target_list.iter_mut().for_each(|n| walk(n, f));
+                    if let Some(n) = s.where_clause.as_deref_mut() {
+                        walk(n, f);
+                    }
+                }
+                theirs::node::Node::ResTarget(r) => {
+                    if let Some(n) = r.val.as_deref_mut() {
+                        walk(n, f);
+                    }
+                }
+                theirs::node::Node::AExpr(e) => {
+                    for n in [e.lexpr.as_deref_mut(), e.rexpr.as_deref_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        walk(n, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for raw in &mut tree.stmts {
+            if let Some(n) = raw.stmt.as_deref_mut() {
+                walk(n, f);
+            }
+        }
+    }
+
+    /// Swap `lexpr` and `rexpr` of every AExpr; return how many were swapped.
+    fn swap_operands_ours(tree: &mut ours::ParseResult) -> usize {
+        let mut swapped = 0;
+        visit_ours(tree, &mut |n| {
+            if let ours::node::Node::AExpr(e) = n {
+                std::mem::swap(&mut e.lexpr, &mut e.rexpr);
+                swapped += 1;
+            }
+        });
+        swapped
+    }
+
+    /// A broken converter: the real one, then `lexpr` and `rexpr` swapped in
+    /// every AExpr. It maps a swapped pg-parser tree to the correct pg_query
+    /// tree, which is the blind spot the JSON path must cover.
+    fn swapping_to_oracle(pure: &ours::ParseResult) -> theirs::ParseResult {
+        let mut converted = convert::to_oracle(pure);
+        visit_theirs(&mut converted, &mut |n| {
+            if let theirs::node::Node::AExpr(e) = n {
+                std::mem::swap(&mut e.lexpr, &mut e.rexpr);
+            }
+        });
+        converted
+    }
+
+    const TREE_SQL: [&str; 3] = [
+        "SELECT 1 + 2",
+        "SELECT a FROM t WHERE b = 1",
+        "SELECT 1; SELECT x * (y - 3) FROM t WHERE z = 4",
+    ];
+
+    #[test]
+    fn equal_trees_match_on_both_paths() {
+        for sql in TREE_SQL {
+            let (pure, oracle) = trees(sql);
+            assert!(convert::to_oracle(&pure) == oracle, "{sql}: converter path");
+            assert_eq!(
+                serde_json::to_value(&pure).expect("pure JSON"),
+                serde_json::to_value(&oracle).expect("oracle JSON"),
+                "{sql}: JSON path"
+            );
+            assert_eq!(compare_trees(&pure, &oracle), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn one_changed_location_fails_both_paths_and_names_the_json_path() {
+        let cases = [
+            (
+                "SELECT 1 + 2",
+                "stmts[0].stmt.node.SelectStmt.target_list[0].node.ResTarget.val.node.AExpr.lexpr.node.AConst.location",
+                "8",
+                "7",
+            ),
+            (
+                "SELECT a FROM t WHERE b = 1",
+                "stmts[0].stmt.node.SelectStmt.where_clause.node.AExpr.rexpr.node.AConst.location",
+                "27",
+                "26",
+            ),
+        ];
+        for (sql, path, pure_value, oracle_value) in cases {
+            let (mut pure, oracle) = trees(sql);
+            let mut changed = 0;
+            visit_ours(&mut pure, &mut |n| {
+                if let ours::node::Node::AConst(c) = n {
+                    if changed == 0 {
+                        c.location += 1;
+                        changed += 1;
+                    }
+                }
+            });
+            assert_eq!(changed, 1, "{sql}: no AConst to change");
+            assert!(convert::to_oracle(&pure) != oracle, "{sql}: converter path");
+            let expected = JsonDiff {
+                path: path.into(),
+                pure: pure_value.into(),
+                oracle: oracle_value.into(),
+            };
+            assert_eq!(
+                compare_trees(&pure, &oracle),
+                Err(TreeMismatch::Differ(expected.clone())),
+                "{sql}"
+            );
+            let d = diff_detail(&pure, &oracle);
+            assert!(
+                d.contains(path) && d.contains("pg_parser=") && d.contains("oracle="),
+                "{d}"
+            );
+        }
+    }
+
+    fn diff_detail(pure: &ours::ParseResult, oracle: &theirs::ParseResult) -> String {
+        compare_trees(pure, oracle)
+            .expect_err("trees differ")
+            .to_string()
+    }
+
+    /// With a converter that swaps operands, the converter path calls a
+    /// swapped tree equal; the JSON path must still see the swap.
+    #[test]
+    fn swapped_operands_fail_the_json_path_without_the_converter() {
+        for sql in ["SELECT 1 + 2", "SELECT a FROM t WHERE b = 1"] {
+            let (mut pure, oracle) = trees(sql);
+            assert_eq!(swap_operands_ours(&mut pure), 1, "{sql}");
+            assert!(
+                swapping_to_oracle(&pure) == oracle,
+                "{sql}: the broken converter must hide the swap"
+            );
+            match compare_trees_with(&pure, &oracle, swapping_to_oracle) {
+                Err(TreeMismatch::ConverterSaysEqual(d)) => {
+                    assert!(d.path.contains(".AExpr.lexpr."), "{sql}: {d}");
+                }
+                other => panic!("{sql}: JSON path missed the swap: {other:?}"),
+            }
+            // The real converter sees it too.
+            assert!(
+                matches!(compare_trees(&pure, &oracle), Err(TreeMismatch::Differ(_))),
+                "{sql}"
+            );
+        }
+    }
+
+    /// A converter that breaks an equal tree: the JSON path says equal, so
+    /// the paths disagree, and the report names where the converted tree
+    /// differs.
+    #[test]
+    fn converter_says_different_and_json_says_equal_is_a_failure() {
+        let (pure, oracle) = trees("SELECT 1 + 2");
+        let broken = |p: &ours::ParseResult| {
+            let mut t = convert::to_oracle(p);
+            t.version += 1;
+            t
+        };
+        let expected = JsonDiff {
+            path: "version".into(),
+            pure: "170005".into(),
+            oracle: "170004".into(),
+        };
+        assert_eq!(
+            compare_trees_with(&pure, &oracle, broken),
+            Err(TreeMismatch::JsonSaysEqual {
+                converted: Some(expected)
+            })
+        );
+    }
+
+    /// The JSON walk names array lengths and missing keys, and never recurses.
+    #[test]
+    fn json_diff_reports_extra_elements_and_deep_paths() {
+        use serde_json::json;
+        assert_eq!(json_diff(&json!([1, 2]), &json!([1, 2])), None);
+        let d = json_diff(&json!({"a": [1]}), &json!({"a": [1, 2]})).expect("length");
+        assert_eq!(
+            (d.path.as_str(), d.pure.as_str(), d.oracle.as_str()),
+            ("a[1]", "<missing>", "2")
+        );
+        let d = json_diff(&json!({"a": 1}), &json!({"b": 1})).expect("keys");
+        assert_eq!(
+            (d.path.as_str(), d.pure.as_str(), d.oracle.as_str()),
+            ("a", "1", "<missing>")
+        );
+        let d = json_diff(&json!(1), &json!("1")).expect("root");
+        assert_eq!(d.path, "<root>");
+        let long = "x".repeat(JSON_VALUE_CAP * 2);
+        let d = json_diff(&json!(long), &json!(null)).expect("long");
+        assert!(d.pure.len() <= JSON_VALUE_CAP + 3, "{}", d.pure.len());
+
+        // 100k nested arrays: a recursive walk would overflow this stack.
+        std::thread::Builder::new()
+            .stack_size(4 * 1024 * 1024)
+            .spawn(|| {
+                let deep = |leaf: i64| {
+                    let mut v = json!(leaf);
+                    for _ in 0..100_000 {
+                        v = serde_json::Value::Array(vec![v]);
+                    }
+                    v
+                };
+                let (a, b) = (deep(1), deep(2));
+                let d = json_diff(&a, &b).expect("leaves differ");
+                assert!(d.path.ends_with("[0][0]") && d.pure == "1" && d.oracle == "2");
+                // Value's drop recurses; leak the trees so the test thread
+                // does not overflow its own small stack.
+                std::mem::forget((a, b));
+            })
+            .expect("spawn")
+            .join()
+            .expect("deep walk thread panicked");
+    }
+
+    /// diff_parse gives itself a big stack: a deep statement on this small
+    /// test thread does not crash the oracle.
+    #[test]
+    fn diff_parse_survives_a_deep_statement_on_a_small_stack() {
+        let mut sql = String::from("SELECT 1");
+        for _ in 1..1000 {
+            sql.push_str(" + 1");
+        }
+        let d = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || diff_parse(&sql))
+            .expect("spawn")
+            .join()
+            .expect("diff_parse crashed");
+        assert_eq!(
+            (d.oracle_ok, d.pure_ok, d.matched),
+            (true, false, false),
+            "{:?}",
+            d.detail
+        );
     }
 }
