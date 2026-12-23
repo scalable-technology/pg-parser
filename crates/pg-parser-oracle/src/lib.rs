@@ -1,7 +1,9 @@
 //! Differential verification harness comparing pure-Rust [`pg_parser`]
 //! against PostgreSQL 17 [`pg_query`] (`libpg_query`) as the ground-truth oracle.
 
-/// Outcome of comparing `pg_parser::split` against `pg_query::split_with_parser`.
+pub mod slt;
+
+/// Outcome of comparing the two crates' `split_with_scanner` results exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDiff {
     pub oracle_count: usize,
@@ -19,27 +21,21 @@ pub struct ParseDiff {
     pub detail: Option<String>,
 }
 
-/// Compare statement splitting between `pg-parser` and `libpg_query`.
+/// Compare scanner splitting by exact statement text and accept/reject parity.
 pub fn diff_split(sql: &str) -> SplitDiff {
-    let oracle = pg_query::split_with_parser(sql);
-    let pure = pg_parser::split(sql);
+    let oracle = pg_query::split_with_scanner(sql);
+    let pure = pg_parser::split_with_scanner(sql);
     match (oracle, pure) {
         (Ok(o), Ok(p)) => {
-            let o_norm: Vec<&str> = o
-                .into_iter()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let p_norm: Vec<&str> = p.iter().map(|sp| sp.slice(sql).trim()).collect();
-            let matched = o_norm == p_norm;
+            let matched = o == p;
             let detail = if matched {
                 None
             } else {
-                Some(format!("oracle={o_norm:?} vs pg_parser={p_norm:?}"))
+                Some(format!("oracle={o:?} vs pg_parser={p:?}"))
             };
             SplitDiff {
-                oracle_count: o_norm.len(),
-                pure_count: p_norm.len(),
+                oracle_count: o.len(),
+                pure_count: p.len(),
                 matched,
                 detail,
             }
@@ -59,7 +55,7 @@ pub fn diff_split(sql: &str) -> SplitDiff {
     }
 }
 
-/// Compare token counts and byte spans between `pg_parser::scan` and `pg_query::scan`.
+/// Compare acceptance, version and every token field against `pg_query::scan`.
 pub fn diff_scan(sql: &str) -> Result<(), String> {
     let oracle = pg_query::scan(sql);
     let pure = pg_parser::scan(sql);
@@ -67,31 +63,50 @@ pub fn diff_scan(sql: &str) -> Result<(), String> {
         (Err(_), Err(_)) => Ok(()),
         (Err(oe), Ok(pt)) => Err(format!(
             "oracle rejected (`{oe}`) but pg_parser accepted {} token(s)",
-            pt.len()
+            pt.tokens.len()
         )),
         (Ok(ot), Err(pe)) => Err(format!(
             "oracle accepted {} token(s) but pg_parser failed: {pe}",
             ot.tokens.len()
         )),
-        (Ok(oracle), Ok(pure)) => {
-            if oracle.tokens.len() != pure.len() {
-                return Err(format!(
-                    "token count mismatch: oracle={} vs pg_parser={}",
-                    oracle.tokens.len(),
-                    pure.len()
-                ));
-            }
-            for (idx, (ot, pt)) in oracle.tokens.iter().zip(pure.iter()).enumerate() {
-                if ot.start as usize != pt.span.start || ot.end as usize != pt.span.end {
-                    return Err(format!(
-                        "token #{idx} span mismatch: oracle={}..{} ({:?}) vs pg_parser={}..{} ({:?})",
-                        ot.start, ot.end, ot.token(), pt.span.start, pt.span.end, pt.kind
-                    ));
-                }
-            }
-            Ok(())
-        }
+        (Ok(oracle), Ok(pure)) => compare_scan_results(sql, &oracle, &pure),
     }
+}
+
+fn compare_scan_results(
+    sql: &str,
+    oracle: &pg_query::protobuf::ScanResult,
+    pure: &pg_parser::protobuf::ScanResult,
+) -> Result<(), String> {
+    if oracle.version != pure.version {
+        return Err(format!(
+            "scan version mismatch: oracle={} vs pg_parser={}",
+            oracle.version, pure.version
+        ));
+    }
+    for idx in 0..oracle.tokens.len().max(pure.tokens.len()) {
+        let ot = oracle.tokens.get(idx);
+        let pt = pure.tokens.get(idx);
+        if let (Some(ot), Some(pt)) = (ot, pt) {
+            if (ot.start, ot.end, ot.token, ot.keyword_kind)
+                == (pt.start, pt.end, pt.token, pt.keyword_kind)
+            {
+                continue;
+            }
+        }
+        return Err(format!(
+            "token #{idx} mismatch: oracle={ot:?} ({}) SQL {:?} vs pg_parser={pt:?} ({}) SQL {:?}",
+            ot.map(|t| t.token().as_str_name()).unwrap_or("<missing>"),
+            ot.and_then(|t| scan_slice(sql, t.start, t.end)),
+            pt.map(|t| t.token().as_str_name()).unwrap_or("<missing>"),
+            pt.and_then(|t| scan_slice(sql, t.start, t.end)),
+        ));
+    }
+    Ok(())
+}
+
+fn scan_slice(sql: &str, start: i32, end: i32) -> Option<&str> {
+    sql.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
 }
 
 /// Compare accept/reject parity (and statement count) between `pg_parser::parse`
@@ -205,16 +220,137 @@ pub fn dump_plpgsql(sql: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The oracle must be the libpg_query that consumers ship (pg_query 6.1.1,
+    /// PostgreSQL 17.4), and `PG_VERSION_NUM` must name that same release.
+    #[test]
+    fn oracle_pg_version_matches_pg_parser() {
+        let oracle = pg_query::parse("SELECT 1").expect("oracle parses SELECT 1");
+        assert_eq!(oracle.protobuf.version, pg_parser::PG_VERSION_NUM as i32);
+    }
+
     #[test]
     fn oracle_split_matches_seed_cases() {
-        let cases = [
-            "SELECT 1; SELECT 2;",
-            "SELECT 'a;b'; /* /* ; */ */ SELECT $$c;d$$;",
-            "SELECT 1 -- comment with ;\n; SELECT $tag$hello;world$tag$::text;",
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT 1; SELECT 2;", &["SELECT 1", " SELECT 2"]),
+            (
+                "SELECT 'a;b'; /* /* ; */ */ SELECT $$c;d$$;",
+                &["SELECT 'a;b'", " /* /* ; */ */ SELECT $$c;d$$"],
+            ),
+            ("-- lead\nSELECT 1; -- trail\n", &["-- lead\nSELECT 1"]),
+            (
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;",
+                &[
+                    "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1",
+                    " SELECT 2",
+                    " END",
+                    " SELECT 3",
+                ],
+            ),
+            (
+                "SELECT 1; SELEC 2; SELECT 3;",
+                &["SELECT 1", " SELECT 3"],
+            ),
+            ("SELECT 1;;  ; SELECT 2", &["SELECT 1", " SELECT 2"]),
+            // N'...' scans as the NCHAR keyword plus SCONST, so it counts as a
+            // statement; a quoted "N" is an identifier and has no keyword.
+            ("N'example'", &["N'example'"]),
+            (
+                "SELECT 1; n'x'; SELECT 2",
+                &["SELECT 1", " n'x'", " SELECT 2"],
+            ),
+            ("SELECT N'a'; SELECT 1", &["SELECT N'a'", " SELECT 1"]),
+            ("\"N\"'x'; SELECT 1", &[" SELECT 1"]),
+            ("SELECT 1); SELECT 2; SELECT 3", &[]),
+            (
+                "SELECT (1; 2); SELECT 3",
+                &["SELECT (1; 2)", " SELECT 3"],
+            ),
+            ("", &[]),
+            (" \t\r\n", &[]),
+            ("/* SELECT 1; */ -- SELECT 2;\n", &[]),
+            ("SELEC 2", &[]),
+            ("SELECT 1", &["SELECT 1"]),
+            ("SELECT 1 \t\n", &["SELECT 1 \t\n"]),
+            ("SELECT 1 -- trail\n", &["SELECT 1 -- trail\n"]),
+            ("SELECT 1 /* trail */", &["SELECT 1 /* trail */"]),
+            ("SELECT (1; 2", &[]),
+            ("SELECT 1; SELECT 2)", &["SELECT 1"]),
+            (
+                "update; between; left; select",
+                &["update", " between", " left", " select"],
+            ),
+            (
+                "/* λ */ SELECT '雪'; SELECT $$é;λ$$",
+                &["/* λ */ SELECT '雪'", " SELECT $$é;λ$$"],
+            ),
+            (
+                "SELECT 1 -- comment with ;\n; SELECT $tag$hello;world$tag$::text;",
+                &[
+                    "SELECT 1 -- comment with ;\n",
+                    " SELECT $tag$hello;world$tag$::text",
+                ],
+            ),
         ];
-        for sql in cases {
+        for &(sql, expected) in cases {
+            let oracle = pg_query::split_with_scanner(sql).expect("oracle accepts probe");
+            assert_eq!(oracle, expected, "oracle probe changed on {sql:?}");
             let d = diff_split(sql);
             assert!(d.matched, "split mismatch on `{sql}`: {:?}", d.detail);
+            assert_eq!(d.oracle_count, oracle.len());
+            assert_eq!(d.pure_count, oracle.len());
+        }
+
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT 1; SELECT 'unterminated",
+            "/* unterminated",
+            "SELECT $$unterminated",
+            "SELECT 1 -- \0",
+            "SELECT $$\0$$",
+        ] {
+            assert!(pg_query::split_with_scanner(sql).is_err());
+            let d = diff_split(sql);
+            assert!(d.matched, "split mismatch on {sql:?}: {:?}", d.detail);
+        }
+    }
+
+    #[test]
+    fn public_sql_entry_points_reject_nul() {
+        let cases = [
+            ("SELECT '\0'", 8),
+            ("SELECT 1\0", 8),
+            ("-- \0\nSELECT 1", 3),
+            ("\0", 0),
+            ("SELECT $$\0$$", 9),
+            ("SELECT \"a\0\"", 9),
+            ("SELECT 'é\0\0'", 10),
+        ];
+        for (sql, expected_offset) in cases {
+            assert!(pg_query::scan(sql).is_err(), "oracle accepted {sql:?}");
+            diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on {sql:?}: {e}"));
+            assert!(pg_query::split_with_scanner(sql).is_err());
+            let d = diff_split(sql);
+            assert!(d.matched, "split mismatch on {sql:?}: {:?}", d.detail);
+
+            for (name, result) in [
+                ("scan", pg_parser::scan(sql).map(|_| ())),
+                (
+                    "split_with_scanner",
+                    pg_parser::split_with_scanner(sql).map(|_| ()),
+                ),
+                ("parse", pg_parser::parse(sql).map(|_| ())),
+                (
+                    "parse_with_options",
+                    pg_parser::parser::parse_with_options(sql, pg_parser::ParserOptions::default())
+                        .map(|_| ()),
+                ),
+                ("parse_plpgsql", pg_parser::parse_plpgsql(sql).map(|_| ())),
+            ] {
+                assert!(
+                    matches!(result, Err(pg_parser::Error::Syntax { offset, .. }) if offset == expected_offset),
+                    "{name} must reject the first NUL at byte {expected_offset} in {sql:?}: {result:?}"
+                );
+            }
         }
     }
 
@@ -226,6 +362,95 @@ mod tests {
             "SELECT $fn$BEGIN RETURN 1; END;$fn$::text",
         ];
         for sql in cases {
+            diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on `{sql}`: {e}"));
+        }
+    }
+
+    #[test]
+    fn oracle_scan_matches_comments_and_token_classes() {
+        let cases = [
+            "-- comment\nSELECT 1",
+            "SELECT 1 -- trailing",
+            "SELECT 1 -- trailing\n",
+            "SELECT 1 --",
+            "SELECT 1 --\n",
+            "-- c\r\nSELECT 1 -- tail\rSELECT 2 --\n/*x*/",
+            "",
+            "--",
+            "/**/",
+            "/* a /* nested */ b */",
+            "SELECT/* between */1",
+            "SELECT 1 AS one, 'hi', NULL, $1",
+            "a <= b AND c >= d AND e <> f AND g != h",
+            "x::int4",
+            "f(a => 1)",
+            "arr[1:2]",
+        ];
+        for sql in cases {
+            diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on `{sql}`: {e}"));
+        }
+    }
+
+    #[test]
+    fn parser_skips_comments() {
+        let parsed = pg_parser::parse("SELECT 1 /* c */ , 2 -- d")
+            .expect("parser skips comments between and after expressions");
+        assert_eq!(parsed.stmts.len(), 1);
+        let pg_parser::Statement::Select(select) = &parsed.stmts[0].stmt;
+        assert_eq!(select.target_list.len(), 2);
+    }
+
+    #[test]
+    fn scan_comparison_checks_every_field() {
+        let sql = "SELECT 1";
+        let oracle = pg_query::scan(sql).expect("oracle scans SELECT 1");
+        let pure: pg_parser::protobuf::ScanResult =
+            pg_parser::scan(sql).expect("pure scanner scans SELECT 1");
+        compare_scan_results(sql, &oracle, &pure).expect("baseline matches");
+
+        let mut changed = pure.clone();
+        changed.version += 1;
+        assert!(compare_scan_results(sql, &oracle, &changed)
+            .expect_err("version mismatch")
+            .contains("version"));
+        for field in ["start", "end", "token", "keyword_kind"] {
+            let mut changed = pure.clone();
+            let token = changed.tokens.first_mut().expect("real SELECT token");
+            match field {
+                "start" => token.start += 1,
+                "end" => token.end -= 1,
+                "token" => token.token = pg_parser::protobuf::Token::Ident as i32,
+                "keyword_kind" => {
+                    token.keyword_kind = pg_parser::protobuf::KeywordKind::NoKeyword as i32
+                }
+                _ => unreachable!(),
+            }
+            let detail = compare_scan_results(sql, &oracle, &changed)
+                .expect_err("each token field must be compared");
+            assert!(detail.contains("token #0"), "{field}: {detail}");
+            assert!(detail.contains("SELECT"), "{field}: {detail}");
+            assert!(detail.contains("SQL"), "{field}: {detail}");
+        }
+        let mut changed = pure.clone();
+        changed.tokens.pop();
+        assert!(compare_scan_results(sql, &oracle, &changed)
+            .expect_err("missing token")
+            .contains("<missing>"));
+        let mut changed = pure.clone();
+        changed.tokens.push(pure.tokens[0].clone());
+        assert!(compare_scan_results(sql, &oracle, &changed).is_err());
+    }
+
+    #[test]
+    fn oracle_scan_matches_existing_lexer_classes() {
+        for sql in [
+            "\"quoted\" E'hi\\n' $$dollar$$ 1.5 2147483648",
+            "+ - * / % ^ < > = ? ~ @ # & | ` ! || ->> .. := . : , ; [ ] ( )",
+            "SELECT 'unterminated",
+            "SELECT /* outer /* inner */",
+            "SELECT $tag$never closed",
+            "SELECT café, \"日本語\", '😀' /* é */ -- 尾\n",
+        ] {
             diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on `{sql}`: {e}"));
         }
     }

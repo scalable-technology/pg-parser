@@ -14,6 +14,7 @@ pub struct PlPgSqlFunction {
 /// Full implementation arrives in Milestone 3 (differentially verified against
 /// `pg_query::parse_plpgsql`).
 pub fn parse_plpgsql(sql: &str) -> Result<PlPgSqlFunction> {
+    crate::input::reject_nul(sql)?;
     if sql.trim().is_empty() {
         return Err(Error::PlPgSql {
             message: "empty PL/pgSQL input".into(),

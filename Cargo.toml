@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pg-parser",
     "crates/pg-parser-oracle",
+    "crates/pg-parser-codegen",
 ]
 default-members = ["crates/pg-parser"]
 

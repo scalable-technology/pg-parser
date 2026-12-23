@@ -31,12 +31,16 @@ For every task you claim:
    cargo test -p pg-parser-oracle
    ```
 
-## Normalizing AST Comparisons
+## Exact Comparisons (no normalizer)
 
-When comparing `pg-parser` AST against `libpg_query` protobuf JSON in `crates/pg-parser-oracle`:
-- Default mode compares **accept/reject parity + normalized structural AST** (exact node kinds, operator names, identifiers, types, clauses, flags, and child ordering).
-- Byte `location` fields may be normalized (`--ignore-locations` in early milestones, then exact byte-offset parity enforced in Milestone 7 hardening).
+`pg-parser`'s output types are isomorphic to `pg_query`'s (`docs/ARCHITECTURE.md`, Decision 1),
+so `crates/pg-parser-oracle` compares them by **exact equality**:
+- `scan`: `version` and every `ScanToken` field (`start`, `end`, `token`, `keyword_kind`).
+- `split_with_scanner` / `split_with_parser`: every statement string, untrimmed.
+- `parse`: the whole tree, `location` fields included. There is no `--ignore-locations`.
 - A statement that `libpg_query` **rejects** MUST ALSO be rejected by `pg-parser` (fail-closed parity).
+
+If a comparison seems to need normalizing, the output type is wrong: fix the type, never the comparison.
 
 ## Running Against External Real-World Corpora (Local Checkouts)
 

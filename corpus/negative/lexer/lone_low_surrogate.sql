@@ -1,0 +1,1 @@
+SELECT E'\uDC00'
