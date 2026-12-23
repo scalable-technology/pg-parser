@@ -226,10 +226,14 @@ fn render_enum(out: &mut String, enumeration: &Enumeration) {
     out.push('\n');
     out.push_str(SERDE);
     out.push_str(
-        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]\n#[repr(i32)]\n",
+        "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]\n#[repr(i32)]\n",
     );
     writeln!(out, "pub enum {name} {{").unwrap();
-    for value in &enumeration.values {
+    for (index, value) in enumeration.values.iter().enumerate() {
+        // prost's default is the first variant; Schema::parse checks it is 0.
+        if index == 0 {
+            out.push_str("    #[default]\n");
+        }
         writeln!(
             out,
             "    {} = {},",
@@ -239,8 +243,6 @@ fn render_enum(out: &mut String, enumeration: &Enumeration) {
         .unwrap();
     }
     out.push_str("}\n\n");
-    let default = variant_name(enumeration, &enumeration.values[0].name);
-    writeln!(out, "impl Default for {name} {{\n    fn default() -> Self {{\n        Self::{default}\n    }}\n}}\n").unwrap();
     writeln!(out, "impl From<{name}> for i32 {{\n    fn from(value: {name}) -> Self {{\n        value as i32\n    }}\n}}\n").unwrap();
     writeln!(out, "impl TryFrom<i32> for {name} {{\n    type Error = UnknownEnumValue;\n\n    fn try_from(value: i32) -> Result<Self, Self::Error> {{\n        match value {{").unwrap();
     for value in &enumeration.values {
@@ -374,6 +376,22 @@ mod tests {
         assert!(type_cast.contains("\n    pub arg: Option<Box<Node>>,"));
         let alias = item(&out, "pub struct Alias {");
         assert!(alias.contains("\n    pub aliasname: ::std::string::String,"));
+    }
+
+    #[test]
+    fn derives_default_on_the_zero_variant_like_prost() {
+        let out = pinned();
+        let token = item(&out, "pub enum Token {");
+        assert!(
+            token.starts_with("pub enum Token {\n    #[default]\n    Nul = 0,\n"),
+            "{token}"
+        );
+        assert_eq!(token.matches("#[default]").count(), 1);
+        assert!(!out.contains("impl Default for"));
+        assert_eq!(
+            out.matches("    #[default]\n").count(),
+            out.matches("#[repr(i32)]\npub enum ").count()
+        );
     }
 
     #[test]
