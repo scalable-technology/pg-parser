@@ -58,9 +58,9 @@ not print one pass count. It sorts every **unit** into a bucket:
 | --- | --- | --- |
 | `oracle-error` | pg_query failed without a PostgreSQL verdict (any error but `Error::Parse`, e.g. `Error decoding result`) | yes |
 | `unsupported` | pg-parser returned `Error::Unsupported` (grammar not built), whatever the oracle did | only via the baseline |
-| `depth` | pg-parser returned `Error::RecursionLimit`, and the oracle rejects or its tree nests more `Node`s than `ParserOptions::default().max_depth` | no |
+| `depth` | pg-parser returned `Error::RecursionLimit`, and the oracle rejects, or its tree nests more `Node`s than `ParserOptions::default().max_depth`, or the unit's brackets (`(` `)` `[` `]` from `pg_query::scan` tokens) nest deeper than it. Parentheses make no `Node`, so deep parens are a shallow tree. | no |
 | `equal` | both accept with exactly equal trees ([`compare_trees`](#exact-comparisons-no-normalizer)), or both reject (pg-parser with a syntax or lexer error) | no |
-| `mismatch` | trees differ; or the oracle accepts and pg-parser rejects (a syntax/lexer error, or `RecursionLimit` on a tree no deeper than the bound) | yes |
+| `mismatch` | trees differ; or the oracle accepts and pg-parser rejects (a syntax/lexer error, or `RecursionLimit` on a tree and brackets no deeper than the bound) | yes |
 | `fail-open` | the oracle rejects and pg-parser accepts: the worst bucket | yes |
 
 Output is one summary line plus one `ERR [parse] <bucket> <file[:line]> unit <i>: <detail>`

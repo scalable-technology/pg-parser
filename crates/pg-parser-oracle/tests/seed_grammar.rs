@@ -96,3 +96,58 @@ fn seed_negatives_are_syntax_errors_in_both() {
         );
     }
 }
+
+/// `SELECT ` and then `depth` nested parentheses around `1`.
+fn nested_parens(depth: usize) -> String {
+    format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth))
+}
+
+/// Parenthesized expressions (M2a-9): parentheses make no Node, the value
+/// keeps the inner token's location and the target the outermost '('.
+/// Exactly `max_depth` levels are inside the bound and equal the oracle.
+#[test]
+fn nested_parens_match_the_oracle() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    for (sql, stmts) in [
+        ("SELECT ((1)) AS x, (a)", 1),
+        ("SELECT (1) a", 1),
+        ("SELECT (a) b, ( ( 7 ) ) AS c", 1),
+        ("SELECT (1); SELECT ((b)) c;", 2),
+        ("SELECT ( /* c */ 1 -- d\n )", 1),
+        ("SELECT (2147483647), (007)", 1),
+    ] {
+        assert_equal_tree(sql, stmts);
+    }
+    for depth in [1, 2, 3, 10, max - 1, max] {
+        assert_equal_tree(&nested_parens(depth), 1);
+    }
+}
+
+/// Past the bound pg-parser fails closed with RecursionLimit, and the
+/// classifier puts it in the depth bucket: the oracle accepts 300 levels
+/// (a shallow tree, deep brackets) and rejects 10^5 ("memory exhausted").
+#[test]
+fn parens_past_the_bound_are_the_depth_bucket() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    for depth in [max + 1, 300, 100_000] {
+        let sql = nested_parens(depth);
+        assert_eq!(
+            pg_parser::parse(&sql),
+            Err(pg_parser::Error::RecursionLimit {
+                limit: max,
+                offset: 7 + max
+            }),
+            "depth {depth}"
+        );
+        assert_eq!(
+            pg_parser_oracle::check_parse_block(&sql),
+            vec![pg_parser_oracle::Outcome::Depth],
+            "depth {depth}"
+        );
+    }
+    assert!(pg_query::parse(&nested_parens(300)).is_ok());
+    assert!(matches!(
+        pg_query::parse(&nested_parens(100_000)),
+        Err(pg_query::Error::Parse(_))
+    ));
+}

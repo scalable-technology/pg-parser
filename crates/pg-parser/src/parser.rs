@@ -7,7 +7,10 @@
 //! - `SELECT [target [, target]*]`, where a target is an expression with an
 //!   optional `AS alias` or bare `alias`;
 //! - an expression is a decimal integer literal that fits `i32` (an `AConst`
-//!   with `ival`) or a bare name (a `ColumnRef` with one `String` field);
+//!   with `ival`), a bare name (a `ColumnRef` with one `String` field), or an
+//!   expression in parentheses (M2a-9). Parentheses make no `Node`, as in
+//!   PostgreSQL: the value keeps its own location, the target the location
+//!   of its first token (the outermost `(`);
 //! - a bare name (and an alias) is an unquoted, non-keyword ASCII identifier
 //!   of at most 63 bytes, downcased as PostgreSQL downcases ASCII;
 //! - any number of statements separated by `;`, with PostgreSQL's exact
@@ -16,6 +19,10 @@
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
 //! [`Error::Unsupported`] at the first token that could not be handled.
+//!
+//! Every recursive descent goes through one depth guard, which bounds it by
+//! [`ParserOptions::max_depth`], so hostile nesting is
+//! [`Error::RecursionLimit`], never a stack overflow.
 
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize, Token, TokenKind};
@@ -32,7 +39,17 @@ const MAX_IDENT_BYTES: usize = 63;
 /// Configuration options for [`parse_with_options`].
 #[derive(Debug, Clone, Copy)]
 pub struct ParserOptions {
-    /// Maximum AST nesting depth before failing cleanly with [`Error::RecursionLimit`].
+    /// The deepest nesting the parser descends into before it fails cleanly
+    /// with [`Error::RecursionLimit`] (default 256).
+    ///
+    /// The unit is one nesting level: today one `(` that opens a
+    /// parenthesized expression. An expression not inside parentheses is at
+    /// level 0, so `SELECT` with exactly `max_depth` nested parentheses
+    /// parses, and one more is `RecursionLimit` at the `(` past the bound.
+    /// A level is released when it closes, so siblings do not add up. This
+    /// bound is on the parser's own recursion, not on PostgreSQL's tree depth
+    /// (parentheses make no tree node), so input PostgreSQL accepts can be
+    /// rejected here: always as a rejection, never a different tree.
     pub max_depth: usize,
 }
 
@@ -56,6 +73,9 @@ impl Default for ParserOptions {
 ///   offsets are `i32`.
 /// - [`Error::Unsupported`]: the input holds a statement that pg-parser cannot
 ///   parse yet. Treat it as a rejection; it says nothing about validity.
+/// - [`Error::RecursionLimit`]: the input nests deeper than
+///   [`ParserOptions::max_depth`]. A rejection, even where PostgreSQL would
+///   accept the input.
 ///
 /// ```
 /// use pg_parser::{parse, Error, ParseResult};
@@ -68,6 +88,8 @@ impl Default for ParserOptions {
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
 /// assert!(matches!(parse("SELECT 'x'"), Err(Error::Unsupported { offset: 7, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
+/// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
+/// assert!(matches!(parse(&deep), Err(Error::RecursionLimit { limit: 256, .. })));
 /// ```
 pub fn parse(sql: &str) -> Result<ParseResult> {
     parse_with_options(sql, ParserOptions::default())
@@ -78,13 +100,12 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     crate::input::reject_nul(sql)?;
     check_offset_range(sql.len())?;
     let tokens = tokenize(sql)?;
-    // The seed grammar does not recurse, so max_depth has nothing to bound
-    // yet. M2a-9 wires the depth guard.
-    let ParserOptions { max_depth: _ } = opts;
     let stmts = Parser {
         sql,
         tokens: &tokens,
         pos: 0,
+        depth: 0,
+        max_depth: opts.max_depth,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -116,6 +137,10 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    /// Nesting levels open now (see [`Parser::enter`]).
+    depth: usize,
+    /// [`ParserOptions::max_depth`].
+    max_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -125,6 +150,32 @@ impl<'a> Parser<'a> {
 
     fn bump(&mut self) {
         self.pos += 1;
+    }
+
+    /// Open one nesting level at `token`, or fail with
+    /// [`Error::RecursionLimit`] if `max_depth` levels are open already.
+    /// Every recursive call is made between `enter` and [`Parser::leave`].
+    /// An error ends the whole parse, so only the success path must leave.
+    fn enter(&mut self, token: &Token) -> Result<()> {
+        if self.depth >= self.max_depth {
+            return Err(self.recursion_limit(token));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recursion_limit(&self, token: &Token) -> Error {
+        Error::RecursionLimit {
+            limit: self.max_depth,
+            offset: token.span.start,
+        }
+    }
+
+    /// Close the level the matching [`Parser::enter`] opened.
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     /// The statement list, as gram.y's `stmtmulti` builds it:
@@ -201,26 +252,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
-        let val = if let Some(ival) = self.seed_integer(token) {
-            node::Node::AConst(AConst {
-                isnull: false,
-                location,
-                val: Some(a_const::Val::Ival(Integer { ival })),
-            })
-        } else if let Some(sval) = self.bare_name(token) {
-            node::Node::ColumnRef(ColumnRef {
-                fields: vec![Node {
-                    node: Some(node::Node::String(PgString { sval })),
-                }],
-                location,
-            })
-        } else if matches!(token.kind, TokenKind::Comma | TokenKind::Semicolon) {
-            // PostgreSQL: `SELECT ,1`, `SELECT 1,,2`, `SELECT 1,;`.
-            return Err(self.syntax(Some(token)));
-        } else {
-            return Err(self.unsupported(token, "expression"));
-        };
-        self.bump();
+        let val = self.parse_expr()?;
 
         let name = match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
@@ -256,7 +288,7 @@ impl<'a> Parser<'a> {
         let target = ResTarget {
             name: name.unwrap_or_default(),
             indirection: Vec::new(),
-            val: Some(Box::new(Node { node: Some(val) })),
+            val: Some(val),
             location,
         };
         Ok((
@@ -267,12 +299,110 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// `integer | name | '(' expr ')'`. Parentheses make no `Node`.
+    ///
+    /// The recursion (this and [`Parser::parse_paren_expr`]) passes only a
+    /// `Box`: a `Node` is 584 bytes, and a debug frame holding a few of them
+    /// costs kilobytes of stack per level. The `Node` is built in
+    /// [`Parser::parse_atom`], a frame that is never part of the recursion.
+    fn parse_expr(&mut self) -> Result<Box<Node>> {
+        match self.peek() {
+            Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
+            token => self.parse_atom(token),
+        }
+    }
+
+    /// An expression that is not parenthesized, at `token`.
+    ///
+    /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
+    /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
+    /// `SELECT ()`) and the end of input (`SELECT 1,`, `SELECT (`).
+    #[inline(never)]
+    fn parse_atom(&mut self, token: Option<&Token>) -> Result<Box<Node>> {
+        let Some(token) = token else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(token.span.start)?;
+        let node = if let Some(ival) = self.seed_integer(token) {
+            node::Node::AConst(AConst {
+                isnull: false,
+                location,
+                val: Some(a_const::Val::Ival(Integer { ival })),
+            })
+        } else if let Some(sval) = self.bare_name(token) {
+            node::Node::ColumnRef(ColumnRef {
+                fields: vec![Node {
+                    node: Some(node::Node::String(PgString { sval })),
+                }],
+                location,
+            })
+        } else if matches!(
+            token.kind,
+            TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen
+        ) {
+            return Err(self.syntax(Some(token)));
+        } else {
+            return Err(self.unsupported(token, "expression"));
+        };
+        self.bump();
+        Ok(Box::new(Node { node: Some(node) }))
+    }
+
+    /// `'(' expr ')'`, at the `(` token `open`, one nesting level deeper.
+    ///
+    /// After the inner expression the oracle rejects an integer or a name
+    /// (`SELECT (1 2)`, `SELECT (1 a)`, `SELECT (a b)`, `SELECT ((1) 2)`), `;`
+    /// (`SELECT (1;`) and the end of input (`SELECT (1`). Anything else may
+    /// be valid (`,` makes a row, an operator, `.`, ...), so it is Unsupported.
+    ///
+    /// This frame is on the recursion, so it holds as little as it can (no
+    /// `?`, whose temporaries cost stack in a debug build); the checks after
+    /// the inner expression are in [`Parser::close_paren`].
+    // `?` here makes this debug frame 400 bytes, not 288 (measured, M2a-9).
+    #[allow(clippy::question_mark)]
+    fn parse_paren_expr(&mut self, open: &Token) -> Result<Box<Node>> {
+        if let Err(e) = self.enter(open) {
+            return Err(e);
+        }
+        self.bump();
+        let inner = self.parse_expr();
+        self.leave();
+        match inner {
+            Ok(inner) => self.close_paren(inner),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`].
+    #[inline(never)]
+    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                Ok(inner)
+            }
+            Some(t)
+                if t.kind == TokenKind::Semicolon
+                    || self.seed_integer(t).is_some()
+                    || self.bare_name(t).is_some() =>
+            {
+                Err(self.syntax(Some(t)))
+            }
+            Some(t) => Err(self.unsupported(t, "token inside parentheses")),
+            None => Err(self.syntax(None)),
+        }
+    }
+
     /// A token after a whole target that is not `,`, `;` or the end. The oracle
-    /// rejects an integer there (`SELECT 1 1`, `SELECT a 1`, `SELECT 1 a 2`)
-    /// and a name after an alias (`SELECT 1 a b`, `SELECT 1 AS a b`). Anything
-    /// else may be valid (an operator, `FROM`, `::`, ...), so it is Unsupported.
+    /// rejects an integer there (`SELECT 1 1`, `SELECT a 1`, `SELECT 1 a 2`),
+    /// a name after an alias (`SELECT 1 a b`, `SELECT 1 AS a b`) and `)` with
+    /// no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`). Anything else
+    /// may be valid (an operator, `FROM`, `::`, ...), so it is Unsupported.
     fn after_target(&self, token: &Token, has_alias: bool) -> Error {
-        if self.seed_integer(token).is_some() || (has_alias && self.bare_name(token).is_some()) {
+        if token.kind == TokenKind::RParen
+            || self.seed_integer(token).is_some()
+            || (has_alias && self.bare_name(token).is_some())
+        {
             self.syntax(Some(token))
         } else {
             self.unsupported(token, "token after a target")
@@ -484,6 +614,28 @@ mod tests {
                 vec![select(vec![target(int(1, 8), "", 8)], 1, 0)],
             ),
             ("SELECT ;", vec![select(vec![], 0, 7)]),
+            // Parentheses make no Node: the value keeps the inner token's
+            // location, the target the outermost '('.
+            (
+                "SELECT ((1)) AS x, (a)",
+                vec![select(
+                    vec![target(int(1, 9), "x", 7), target(col("a", 20), "", 19)],
+                    0,
+                    0,
+                )],
+            ),
+            (
+                "SELECT (1) a",
+                vec![select(vec![target(int(1, 8), "a", 7)], 0, 0)],
+            ),
+            (
+                "SELECT (a) b, ( ( 7 ) ) AS c",
+                vec![select(
+                    vec![target(col("a", 8), "b", 7), target(int(7, 18), "c", 14)],
+                    0,
+                    0,
+                )],
+            ),
             (
                 &format!("SELECT {upper63}"),
                 vec![select(vec![target(col(name63, 7), "", 7)], 0, 0)],
@@ -517,6 +669,28 @@ mod tests {
             ("SELECT 1 AS a b", 14),
             ("SELECT a, b c d", 14),
             ("SELECT 1; SELECT 2 3;", 19),
+            ("SELECT ()", 8),
+            ("SELECT (", 8),
+            ("SELECT (1", 9),
+            ("SELECT ((1)", 11),
+            ("SELECT (1))", 10),
+            ("SELECT 1)", 8),
+            ("SELECT )", 7),
+            ("SELECT 1, )", 10),
+            ("SELECT 1 a)", 10),
+            ("SELECT 1 AS a)", 13),
+            ("SELECT (1 2)", 10),
+            ("SELECT (1 a)", 10),
+            ("SELECT (a b)", 10),
+            ("SELECT (a 1)", 10),
+            ("SELECT ((1) 2)", 12),
+            ("SELECT (1) 2", 11),
+            ("SELECT (1) a b", 13),
+            ("SELECT (1) AS", 13),
+            ("SELECT (,1)", 8),
+            ("SELECT (;", 8),
+            ("SELECT (1;", 9),
+            ("SELECT (1);SELECT (2", 20),
         ] {
             let result = parse(sql);
             assert!(
@@ -558,7 +732,13 @@ mod tests {
             (&format!("SELECT {name64}"), 7),
             (&format!("SELECT 1 AS {name64}"), 12),
             (&format!("SELECT 1 {name64}"), 9),
-            ("SELECT (1)", 7),
+            ("SELECT (1, 2)", 9),
+            ("SELECT (a).b", 10),
+            ("SELECT (1 AS a)", 10),
+            ("SELECT (1)(2)", 10),
+            ("SELECT ('x')", 8),
+            ("SELECT (SELECT 1)", 8),
+            ("SELECT (1 + 2)", 10),
             ("SELECT -1", 7),
             ("SELECT $1", 7),
             ("SELECT 1; SELECT 'x'; SELECT 1 1", 17),
@@ -576,6 +756,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `SELECT ` and then `depth` nested parentheses around `1`.
+    fn nested_parens(depth: usize) -> String {
+        format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth))
+    }
+
+    /// The tree pg_query 6.1.1 gives for [`nested_parens`]: the `1` at byte
+    /// `7 + depth`, the target at the outermost '(' (oracle side:
+    /// tests/seed_grammar.rs `nested_parens_match_the_oracle`).
+    fn nested_parens_tree(depth: usize) -> ParseResult {
+        let inner = i32::try_from(7 + depth).expect("small depth");
+        ParseResult {
+            version: 170004,
+            stmts: vec![select(vec![target(int(1, inner), "", 7)], 0, 0)],
+        }
+    }
+
+    /// The thread stack the depth tests run on. Measured (M2a-9, debug
+    /// build, aarch64 macOS, rustc 1.100): exactly `max_depth` (256) nested
+    /// parentheses need between 96 and 128 KiB, about 400 bytes a level, so
+    /// this is twice the need.
+    const SMALL_STACK: usize = 256 * 1024;
+
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(f)
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked")
+    }
+
+    /// 10^5 nested parentheses fail cleanly at the bound on a small stack:
+    /// the parser never recurses past `max_depth`, so the stack cannot
+    /// overflow. Without the bound this thread overflows its stack and the
+    /// test process aborts.
+    #[test]
+    fn deep_parens_are_a_recursion_limit_on_a_small_stack() {
+        let result = on_small_stack(|| parse(&nested_parens(100_000)));
+        assert_eq!(
+            result,
+            Err(Error::RecursionLimit {
+                limit: 256,
+                offset: 7 + 256
+            })
+        );
+    }
+
+    /// Exactly `max_depth` nested parentheses are the oracle's tree; one
+    /// more is RecursionLimit at the '(' past the bound.
+    #[test]
+    fn parens_exactly_max_depth_deep_parse_and_one_more_does_not() {
+        let max = ParserOptions::default().max_depth;
+        assert_eq!(max, 256);
+        let at_bound = on_small_stack(move || parse(&nested_parens(max)));
+        assert_eq!(at_bound, Ok(nested_parens_tree(max)));
+        let over = on_small_stack(move || parse(&nested_parens(max + 1)));
+        assert_eq!(
+            over,
+            Err(Error::RecursionLimit {
+                limit: max,
+                offset: 7 + max
+            })
+        );
+    }
+
+    /// The bound is `ParserOptions::max_depth` paren levels, counted from
+    /// the expression's own level, and it is released when a level closes:
+    /// siblings and later statements start again at zero.
+    #[test]
+    fn max_depth_counts_open_paren_levels() {
+        for max_depth in [0, 1, 3] {
+            let opts = ParserOptions { max_depth };
+            assert_eq!(
+                parse_with_options(&nested_parens(max_depth), opts),
+                Ok(nested_parens_tree(max_depth)),
+                "max_depth {max_depth}"
+            );
+            assert_eq!(
+                parse_with_options(&nested_parens(max_depth + 1), opts),
+                Err(Error::RecursionLimit {
+                    limit: max_depth,
+                    offset: 7 + max_depth
+                }),
+                "max_depth {max_depth}"
+            );
+        }
+        let opts = ParserOptions { max_depth: 2 };
+        let siblings = "SELECT ((1)), ((2)) AS b, ((c)); SELECT ((3)), ((4))";
+        let tree = parse_with_options(siblings, opts).expect("each level closes");
+        assert_eq!(tree.stmts.len(), 2);
+        assert_eq!(parse_with_options(siblings, opts), parse(siblings));
+        assert_eq!(
+            parse_with_options("SELECT ((1)), (((2)))", opts),
+            Err(Error::RecursionLimit {
+                limit: 2,
+                offset: 16
+            })
+        );
     }
 
     /// The whole input is lexed before any statement is looked at, so an
