@@ -99,7 +99,9 @@ impl<'a> Parser<'a> {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if let Some(tok) = self.peek() {
-            if matches!(tok.kind, TokenKind::Keyword(_)) && tok.text(self.sql).eq_ignore_ascii_case(kw) {
+            if matches!(tok.kind, TokenKind::Keyword(_))
+                && tok.text(self.sql).eq_ignore_ascii_case(kw)
+            {
                 self.pos += 1;
                 return true;
             }

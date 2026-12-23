@@ -107,7 +107,9 @@ pub fn diff_parse(sql: &str) -> ParseDiff {
             let detail = if matched {
                 None
             } else {
-                Some(format!("stmt count mismatch: oracle={o_len} vs pg_parser={p_len}"))
+                Some(format!(
+                    "stmt count mismatch: oracle={o_len} vs pg_parser={p_len}"
+                ))
             };
             ParseDiff {
                 oracle_ok: true,
@@ -132,7 +134,9 @@ pub fn diff_parse(sql: &str) -> ParseDiff {
             oracle_ok: false,
             pure_ok: true,
             matched: false,
-            detail: Some(format!("FAIL-OPEN: oracle rejected ({oe}), pg_parser accepted")),
+            detail: Some(format!(
+                "FAIL-OPEN: oracle rejected ({oe}), pg_parser accepted"
+            )),
         },
     }
 }
@@ -144,7 +148,9 @@ pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
     match (oracle, pure) {
         (Err(_), Err(_)) => Ok(()),
         (Ok(_), Ok(_)) => Ok(()),
-        (Ok(_), Err(pe)) => Err(format!("oracle accepted PL/pgSQL, pg_parser rejected: {pe}")),
+        (Ok(_), Err(pe)) => Err(format!(
+            "oracle accepted PL/pgSQL, pg_parser rejected: {pe}"
+        )),
         (Err(oe), Ok(_)) => Err(format!(
             "FAIL-OPEN: oracle rejected PL/pgSQL ({oe}), pg_parser accepted"
         )),

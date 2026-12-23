@@ -24,19 +24,19 @@ pub enum TokenKind {
     IntegerLiteral,
     FloatLiteral,
     Param(u32),
-    Typecast,   // ::
-    DotDot,     // ..
-    ColonEq,    // :=
-    EqualsGt,   // =>
-    Operator,   // +, -, ->, ->>, @>, <@, =, <>, !=, etc.
-    LParen,     // (
-    RParen,     // )
-    LBracket,   // [
-    RBracket,   // ]
-    Comma,      // ,
-    Semicolon,  // ;
-    Dot,        // .
-    Colon,      // :
+    Typecast,  // ::
+    DotDot,    // ..
+    ColonEq,   // :=
+    EqualsGt,  // =>
+    Operator,  // +, -, ->, ->>, @>, <@, =, <>, !=, etc.
+    LParen,    // (
+    RParen,    // )
+    LBracket,  // [
+    RBracket,  // ]
+    Comma,     // ,
+    Semicolon, // ;
+    Dot,       // .
+    Colon,     // :
 }
 
 /// A single lexical token with its source byte [`Span`].
@@ -266,11 +266,7 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 i += 1;
             }
-            if !is_float
-                && i < len
-                && bytes[i] == b'.'
-                && !(i + 1 < len && bytes[i + 1] == b'.')
-            {
+            if !is_float && i < len && bytes[i] == b'.' && !(i + 1 < len && bytes[i + 1] == b'.') {
                 is_float = true;
                 i += 1;
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -386,7 +382,10 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         }
 
         return Err(Error::Syntax {
-            message: format!("unexpected character '{}'", sql[i..].chars().next().unwrap()),
+            message: format!(
+                "unexpected character '{}'",
+                sql[i..].chars().next().unwrap()
+            ),
             offset: i,
         });
     }
@@ -511,15 +510,24 @@ mod tests {
     fn rejects_unterminated_constructs_without_panicking() {
         assert!(matches!(
             scan("SELECT 'unterminated"),
-            Err(Error::Unterminated { kind: "string literal", .. })
+            Err(Error::Unterminated {
+                kind: "string literal",
+                ..
+            })
         ));
         assert!(matches!(
             scan("SELECT /* outer /* inner */"),
-            Err(Error::Unterminated { kind: "block comment", .. })
+            Err(Error::Unterminated {
+                kind: "block comment",
+                ..
+            })
         ));
         assert!(matches!(
             scan("SELECT $tag$never closed"),
-            Err(Error::Unterminated { kind: "dollar-quoted string", .. })
+            Err(Error::Unterminated {
+                kind: "dollar-quoted string",
+                ..
+            })
         ));
     }
 }
