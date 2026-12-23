@@ -81,10 +81,7 @@ impl Token {
 /// string content validation to later parser or type-input stages.
 pub fn scan(sql: &str) -> Result<ScanResult> {
     crate::input::reject_nul(sql)?;
-    i32::try_from(sql.len()).map_err(|_| Error::Syntax {
-        message: "SQL input exceeds PostgreSQL's scanner offset range".into(),
-        offset: 0,
-    })?;
+    crate::input::reject_oversized(sql)?;
     let tokens = lex(sql, true)?
         .into_iter()
         .map(|token| {

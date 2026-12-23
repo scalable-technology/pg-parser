@@ -98,7 +98,7 @@ pub fn parse(sql: &str) -> Result<ParseResult> {
 /// Parse PostgreSQL 17 SQL with explicit [`ParserOptions`]. See [`parse`].
 pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult> {
     crate::input::reject_nul(sql)?;
-    check_offset_range(sql.len())?;
+    crate::input::reject_oversized(sql)?;
     let tokens = tokenize(sql)?;
     let stmts = Parser {
         sql,
@@ -114,16 +114,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     })
 }
 
-/// `stmt_location`, `stmt_len` and every `location` are `i32` byte offsets,
-/// so longer input has no exact tree.
-fn check_offset_range(len: usize) -> Result<()> {
-    i32::try_from(len).map(|_| ()).map_err(|_| Error::Syntax {
-        message: "SQL input exceeds PostgreSQL's i32 offset range".into(),
-        offset: 0,
-    })
-}
-
-/// A byte offset as the tree's `i32`. In range once [`check_offset_range`]
+/// A byte offset as the tree's `i32`. In range once `input::reject_oversized`
 /// passed; checked again so no cast can wrap.
 fn offset_i32(offset: usize) -> Result<i32> {
     i32::try_from(offset).map_err(|_| Error::Syntax {
@@ -879,22 +870,5 @@ mod tests {
                 "parse({sql:?}) must fail in the lexer: {result:?}"
             );
         }
-    }
-
-    /// Offsets in the tree are i32, so input past i32::MAX bytes is rejected
-    /// before it is lexed (like `scan`).
-    #[test]
-    fn input_longer_than_i32_max_is_rejected() {
-        let max = i32::MAX as usize;
-        assert_eq!(check_offset_range(0), Ok(()));
-        assert_eq!(check_offset_range(max), Ok(()));
-        assert!(matches!(
-            check_offset_range(max + 1),
-            Err(Error::Syntax { offset: 0, .. })
-        ));
-        assert!(matches!(
-            check_offset_range(usize::MAX),
-            Err(Error::Syntax { offset: 0, .. })
-        ));
     }
 }
