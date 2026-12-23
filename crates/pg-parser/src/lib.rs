@@ -29,6 +29,7 @@ pub mod keywords;
 pub mod lexer;
 #[cfg_attr(not(test), allow(dead_code))] // wired into parse() by M2b-13
 mod lookahead;
+pub mod nodes;
 pub mod parser;
 pub mod plpgsql;
 pub mod protobuf;
@@ -40,6 +41,7 @@ pub use deparse::deparse;
 pub use error::{Error, Result, Span};
 pub use keywords::lookup_keyword;
 pub use lexer::{scan, Token, TokenKind};
+pub use nodes::{push_children, NodeEnum, NodeMut, NodeRef};
 pub use parser::{parse, ParseResult, ParserOptions};
 pub use plpgsql::{parse_plpgsql, PlPgSqlFunction};
 pub use protobuf::RawStmt;
