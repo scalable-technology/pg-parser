@@ -110,7 +110,11 @@ fn scan_slice(sql: &str, start: i32, end: i32) -> Option<&str> {
 }
 
 /// Compare accept/reject parity (and statement count) between `pg_parser::parse`
-/// and `pg_query::parse`. Milestone 2 extends this to full normalized AST JSON diff.
+/// and `pg_query::parse`. M2a-4 replaces this with an exact tree comparison.
+///
+/// `pg_parser::parse` rejects every statement as Unsupported until the grammar
+/// is rebuilt (M2a-8), so input with a statement that the oracle accepts is a
+/// mismatch here; only statement-free input and rejected input match.
 pub fn diff_parse(sql: &str) -> ParseDiff {
     let oracle = pg_query::parse(sql);
     let pure = pg_parser::parse(sql);
@@ -172,15 +176,18 @@ pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
     }
 }
 
-/// Verify deparse round-trip: `pg_query::parse(pg_parser::deparse(pg_parser::parse(sql)))`.
+/// Verify the deparse round trip: `pg_query::parse` must accept the SQL that
+/// `pg_parser::deparse` renders from `pg_parser::parse(sql)`.
+///
+/// `pg_parser::deparse` is Unsupported until Milestone 6, so today this fails
+/// on every input: with "pg_parser::parse failed" when the input holds a
+/// statement, else with "pg_parser::deparse failed".
 pub fn diff_deparse(sql: &str) -> Result<(), String> {
     let parsed = pg_parser::parse(sql).map_err(|e| format!("pg_parser::parse failed: {e}"))?;
-    for (idx, raw) in parsed.stmts.iter().enumerate() {
-        let deparsed = pg_parser::deparse(&raw.stmt);
-        pg_query::parse(&deparsed).map_err(|e| {
-            format!("stmt #{idx} deparsed SQL rejected by PG17 oracle (`{deparsed}`): {e}")
-        })?;
-    }
+    let deparsed =
+        pg_parser::deparse(&parsed).map_err(|e| format!("pg_parser::deparse failed: {e}"))?;
+    pg_query::parse(&deparsed)
+        .map_err(|e| format!("deparsed SQL rejected by PG17 oracle (`{deparsed}`): {e}"))?;
     Ok(())
 }
 
@@ -391,13 +398,64 @@ mod tests {
         }
     }
 
+    /// Comments are skipped: input with only comments, whitespace and `;`
+    /// is the empty tree, the same value pg_query returns for it.
     #[test]
     fn parser_skips_comments() {
-        let parsed = pg_parser::parse("SELECT 1 /* c */ , 2 -- d")
-            .expect("parser skips comments between and after expressions");
-        assert_eq!(parsed.stmts.len(), 1);
-        let pg_parser::Statement::Select(select) = &parsed.stmts[0].stmt;
-        assert_eq!(select.target_list.len(), 2);
+        let sql = "/* c */ ; -- d\n; /* a /* nested */ b */";
+        let oracle = pg_query::parse(sql).expect("oracle accepts comment-only input");
+        assert_eq!(oracle.protobuf.version, 170004);
+        assert!(oracle.protobuf.stmts.is_empty());
+        assert_eq!(
+            pg_parser::parse(sql),
+            Ok(pg_parser::ParseResult {
+                version: 170004,
+                stmts: vec![],
+            })
+        );
+        let d = diff_parse(sql);
+        assert!(d.matched && d.oracle_ok && d.pure_ok, "{:?}", d.detail);
+
+        // A statement between comments is not built yet: Unsupported at its
+        // first token, never Ok and never a syntax error.
+        let result = pg_parser::parse("/* c */ SELECT 1 /* c */ , 2 -- d");
+        assert!(
+            matches!(result, Err(pg_parser::Error::Unsupported { offset: 8, .. })),
+            "{result:?}"
+        );
+    }
+
+    /// pg_query's tree for input with no statement: version 170004, zero
+    /// statements. pg_parser's test `statement_free_input_is_the_empty_tree`
+    /// asserts the same value, so both sides are pinned to it.
+    #[test]
+    fn oracle_parse_of_statement_free_input() {
+        for sql in [
+            "",
+            ";",
+            ";;",
+            " \t\r\n",
+            "-- c\n",
+            "-- c",
+            "/* c */",
+            "/* a /* nested */ b */",
+            " ; /* c */ ; -- d\n ; ",
+        ] {
+            let oracle = pg_query::parse(sql)
+                .unwrap_or_else(|e| panic!("oracle rejected {sql:?}: {e}"))
+                .protobuf;
+            assert_eq!(oracle.version, 170004, "oracle version on {sql:?}");
+            assert!(
+                oracle.stmts.is_empty(),
+                "oracle stmts on {sql:?}: {oracle:?}"
+            );
+            let pure =
+                pg_parser::parse(sql).unwrap_or_else(|e| panic!("pg_parser rejected {sql:?}: {e}"));
+            assert_eq!(pure.version, oracle.version, "version on {sql:?}");
+            assert_eq!(pure.stmts.len(), oracle.stmts.len(), "stmts on {sql:?}");
+            let d = diff_parse(sql);
+            assert!(d.matched, "parse mismatch on {sql:?}: {:?}", d.detail);
+        }
     }
 
     #[test]
@@ -455,11 +513,25 @@ mod tests {
         }
     }
 
+    /// Until the grammar is rebuilt (M2a-8), a statement the oracle accepts is
+    /// rejected as Unsupported, and diff_parse reports that as a mismatch.
+    /// deparse is Unsupported until M6, so diff_deparse fails on every input.
     #[test]
-    fn oracle_parse_and_deparse_match_seed_select() {
+    fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
         let sql = "SELECT 1 AS one, 'hi', true, NULL, $1";
+        let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
+        assert_eq!(oracle.protobuf.stmts.len(), 1);
+        let pure = pg_parser::parse(sql);
+        assert!(
+            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 0, .. })),
+            "{pure:?}"
+        );
         let d = diff_parse(sql);
-        assert!(d.matched, "parse mismatch: {:?}", d.detail);
-        diff_deparse(sql).unwrap();
+        assert_eq!((d.oracle_ok, d.pure_ok, d.matched), (true, false, false));
+
+        let e = diff_deparse(sql).expect_err("parse is Unsupported");
+        assert!(e.contains("pg_parser::parse failed"), "{e}");
+        let e = diff_deparse("").expect_err("deparse is Unsupported");
+        assert!(e.contains("pg_parser::deparse failed"), "{e}");
     }
 }

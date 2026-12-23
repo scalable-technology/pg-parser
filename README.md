@@ -33,7 +33,10 @@ let tokens = scan("SELECT $tag$hello;world$tag$::text")?;
 let stmts = split_with_parser("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
 let fast = split_with_scanner("SELECT 1; SELECT 2;")?;
 
-// 3. Parse PostgreSQL 17 SQL into the pg_query.proto-shaped AST (pg_parser::protobuf)
+// 3. Parse PostgreSQL 17 SQL into a pg_parser::ParseResult: the pg_query.proto
+//    tree (pg_parser::protobuf), equal to pg_query::parse(sql)?.protobuf.
+//    Today only statement-free input parses (to the empty tree); any statement
+//    returns Error::Unsupported, which callers must treat as a rejection.
 let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
 
 // 4. Parse PL/pgSQL function bodies / DO blocks
@@ -41,8 +44,9 @@ let func = parse_plpgsql(
     "CREATE FUNCTION double_it(x INT) RETURNS INT AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql",
 )?;
 
-// 5. Deparse AST back into canonical PostgreSQL SQL
-let sql = deparse(&parsed.stmts[0].stmt);
+// 5. Deparse the whole tree back into canonical PostgreSQL SQL
+//    (Error::Unsupported until the deparser is built)
+let sql = deparse(&parsed)?;
 ```
 
 ## Workspace Structure
