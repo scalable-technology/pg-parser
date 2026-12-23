@@ -57,7 +57,7 @@ pipelines:
           bash <<'EOF'
           set -euo pipefail
           if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
-          crates="$(cargo tree -p pg-parser -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          crates="$(cargo tree -p pg-parser --all-features -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
           printf '%s\n' "$crates"
           banned="$(printf '%s\n' "$crates" | grep -Ex 'prost.*|pg_query.*|cc|bindgen|libc|.*-sys' || true)"
           if [ -n "$banned" ]; then

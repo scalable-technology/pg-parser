@@ -142,3 +142,20 @@ fn committed_baseline_matches_corpus() {
         text(&out.stderr)
     );
 }
+
+/// A failing bucket fails the run end to end, not only in `classify`. A NUL
+/// byte makes pg_query fail without a PostgreSQL verdict, so the unit is
+/// oracle-error; until the grammar can reach mismatch or fail-open through
+/// the CLI, this is the bucket that proves the exit wiring.
+#[test]
+fn a_failing_bucket_exits_1_and_names_the_unit() {
+    let dir = scratch_dir("failing_bucket");
+    let file = dir.join("nul.sql");
+    fs::write(&file, b"SELECT 1\0;").expect("write");
+    let out = run(&[], &[&dir]);
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(all.contains("oracle-error=1"), "{all}");
+    assert!(all.contains("ERR [parse] oracle-error"), "{all}");
+    assert!(all.contains("nul.sql"), "{all}");
+}
