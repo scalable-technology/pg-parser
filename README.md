@@ -21,15 +21,19 @@ Today, every faithful PostgreSQL parser in Rust (`pg_query`, `pg_parse`, `postgr
 ## Planned Public API
 
 ```rust
-use pg_parser::{deparse, parse, parse_plpgsql, scan, split};
+// Same names and types as the `pg_query` crate (6.1.1): swap the crate, keep the code.
+use pg_parser::{deparse, parse, parse_plpgsql, scan, split_with_parser, split_with_scanner};
 
-// 1. Lex SQL with PG17 rules (dollar-quotes, E-strings, nested /* /* */ */ comments, keywords)
+// 1. Lex SQL with PG17 rules into a protobuf::ScanResult (tokens include comments)
 let tokens = scan("SELECT $tag$hello;world$tag$::text")?;
 
-// 2. Split multi-statement SQL scripts accurately
-let spans = split("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
+// 2. Split multi-statement SQL scripts. split_with_parser checks the grammar;
+//    split_with_scanner matches pg_query exactly, quirks included (it drops a
+//    statement that has no keyword), so never use it to validate SQL.
+let stmts = split_with_parser("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
+let fast = split_with_scanner("SELECT 1; SELECT 2;")?;
 
-// 3. Parse PostgreSQL 17 SQL into a typed Rust AST
+// 3. Parse PostgreSQL 17 SQL into the pg_query.proto-shaped AST (pg_parser::protobuf)
 let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
 
 // 4. Parse PL/pgSQL function bodies / DO blocks
@@ -56,7 +60,7 @@ pg-parser/
 ## Roadmap
 
 - **Milestone 0 (Current):** Crate scaffold + differential oracle harness (`pg-parser-oracle`) against `libpg_query` (PG17).
-- **Milestone 1:** PG17-exact lexer (`scan`) and statement splitter (`split`) with 100% token-for-token parity against `pg_query::scan` + `pg_query::split_with_parser`.
+- **Milestone 1:** PG17-exact lexer (`scan`) and `split_with_scanner`, equal to `pg_query` 6.1.1's `scan` and `split_with_scanner` on every corpus (`split_with_parser` follows once `parse` covers the corpus).
 - **Milestone 2:** Core PG17 SQL parser (`SELECT`, `INSERT`/`UPDATE`/`DELETE`/`MERGE`, CTEs, `LATERAL`, expressions, operators, types, casts, `CREATE`/`ALTER`/`DROP`, RLS, `GRANT`/`REVOKE`).
 - **Milestone 3:** Full PL/pgSQL parser (`DECLARE`, `BEGIN..EXCEPTION..END`, `IF`, `LOOP`, `FOR`, `RAISE`, `PERFORM`, `RETURN QUERY`, `EXECUTE`, `#variable_conflict`) with 100% parity against `pg_query::parse_plpgsql`.
 - **Milestone 4:** Canonical SQL deparser (`deparse`) + security/static-analysis AST walker helpers.
@@ -65,3 +69,5 @@ pg-parser/
 ## License
 
 [MIT](LICENSE) © 2026 Scalable Technology, Inc.
+
+Ports of PostgreSQL and libpg_query code carry their own notices: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
