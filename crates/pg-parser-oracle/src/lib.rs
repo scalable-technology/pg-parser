@@ -205,6 +205,14 @@ pub fn dump_plpgsql(sql: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The oracle must be the libpg_query that consumers ship (pg_query 6.1.1,
+    /// PostgreSQL 17.4), and `PG_VERSION_NUM` must name that same release.
+    #[test]
+    fn oracle_pg_version_matches_pg_parser() {
+        let oracle = pg_query::parse("SELECT 1").expect("oracle parses SELECT 1");
+        assert_eq!(oracle.protobuf.version, pg_parser::PG_VERSION_NUM as i32);
+    }
+
     #[test]
     fn oracle_split_matches_seed_cases() {
         let cases = [
