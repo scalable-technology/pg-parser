@@ -15,9 +15,5991 @@ impl std::error::Error for UnknownEnumValue {}
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Debug, Default)]
+pub struct ParseResult {
+    pub version: i32,
+    pub stmts: Vec<RawStmt>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct ScanResult {
     pub version: i32,
     pub tokens: Vec<ScanToken>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Node {
+    pub node: Option<node::Node>,
+}
+
+/// Nested message and enum types in `Node`.
+pub mod node {
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Node {
+        /// Protobuf JSON name: `Alias`.
+        Alias(super::Alias),
+        /// Protobuf JSON name: `RangeVar`.
+        RangeVar(super::RangeVar),
+        /// Protobuf JSON name: `TableFunc`.
+        TableFunc(Box<super::TableFunc>),
+        /// Protobuf JSON name: `IntoClause`.
+        IntoClause(Box<super::IntoClause>),
+        /// Protobuf JSON name: `Var`.
+        Var(Box<super::Var>),
+        /// Protobuf JSON name: `Param`.
+        Param(Box<super::Param>),
+        /// Protobuf JSON name: `Aggref`.
+        Aggref(Box<super::Aggref>),
+        /// Protobuf JSON name: `GroupingFunc`.
+        GroupingFunc(Box<super::GroupingFunc>),
+        /// Protobuf JSON name: `WindowFunc`.
+        WindowFunc(Box<super::WindowFunc>),
+        /// Protobuf JSON name: `WindowFuncRunCondition`.
+        WindowFuncRunCondition(Box<super::WindowFuncRunCondition>),
+        /// Protobuf JSON name: `MergeSupportFunc`.
+        MergeSupportFunc(Box<super::MergeSupportFunc>),
+        /// Protobuf JSON name: `SubscriptingRef`.
+        SubscriptingRef(Box<super::SubscriptingRef>),
+        /// Protobuf JSON name: `FuncExpr`.
+        FuncExpr(Box<super::FuncExpr>),
+        /// Protobuf JSON name: `NamedArgExpr`.
+        NamedArgExpr(Box<super::NamedArgExpr>),
+        /// Protobuf JSON name: `OpExpr`.
+        OpExpr(Box<super::OpExpr>),
+        /// Protobuf JSON name: `DistinctExpr`.
+        DistinctExpr(Box<super::DistinctExpr>),
+        /// Protobuf JSON name: `NullIfExpr`.
+        NullIfExpr(Box<super::NullIfExpr>),
+        /// Protobuf JSON name: `ScalarArrayOpExpr`.
+        ScalarArrayOpExpr(Box<super::ScalarArrayOpExpr>),
+        /// Protobuf JSON name: `BoolExpr`.
+        BoolExpr(Box<super::BoolExpr>),
+        /// Protobuf JSON name: `SubLink`.
+        SubLink(Box<super::SubLink>),
+        /// Protobuf JSON name: `SubPlan`.
+        SubPlan(Box<super::SubPlan>),
+        /// Protobuf JSON name: `AlternativeSubPlan`.
+        AlternativeSubPlan(Box<super::AlternativeSubPlan>),
+        /// Protobuf JSON name: `FieldSelect`.
+        FieldSelect(Box<super::FieldSelect>),
+        /// Protobuf JSON name: `FieldStore`.
+        FieldStore(Box<super::FieldStore>),
+        /// Protobuf JSON name: `RelabelType`.
+        RelabelType(Box<super::RelabelType>),
+        /// Protobuf JSON name: `CoerceViaIO`.
+        CoerceViaIo(Box<super::CoerceViaIo>),
+        /// Protobuf JSON name: `ArrayCoerceExpr`.
+        ArrayCoerceExpr(Box<super::ArrayCoerceExpr>),
+        /// Protobuf JSON name: `ConvertRowtypeExpr`.
+        ConvertRowtypeExpr(Box<super::ConvertRowtypeExpr>),
+        /// Protobuf JSON name: `CollateExpr`.
+        CollateExpr(Box<super::CollateExpr>),
+        /// Protobuf JSON name: `CaseExpr`.
+        CaseExpr(Box<super::CaseExpr>),
+        /// Protobuf JSON name: `CaseWhen`.
+        CaseWhen(Box<super::CaseWhen>),
+        /// Protobuf JSON name: `CaseTestExpr`.
+        CaseTestExpr(Box<super::CaseTestExpr>),
+        /// Protobuf JSON name: `ArrayExpr`.
+        ArrayExpr(Box<super::ArrayExpr>),
+        /// Protobuf JSON name: `RowExpr`.
+        RowExpr(Box<super::RowExpr>),
+        /// Protobuf JSON name: `RowCompareExpr`.
+        RowCompareExpr(Box<super::RowCompareExpr>),
+        /// Protobuf JSON name: `CoalesceExpr`.
+        CoalesceExpr(Box<super::CoalesceExpr>),
+        /// Protobuf JSON name: `MinMaxExpr`.
+        MinMaxExpr(Box<super::MinMaxExpr>),
+        /// Protobuf JSON name: `SQLValueFunction`.
+        SqlvalueFunction(Box<super::SqlValueFunction>),
+        /// Protobuf JSON name: `XmlExpr`.
+        XmlExpr(Box<super::XmlExpr>),
+        /// Protobuf JSON name: `JsonFormat`.
+        JsonFormat(super::JsonFormat),
+        /// Protobuf JSON name: `JsonReturning`.
+        JsonReturning(super::JsonReturning),
+        /// Protobuf JSON name: `JsonValueExpr`.
+        JsonValueExpr(Box<super::JsonValueExpr>),
+        /// Protobuf JSON name: `JsonConstructorExpr`.
+        JsonConstructorExpr(Box<super::JsonConstructorExpr>),
+        /// Protobuf JSON name: `JsonIsPredicate`.
+        JsonIsPredicate(Box<super::JsonIsPredicate>),
+        /// Protobuf JSON name: `JsonBehavior`.
+        JsonBehavior(Box<super::JsonBehavior>),
+        /// Protobuf JSON name: `JsonExpr`.
+        JsonExpr(Box<super::JsonExpr>),
+        /// Protobuf JSON name: `JsonTablePath`.
+        JsonTablePath(super::JsonTablePath),
+        /// Protobuf JSON name: `JsonTablePathScan`.
+        JsonTablePathScan(Box<super::JsonTablePathScan>),
+        /// Protobuf JSON name: `JsonTableSiblingJoin`.
+        JsonTableSiblingJoin(Box<super::JsonTableSiblingJoin>),
+        /// Protobuf JSON name: `NullTest`.
+        NullTest(Box<super::NullTest>),
+        /// Protobuf JSON name: `BooleanTest`.
+        BooleanTest(Box<super::BooleanTest>),
+        /// Protobuf JSON name: `MergeAction`.
+        MergeAction(Box<super::MergeAction>),
+        /// Protobuf JSON name: `CoerceToDomain`.
+        CoerceToDomain(Box<super::CoerceToDomain>),
+        /// Protobuf JSON name: `CoerceToDomainValue`.
+        CoerceToDomainValue(Box<super::CoerceToDomainValue>),
+        /// Protobuf JSON name: `SetToDefault`.
+        SetToDefault(Box<super::SetToDefault>),
+        /// Protobuf JSON name: `CurrentOfExpr`.
+        CurrentOfExpr(Box<super::CurrentOfExpr>),
+        /// Protobuf JSON name: `NextValueExpr`.
+        NextValueExpr(Box<super::NextValueExpr>),
+        /// Protobuf JSON name: `InferenceElem`.
+        InferenceElem(Box<super::InferenceElem>),
+        /// Protobuf JSON name: `TargetEntry`.
+        TargetEntry(Box<super::TargetEntry>),
+        /// Protobuf JSON name: `RangeTblRef`.
+        RangeTblRef(super::RangeTblRef),
+        /// Protobuf JSON name: `JoinExpr`.
+        JoinExpr(Box<super::JoinExpr>),
+        /// Protobuf JSON name: `FromExpr`.
+        FromExpr(Box<super::FromExpr>),
+        /// Protobuf JSON name: `OnConflictExpr`.
+        OnConflictExpr(Box<super::OnConflictExpr>),
+        /// Protobuf JSON name: `Query`.
+        Query(Box<super::Query>),
+        /// Protobuf JSON name: `TypeName`.
+        TypeName(super::TypeName),
+        /// Protobuf JSON name: `ColumnRef`.
+        ColumnRef(super::ColumnRef),
+        /// Protobuf JSON name: `ParamRef`.
+        ParamRef(super::ParamRef),
+        /// Protobuf JSON name: `A_Expr`.
+        AExpr(Box<super::AExpr>),
+        /// Protobuf JSON name: `TypeCast`.
+        TypeCast(Box<super::TypeCast>),
+        /// Protobuf JSON name: `CollateClause`.
+        CollateClause(Box<super::CollateClause>),
+        /// Protobuf JSON name: `RoleSpec`.
+        RoleSpec(super::RoleSpec),
+        /// Protobuf JSON name: `FuncCall`.
+        FuncCall(Box<super::FuncCall>),
+        /// Protobuf JSON name: `A_Star`.
+        AStar(super::AStar),
+        /// Protobuf JSON name: `A_Indices`.
+        AIndices(Box<super::AIndices>),
+        /// Protobuf JSON name: `A_Indirection`.
+        AIndirection(Box<super::AIndirection>),
+        /// Protobuf JSON name: `A_ArrayExpr`.
+        AArrayExpr(super::AArrayExpr),
+        /// Protobuf JSON name: `ResTarget`.
+        ResTarget(Box<super::ResTarget>),
+        /// Protobuf JSON name: `MultiAssignRef`.
+        MultiAssignRef(Box<super::MultiAssignRef>),
+        /// Protobuf JSON name: `SortBy`.
+        SortBy(Box<super::SortBy>),
+        /// Protobuf JSON name: `WindowDef`.
+        WindowDef(Box<super::WindowDef>),
+        /// Protobuf JSON name: `RangeSubselect`.
+        RangeSubselect(Box<super::RangeSubselect>),
+        /// Protobuf JSON name: `RangeFunction`.
+        RangeFunction(super::RangeFunction),
+        /// Protobuf JSON name: `RangeTableFunc`.
+        RangeTableFunc(Box<super::RangeTableFunc>),
+        /// Protobuf JSON name: `RangeTableFuncCol`.
+        RangeTableFuncCol(Box<super::RangeTableFuncCol>),
+        /// Protobuf JSON name: `RangeTableSample`.
+        RangeTableSample(Box<super::RangeTableSample>),
+        /// Protobuf JSON name: `ColumnDef`.
+        ColumnDef(Box<super::ColumnDef>),
+        /// Protobuf JSON name: `TableLikeClause`.
+        TableLikeClause(super::TableLikeClause),
+        /// Protobuf JSON name: `IndexElem`.
+        IndexElem(Box<super::IndexElem>),
+        /// Protobuf JSON name: `DefElem`.
+        DefElem(Box<super::DefElem>),
+        /// Protobuf JSON name: `LockingClause`.
+        LockingClause(super::LockingClause),
+        /// Protobuf JSON name: `XmlSerialize`.
+        XmlSerialize(Box<super::XmlSerialize>),
+        /// Protobuf JSON name: `PartitionElem`.
+        PartitionElem(Box<super::PartitionElem>),
+        /// Protobuf JSON name: `PartitionSpec`.
+        PartitionSpec(super::PartitionSpec),
+        /// Protobuf JSON name: `PartitionBoundSpec`.
+        PartitionBoundSpec(super::PartitionBoundSpec),
+        /// Protobuf JSON name: `PartitionRangeDatum`.
+        PartitionRangeDatum(Box<super::PartitionRangeDatum>),
+        /// Protobuf JSON name: `SinglePartitionSpec`.
+        SinglePartitionSpec(super::SinglePartitionSpec),
+        /// Protobuf JSON name: `PartitionCmd`.
+        PartitionCmd(super::PartitionCmd),
+        /// Protobuf JSON name: `RangeTblEntry`.
+        RangeTblEntry(Box<super::RangeTblEntry>),
+        /// Protobuf JSON name: `RTEPermissionInfo`.
+        RtepermissionInfo(super::RtePermissionInfo),
+        /// Protobuf JSON name: `RangeTblFunction`.
+        RangeTblFunction(Box<super::RangeTblFunction>),
+        /// Protobuf JSON name: `TableSampleClause`.
+        TableSampleClause(Box<super::TableSampleClause>),
+        /// Protobuf JSON name: `WithCheckOption`.
+        WithCheckOption(Box<super::WithCheckOption>),
+        /// Protobuf JSON name: `SortGroupClause`.
+        SortGroupClause(super::SortGroupClause),
+        /// Protobuf JSON name: `GroupingSet`.
+        GroupingSet(super::GroupingSet),
+        /// Protobuf JSON name: `WindowClause`.
+        WindowClause(Box<super::WindowClause>),
+        /// Protobuf JSON name: `RowMarkClause`.
+        RowMarkClause(super::RowMarkClause),
+        /// Protobuf JSON name: `WithClause`.
+        WithClause(super::WithClause),
+        /// Protobuf JSON name: `InferClause`.
+        InferClause(Box<super::InferClause>),
+        /// Protobuf JSON name: `OnConflictClause`.
+        OnConflictClause(Box<super::OnConflictClause>),
+        /// Protobuf JSON name: `CTESearchClause`.
+        CtesearchClause(super::CteSearchClause),
+        /// Protobuf JSON name: `CTECycleClause`.
+        CtecycleClause(Box<super::CteCycleClause>),
+        /// Protobuf JSON name: `CommonTableExpr`.
+        CommonTableExpr(Box<super::CommonTableExpr>),
+        /// Protobuf JSON name: `MergeWhenClause`.
+        MergeWhenClause(Box<super::MergeWhenClause>),
+        /// Protobuf JSON name: `TriggerTransition`.
+        TriggerTransition(super::TriggerTransition),
+        /// Protobuf JSON name: `JsonOutput`.
+        JsonOutput(super::JsonOutput),
+        /// Protobuf JSON name: `JsonArgument`.
+        JsonArgument(Box<super::JsonArgument>),
+        /// Protobuf JSON name: `JsonFuncExpr`.
+        JsonFuncExpr(Box<super::JsonFuncExpr>),
+        /// Protobuf JSON name: `JsonTablePathSpec`.
+        JsonTablePathSpec(Box<super::JsonTablePathSpec>),
+        /// Protobuf JSON name: `JsonTable`.
+        JsonTable(Box<super::JsonTable>),
+        /// Protobuf JSON name: `JsonTableColumn`.
+        JsonTableColumn(Box<super::JsonTableColumn>),
+        /// Protobuf JSON name: `JsonKeyValue`.
+        JsonKeyValue(Box<super::JsonKeyValue>),
+        /// Protobuf JSON name: `JsonParseExpr`.
+        JsonParseExpr(Box<super::JsonParseExpr>),
+        /// Protobuf JSON name: `JsonScalarExpr`.
+        JsonScalarExpr(Box<super::JsonScalarExpr>),
+        /// Protobuf JSON name: `JsonSerializeExpr`.
+        JsonSerializeExpr(Box<super::JsonSerializeExpr>),
+        /// Protobuf JSON name: `JsonObjectConstructor`.
+        JsonObjectConstructor(super::JsonObjectConstructor),
+        /// Protobuf JSON name: `JsonArrayConstructor`.
+        JsonArrayConstructor(super::JsonArrayConstructor),
+        /// Protobuf JSON name: `JsonArrayQueryConstructor`.
+        JsonArrayQueryConstructor(Box<super::JsonArrayQueryConstructor>),
+        /// Protobuf JSON name: `JsonAggConstructor`.
+        JsonAggConstructor(Box<super::JsonAggConstructor>),
+        /// Protobuf JSON name: `JsonObjectAgg`.
+        JsonObjectAgg(Box<super::JsonObjectAgg>),
+        /// Protobuf JSON name: `JsonArrayAgg`.
+        JsonArrayAgg(Box<super::JsonArrayAgg>),
+        /// Protobuf JSON name: `RawStmt`.
+        RawStmt(Box<super::RawStmt>),
+        /// Protobuf JSON name: `InsertStmt`.
+        InsertStmt(Box<super::InsertStmt>),
+        /// Protobuf JSON name: `DeleteStmt`.
+        DeleteStmt(Box<super::DeleteStmt>),
+        /// Protobuf JSON name: `UpdateStmt`.
+        UpdateStmt(Box<super::UpdateStmt>),
+        /// Protobuf JSON name: `MergeStmt`.
+        MergeStmt(Box<super::MergeStmt>),
+        /// Protobuf JSON name: `SelectStmt`.
+        SelectStmt(Box<super::SelectStmt>),
+        /// Protobuf JSON name: `SetOperationStmt`.
+        SetOperationStmt(Box<super::SetOperationStmt>),
+        /// Protobuf JSON name: `ReturnStmt`.
+        ReturnStmt(Box<super::ReturnStmt>),
+        /// Protobuf JSON name: `PLAssignStmt`.
+        PlassignStmt(Box<super::PlAssignStmt>),
+        /// Protobuf JSON name: `CreateSchemaStmt`.
+        CreateSchemaStmt(super::CreateSchemaStmt),
+        /// Protobuf JSON name: `AlterTableStmt`.
+        AlterTableStmt(super::AlterTableStmt),
+        /// Protobuf JSON name: `ReplicaIdentityStmt`.
+        ReplicaIdentityStmt(super::ReplicaIdentityStmt),
+        /// Protobuf JSON name: `AlterTableCmd`.
+        AlterTableCmd(Box<super::AlterTableCmd>),
+        /// Protobuf JSON name: `AlterCollationStmt`.
+        AlterCollationStmt(super::AlterCollationStmt),
+        /// Protobuf JSON name: `AlterDomainStmt`.
+        AlterDomainStmt(Box<super::AlterDomainStmt>),
+        /// Protobuf JSON name: `GrantStmt`.
+        GrantStmt(super::GrantStmt),
+        /// Protobuf JSON name: `ObjectWithArgs`.
+        ObjectWithArgs(super::ObjectWithArgs),
+        /// Protobuf JSON name: `AccessPriv`.
+        AccessPriv(super::AccessPriv),
+        /// Protobuf JSON name: `GrantRoleStmt`.
+        GrantRoleStmt(super::GrantRoleStmt),
+        /// Protobuf JSON name: `AlterDefaultPrivilegesStmt`.
+        AlterDefaultPrivilegesStmt(super::AlterDefaultPrivilegesStmt),
+        /// Protobuf JSON name: `CopyStmt`.
+        CopyStmt(Box<super::CopyStmt>),
+        /// Protobuf JSON name: `VariableSetStmt`.
+        VariableSetStmt(super::VariableSetStmt),
+        /// Protobuf JSON name: `VariableShowStmt`.
+        VariableShowStmt(super::VariableShowStmt),
+        /// Protobuf JSON name: `CreateStmt`.
+        CreateStmt(super::CreateStmt),
+        /// Protobuf JSON name: `Constraint`.
+        Constraint(Box<super::Constraint>),
+        /// Protobuf JSON name: `CreateTableSpaceStmt`.
+        CreateTableSpaceStmt(super::CreateTableSpaceStmt),
+        /// Protobuf JSON name: `DropTableSpaceStmt`.
+        DropTableSpaceStmt(super::DropTableSpaceStmt),
+        /// Protobuf JSON name: `AlterTableSpaceOptionsStmt`.
+        AlterTableSpaceOptionsStmt(super::AlterTableSpaceOptionsStmt),
+        /// Protobuf JSON name: `AlterTableMoveAllStmt`.
+        AlterTableMoveAllStmt(super::AlterTableMoveAllStmt),
+        /// Protobuf JSON name: `CreateExtensionStmt`.
+        CreateExtensionStmt(super::CreateExtensionStmt),
+        /// Protobuf JSON name: `AlterExtensionStmt`.
+        AlterExtensionStmt(super::AlterExtensionStmt),
+        /// Protobuf JSON name: `AlterExtensionContentsStmt`.
+        AlterExtensionContentsStmt(Box<super::AlterExtensionContentsStmt>),
+        /// Protobuf JSON name: `CreateFdwStmt`.
+        CreateFdwStmt(super::CreateFdwStmt),
+        /// Protobuf JSON name: `AlterFdwStmt`.
+        AlterFdwStmt(super::AlterFdwStmt),
+        /// Protobuf JSON name: `CreateForeignServerStmt`.
+        CreateForeignServerStmt(super::CreateForeignServerStmt),
+        /// Protobuf JSON name: `AlterForeignServerStmt`.
+        AlterForeignServerStmt(super::AlterForeignServerStmt),
+        /// Protobuf JSON name: `CreateForeignTableStmt`.
+        CreateForeignTableStmt(super::CreateForeignTableStmt),
+        /// Protobuf JSON name: `CreateUserMappingStmt`.
+        CreateUserMappingStmt(super::CreateUserMappingStmt),
+        /// Protobuf JSON name: `AlterUserMappingStmt`.
+        AlterUserMappingStmt(super::AlterUserMappingStmt),
+        /// Protobuf JSON name: `DropUserMappingStmt`.
+        DropUserMappingStmt(super::DropUserMappingStmt),
+        /// Protobuf JSON name: `ImportForeignSchemaStmt`.
+        ImportForeignSchemaStmt(super::ImportForeignSchemaStmt),
+        /// Protobuf JSON name: `CreatePolicyStmt`.
+        CreatePolicyStmt(Box<super::CreatePolicyStmt>),
+        /// Protobuf JSON name: `AlterPolicyStmt`.
+        AlterPolicyStmt(Box<super::AlterPolicyStmt>),
+        /// Protobuf JSON name: `CreateAmStmt`.
+        CreateAmStmt(super::CreateAmStmt),
+        /// Protobuf JSON name: `CreateTrigStmt`.
+        CreateTrigStmt(Box<super::CreateTrigStmt>),
+        /// Protobuf JSON name: `CreateEventTrigStmt`.
+        CreateEventTrigStmt(super::CreateEventTrigStmt),
+        /// Protobuf JSON name: `AlterEventTrigStmt`.
+        AlterEventTrigStmt(super::AlterEventTrigStmt),
+        /// Protobuf JSON name: `CreatePLangStmt`.
+        CreatePlangStmt(super::CreatePLangStmt),
+        /// Protobuf JSON name: `CreateRoleStmt`.
+        CreateRoleStmt(super::CreateRoleStmt),
+        /// Protobuf JSON name: `AlterRoleStmt`.
+        AlterRoleStmt(super::AlterRoleStmt),
+        /// Protobuf JSON name: `AlterRoleSetStmt`.
+        AlterRoleSetStmt(super::AlterRoleSetStmt),
+        /// Protobuf JSON name: `DropRoleStmt`.
+        DropRoleStmt(super::DropRoleStmt),
+        /// Protobuf JSON name: `CreateSeqStmt`.
+        CreateSeqStmt(super::CreateSeqStmt),
+        /// Protobuf JSON name: `AlterSeqStmt`.
+        AlterSeqStmt(super::AlterSeqStmt),
+        /// Protobuf JSON name: `DefineStmt`.
+        DefineStmt(super::DefineStmt),
+        /// Protobuf JSON name: `CreateDomainStmt`.
+        CreateDomainStmt(Box<super::CreateDomainStmt>),
+        /// Protobuf JSON name: `CreateOpClassStmt`.
+        CreateOpClassStmt(super::CreateOpClassStmt),
+        /// Protobuf JSON name: `CreateOpClassItem`.
+        CreateOpClassItem(super::CreateOpClassItem),
+        /// Protobuf JSON name: `CreateOpFamilyStmt`.
+        CreateOpFamilyStmt(super::CreateOpFamilyStmt),
+        /// Protobuf JSON name: `AlterOpFamilyStmt`.
+        AlterOpFamilyStmt(super::AlterOpFamilyStmt),
+        /// Protobuf JSON name: `DropStmt`.
+        DropStmt(super::DropStmt),
+        /// Protobuf JSON name: `TruncateStmt`.
+        TruncateStmt(super::TruncateStmt),
+        /// Protobuf JSON name: `CommentStmt`.
+        CommentStmt(Box<super::CommentStmt>),
+        /// Protobuf JSON name: `SecLabelStmt`.
+        SecLabelStmt(Box<super::SecLabelStmt>),
+        /// Protobuf JSON name: `DeclareCursorStmt`.
+        DeclareCursorStmt(Box<super::DeclareCursorStmt>),
+        /// Protobuf JSON name: `ClosePortalStmt`.
+        ClosePortalStmt(super::ClosePortalStmt),
+        /// Protobuf JSON name: `FetchStmt`.
+        FetchStmt(super::FetchStmt),
+        /// Protobuf JSON name: `IndexStmt`.
+        IndexStmt(Box<super::IndexStmt>),
+        /// Protobuf JSON name: `CreateStatsStmt`.
+        CreateStatsStmt(super::CreateStatsStmt),
+        /// Protobuf JSON name: `StatsElem`.
+        StatsElem(Box<super::StatsElem>),
+        /// Protobuf JSON name: `AlterStatsStmt`.
+        AlterStatsStmt(Box<super::AlterStatsStmt>),
+        /// Protobuf JSON name: `CreateFunctionStmt`.
+        CreateFunctionStmt(Box<super::CreateFunctionStmt>),
+        /// Protobuf JSON name: `FunctionParameter`.
+        FunctionParameter(Box<super::FunctionParameter>),
+        /// Protobuf JSON name: `AlterFunctionStmt`.
+        AlterFunctionStmt(super::AlterFunctionStmt),
+        /// Protobuf JSON name: `DoStmt`.
+        DoStmt(super::DoStmt),
+        /// Protobuf JSON name: `InlineCodeBlock`.
+        InlineCodeBlock(super::InlineCodeBlock),
+        /// Protobuf JSON name: `CallStmt`.
+        CallStmt(Box<super::CallStmt>),
+        /// Protobuf JSON name: `CallContext`.
+        CallContext(super::CallContext),
+        /// Protobuf JSON name: `RenameStmt`.
+        RenameStmt(Box<super::RenameStmt>),
+        /// Protobuf JSON name: `AlterObjectDependsStmt`.
+        AlterObjectDependsStmt(Box<super::AlterObjectDependsStmt>),
+        /// Protobuf JSON name: `AlterObjectSchemaStmt`.
+        AlterObjectSchemaStmt(Box<super::AlterObjectSchemaStmt>),
+        /// Protobuf JSON name: `AlterOwnerStmt`.
+        AlterOwnerStmt(Box<super::AlterOwnerStmt>),
+        /// Protobuf JSON name: `AlterOperatorStmt`.
+        AlterOperatorStmt(super::AlterOperatorStmt),
+        /// Protobuf JSON name: `AlterTypeStmt`.
+        AlterTypeStmt(super::AlterTypeStmt),
+        /// Protobuf JSON name: `RuleStmt`.
+        RuleStmt(Box<super::RuleStmt>),
+        /// Protobuf JSON name: `NotifyStmt`.
+        NotifyStmt(super::NotifyStmt),
+        /// Protobuf JSON name: `ListenStmt`.
+        ListenStmt(super::ListenStmt),
+        /// Protobuf JSON name: `UnlistenStmt`.
+        UnlistenStmt(super::UnlistenStmt),
+        /// Protobuf JSON name: `TransactionStmt`.
+        TransactionStmt(super::TransactionStmt),
+        /// Protobuf JSON name: `CompositeTypeStmt`.
+        CompositeTypeStmt(super::CompositeTypeStmt),
+        /// Protobuf JSON name: `CreateEnumStmt`.
+        CreateEnumStmt(super::CreateEnumStmt),
+        /// Protobuf JSON name: `CreateRangeStmt`.
+        CreateRangeStmt(super::CreateRangeStmt),
+        /// Protobuf JSON name: `AlterEnumStmt`.
+        AlterEnumStmt(super::AlterEnumStmt),
+        /// Protobuf JSON name: `ViewStmt`.
+        ViewStmt(Box<super::ViewStmt>),
+        /// Protobuf JSON name: `LoadStmt`.
+        LoadStmt(super::LoadStmt),
+        /// Protobuf JSON name: `CreatedbStmt`.
+        CreatedbStmt(super::CreatedbStmt),
+        /// Protobuf JSON name: `AlterDatabaseStmt`.
+        AlterDatabaseStmt(super::AlterDatabaseStmt),
+        /// Protobuf JSON name: `AlterDatabaseRefreshCollStmt`.
+        AlterDatabaseRefreshCollStmt(super::AlterDatabaseRefreshCollStmt),
+        /// Protobuf JSON name: `AlterDatabaseSetStmt`.
+        AlterDatabaseSetStmt(super::AlterDatabaseSetStmt),
+        /// Protobuf JSON name: `DropdbStmt`.
+        DropdbStmt(super::DropdbStmt),
+        /// Protobuf JSON name: `AlterSystemStmt`.
+        AlterSystemStmt(super::AlterSystemStmt),
+        /// Protobuf JSON name: `ClusterStmt`.
+        ClusterStmt(super::ClusterStmt),
+        /// Protobuf JSON name: `VacuumStmt`.
+        VacuumStmt(super::VacuumStmt),
+        /// Protobuf JSON name: `VacuumRelation`.
+        VacuumRelation(super::VacuumRelation),
+        /// Protobuf JSON name: `ExplainStmt`.
+        ExplainStmt(Box<super::ExplainStmt>),
+        /// Protobuf JSON name: `CreateTableAsStmt`.
+        CreateTableAsStmt(Box<super::CreateTableAsStmt>),
+        /// Protobuf JSON name: `RefreshMatViewStmt`.
+        RefreshMatViewStmt(super::RefreshMatViewStmt),
+        /// Protobuf JSON name: `CheckPointStmt`.
+        CheckPointStmt(super::CheckPointStmt),
+        /// Protobuf JSON name: `DiscardStmt`.
+        DiscardStmt(super::DiscardStmt),
+        /// Protobuf JSON name: `LockStmt`.
+        LockStmt(super::LockStmt),
+        /// Protobuf JSON name: `ConstraintsSetStmt`.
+        ConstraintsSetStmt(super::ConstraintsSetStmt),
+        /// Protobuf JSON name: `ReindexStmt`.
+        ReindexStmt(super::ReindexStmt),
+        /// Protobuf JSON name: `CreateConversionStmt`.
+        CreateConversionStmt(super::CreateConversionStmt),
+        /// Protobuf JSON name: `CreateCastStmt`.
+        CreateCastStmt(super::CreateCastStmt),
+        /// Protobuf JSON name: `CreateTransformStmt`.
+        CreateTransformStmt(super::CreateTransformStmt),
+        /// Protobuf JSON name: `PrepareStmt`.
+        PrepareStmt(Box<super::PrepareStmt>),
+        /// Protobuf JSON name: `ExecuteStmt`.
+        ExecuteStmt(super::ExecuteStmt),
+        /// Protobuf JSON name: `DeallocateStmt`.
+        DeallocateStmt(super::DeallocateStmt),
+        /// Protobuf JSON name: `DropOwnedStmt`.
+        DropOwnedStmt(super::DropOwnedStmt),
+        /// Protobuf JSON name: `ReassignOwnedStmt`.
+        ReassignOwnedStmt(super::ReassignOwnedStmt),
+        /// Protobuf JSON name: `AlterTSDictionaryStmt`.
+        AlterTsdictionaryStmt(super::AlterTsDictionaryStmt),
+        /// Protobuf JSON name: `AlterTSConfigurationStmt`.
+        AlterTsconfigurationStmt(super::AlterTsConfigurationStmt),
+        /// Protobuf JSON name: `PublicationTable`.
+        PublicationTable(Box<super::PublicationTable>),
+        /// Protobuf JSON name: `PublicationObjSpec`.
+        PublicationObjSpec(Box<super::PublicationObjSpec>),
+        /// Protobuf JSON name: `CreatePublicationStmt`.
+        CreatePublicationStmt(super::CreatePublicationStmt),
+        /// Protobuf JSON name: `AlterPublicationStmt`.
+        AlterPublicationStmt(super::AlterPublicationStmt),
+        /// Protobuf JSON name: `CreateSubscriptionStmt`.
+        CreateSubscriptionStmt(super::CreateSubscriptionStmt),
+        /// Protobuf JSON name: `AlterSubscriptionStmt`.
+        AlterSubscriptionStmt(super::AlterSubscriptionStmt),
+        /// Protobuf JSON name: `DropSubscriptionStmt`.
+        DropSubscriptionStmt(super::DropSubscriptionStmt),
+        /// Protobuf JSON name: `Integer`.
+        Integer(super::Integer),
+        /// Protobuf JSON name: `Float`.
+        Float(super::Float),
+        /// Protobuf JSON name: `Boolean`.
+        Boolean(super::Boolean),
+        /// Protobuf JSON name: `String`.
+        String(super::String),
+        /// Protobuf JSON name: `BitString`.
+        BitString(super::BitString),
+        /// Protobuf JSON name: `List`.
+        List(super::List),
+        /// Protobuf JSON name: `IntList`.
+        IntList(super::IntList),
+        /// Protobuf JSON name: `OidList`.
+        OidList(super::OidList),
+        /// Protobuf JSON name: `A_Const`.
+        AConst(super::AConst),
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Integer {
+    pub ival: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Float {
+    pub fval: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Boolean {
+    pub boolval: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct String {
+    pub sval: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct BitString {
+    pub bsval: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct List {
+    pub items: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct OidList {
+    pub items: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct IntList {
+    pub items: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AConst {
+    pub isnull: bool,
+    pub location: i32,
+    pub val: Option<a_const::Val>,
+}
+
+/// Nested message and enum types in `A_Const`.
+pub mod a_const {
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Val {
+        Ival(super::Integer),
+        Fval(super::Float),
+        Boolval(super::Boolean),
+        Sval(super::String),
+        Bsval(super::BitString),
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Alias {
+    /// Protobuf JSON name: `aliasname`.
+    pub aliasname: ::std::string::String,
+    /// Protobuf JSON name: `colnames`.
+    pub colnames: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeVar {
+    /// Protobuf JSON name: `catalogname`.
+    pub catalogname: ::std::string::String,
+    /// Protobuf JSON name: `schemaname`.
+    pub schemaname: ::std::string::String,
+    /// Protobuf JSON name: `relname`.
+    pub relname: ::std::string::String,
+    /// Protobuf JSON name: `inh`.
+    pub inh: bool,
+    /// Protobuf JSON name: `relpersistence`.
+    pub relpersistence: ::std::string::String,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TableFunc {
+    /// Protobuf JSON name: `functype`.
+    pub functype: i32,
+    /// Protobuf JSON name: `ns_uris`.
+    pub ns_uris: Vec<Node>,
+    /// Protobuf JSON name: `ns_names`.
+    pub ns_names: Vec<Node>,
+    /// Protobuf JSON name: `docexpr`.
+    pub docexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `rowexpr`.
+    pub rowexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `colnames`.
+    pub colnames: Vec<Node>,
+    /// Protobuf JSON name: `coltypes`.
+    pub coltypes: Vec<Node>,
+    /// Protobuf JSON name: `coltypmods`.
+    pub coltypmods: Vec<Node>,
+    /// Protobuf JSON name: `colcollations`.
+    pub colcollations: Vec<Node>,
+    /// Protobuf JSON name: `colexprs`.
+    pub colexprs: Vec<Node>,
+    /// Protobuf JSON name: `coldefexprs`.
+    pub coldefexprs: Vec<Node>,
+    /// Protobuf JSON name: `colvalexprs`.
+    pub colvalexprs: Vec<Node>,
+    /// Protobuf JSON name: `passingvalexprs`.
+    pub passingvalexprs: Vec<Node>,
+    /// Protobuf JSON name: `notnulls`.
+    pub notnulls: Vec<u64>,
+    /// Protobuf JSON name: `plan`.
+    pub plan: Option<Box<Node>>,
+    /// Protobuf JSON name: `ordinalitycol`.
+    pub ordinalitycol: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl TableFunc {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn functype(&self) -> TableFuncType {
+        TableFuncType::try_from(self.functype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_functype(&mut self, value: TableFuncType) {
+        self.functype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct IntoClause {
+    /// Protobuf JSON name: `rel`.
+    pub rel: Option<RangeVar>,
+    /// Protobuf JSON name: `colNames`.
+    pub col_names: Vec<Node>,
+    /// Protobuf JSON name: `accessMethod`.
+    pub access_method: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `onCommit`.
+    pub on_commit: i32,
+    /// Protobuf JSON name: `tableSpaceName`.
+    pub table_space_name: ::std::string::String,
+    /// Protobuf JSON name: `viewQuery`.
+    pub view_query: Option<Box<Node>>,
+    /// Protobuf JSON name: `skipData`.
+    pub skip_data: bool,
+}
+
+impl IntoClause {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn on_commit(&self) -> OnCommitAction {
+        OnCommitAction::try_from(self.on_commit).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_on_commit(&mut self, value: OnCommitAction) {
+        self.on_commit = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Var {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `varno`.
+    pub varno: i32,
+    /// Protobuf JSON name: `varattno`.
+    pub varattno: i32,
+    /// Protobuf JSON name: `vartype`.
+    pub vartype: u32,
+    /// Protobuf JSON name: `vartypmod`.
+    pub vartypmod: i32,
+    /// Protobuf JSON name: `varcollid`.
+    pub varcollid: u32,
+    /// Protobuf JSON name: `varnullingrels`.
+    pub varnullingrels: Vec<u64>,
+    /// Protobuf JSON name: `varlevelsup`.
+    pub varlevelsup: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Param {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `paramkind`.
+    pub paramkind: i32,
+    /// Protobuf JSON name: `paramid`.
+    pub paramid: i32,
+    /// Protobuf JSON name: `paramtype`.
+    pub paramtype: u32,
+    /// Protobuf JSON name: `paramtypmod`.
+    pub paramtypmod: i32,
+    /// Protobuf JSON name: `paramcollid`.
+    pub paramcollid: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl Param {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn paramkind(&self) -> ParamKind {
+        ParamKind::try_from(self.paramkind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_paramkind(&mut self, value: ParamKind) {
+        self.paramkind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Aggref {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `aggfnoid`.
+    pub aggfnoid: u32,
+    /// Protobuf JSON name: `aggtype`.
+    pub aggtype: u32,
+    /// Protobuf JSON name: `aggcollid`.
+    pub aggcollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `aggargtypes`.
+    pub aggargtypes: Vec<Node>,
+    /// Protobuf JSON name: `aggdirectargs`.
+    pub aggdirectargs: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `aggorder`.
+    pub aggorder: Vec<Node>,
+    /// Protobuf JSON name: `aggdistinct`.
+    pub aggdistinct: Vec<Node>,
+    /// Protobuf JSON name: `aggfilter`.
+    pub aggfilter: Option<Box<Node>>,
+    /// Protobuf JSON name: `aggstar`.
+    pub aggstar: bool,
+    /// Protobuf JSON name: `aggvariadic`.
+    pub aggvariadic: bool,
+    /// Protobuf JSON name: `aggkind`.
+    pub aggkind: ::std::string::String,
+    /// Protobuf JSON name: `agglevelsup`.
+    pub agglevelsup: u32,
+    /// Protobuf JSON name: `aggsplit`.
+    pub aggsplit: i32,
+    /// Protobuf JSON name: `aggno`.
+    pub aggno: i32,
+    /// Protobuf JSON name: `aggtransno`.
+    pub aggtransno: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl Aggref {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn aggsplit(&self) -> AggSplit {
+        AggSplit::try_from(self.aggsplit).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_aggsplit(&mut self, value: AggSplit) {
+        self.aggsplit = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GroupingFunc {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `refs`.
+    pub refs: Vec<Node>,
+    /// Protobuf JSON name: `agglevelsup`.
+    pub agglevelsup: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WindowFunc {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `winfnoid`.
+    pub winfnoid: u32,
+    /// Protobuf JSON name: `wintype`.
+    pub wintype: u32,
+    /// Protobuf JSON name: `wincollid`.
+    pub wincollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `aggfilter`.
+    pub aggfilter: Option<Box<Node>>,
+    /// Protobuf JSON name: `runCondition`.
+    pub run_condition: Vec<Node>,
+    /// Protobuf JSON name: `winref`.
+    pub winref: u32,
+    /// Protobuf JSON name: `winstar`.
+    pub winstar: bool,
+    /// Protobuf JSON name: `winagg`.
+    pub winagg: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WindowFuncRunCondition {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `opno`.
+    pub opno: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `wfunc_left`.
+    pub wfunc_left: bool,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MergeSupportFunc {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `msftype`.
+    pub msftype: u32,
+    /// Protobuf JSON name: `msfcollid`.
+    pub msfcollid: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SubscriptingRef {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `refcontainertype`.
+    pub refcontainertype: u32,
+    /// Protobuf JSON name: `refelemtype`.
+    pub refelemtype: u32,
+    /// Protobuf JSON name: `refrestype`.
+    pub refrestype: u32,
+    /// Protobuf JSON name: `reftypmod`.
+    pub reftypmod: i32,
+    /// Protobuf JSON name: `refcollid`.
+    pub refcollid: u32,
+    /// Protobuf JSON name: `refupperindexpr`.
+    pub refupperindexpr: Vec<Node>,
+    /// Protobuf JSON name: `reflowerindexpr`.
+    pub reflowerindexpr: Vec<Node>,
+    /// Protobuf JSON name: `refexpr`.
+    pub refexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `refassgnexpr`.
+    pub refassgnexpr: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FuncExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `funcid`.
+    pub funcid: u32,
+    /// Protobuf JSON name: `funcresulttype`.
+    pub funcresulttype: u32,
+    /// Protobuf JSON name: `funcretset`.
+    pub funcretset: bool,
+    /// Protobuf JSON name: `funcvariadic`.
+    pub funcvariadic: bool,
+    /// Protobuf JSON name: `funcformat`.
+    pub funcformat: i32,
+    /// Protobuf JSON name: `funccollid`.
+    pub funccollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl FuncExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn funcformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.funcformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_funcformat(&mut self, value: CoercionForm) {
+        self.funcformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NamedArgExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `argnumber`.
+    pub argnumber: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct OpExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `opno`.
+    pub opno: u32,
+    /// Protobuf JSON name: `opresulttype`.
+    pub opresulttype: u32,
+    /// Protobuf JSON name: `opretset`.
+    pub opretset: bool,
+    /// Protobuf JSON name: `opcollid`.
+    pub opcollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DistinctExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `opno`.
+    pub opno: u32,
+    /// Protobuf JSON name: `opresulttype`.
+    pub opresulttype: u32,
+    /// Protobuf JSON name: `opretset`.
+    pub opretset: bool,
+    /// Protobuf JSON name: `opcollid`.
+    pub opcollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NullIfExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `opno`.
+    pub opno: u32,
+    /// Protobuf JSON name: `opresulttype`.
+    pub opresulttype: u32,
+    /// Protobuf JSON name: `opretset`.
+    pub opretset: bool,
+    /// Protobuf JSON name: `opcollid`.
+    pub opcollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ScalarArrayOpExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `opno`.
+    pub opno: u32,
+    /// Protobuf JSON name: `useOr`.
+    pub use_or: bool,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct BoolExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `boolop`.
+    pub boolop: i32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl BoolExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn boolop(&self) -> BoolExprType {
+        BoolExprType::try_from(self.boolop).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_boolop(&mut self, value: BoolExprType) {
+        self.boolop = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SubLink {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `subLinkType`.
+    pub sub_link_type: i32,
+    /// Protobuf JSON name: `subLinkId`.
+    pub sub_link_id: i32,
+    /// Protobuf JSON name: `testexpr`.
+    pub testexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `operName`.
+    pub oper_name: Vec<Node>,
+    /// Protobuf JSON name: `subselect`.
+    pub subselect: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl SubLink {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn sub_link_type(&self) -> SubLinkType {
+        SubLinkType::try_from(self.sub_link_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_sub_link_type(&mut self, value: SubLinkType) {
+        self.sub_link_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SubPlan {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `subLinkType`.
+    pub sub_link_type: i32,
+    /// Protobuf JSON name: `testexpr`.
+    pub testexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `paramIds`.
+    pub param_ids: Vec<Node>,
+    /// Protobuf JSON name: `plan_id`.
+    pub plan_id: i32,
+    /// Protobuf JSON name: `plan_name`.
+    pub plan_name: ::std::string::String,
+    /// Protobuf JSON name: `firstColType`.
+    pub first_col_type: u32,
+    /// Protobuf JSON name: `firstColTypmod`.
+    pub first_col_typmod: i32,
+    /// Protobuf JSON name: `firstColCollation`.
+    pub first_col_collation: u32,
+    /// Protobuf JSON name: `useHashTable`.
+    pub use_hash_table: bool,
+    /// Protobuf JSON name: `unknownEqFalse`.
+    pub unknown_eq_false: bool,
+    /// Protobuf JSON name: `parallel_safe`.
+    pub parallel_safe: bool,
+    /// Protobuf JSON name: `setParam`.
+    pub set_param: Vec<Node>,
+    /// Protobuf JSON name: `parParam`.
+    pub par_param: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `startup_cost`.
+    pub startup_cost: f64,
+    /// Protobuf JSON name: `per_call_cost`.
+    pub per_call_cost: f64,
+}
+
+impl SubPlan {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn sub_link_type(&self) -> SubLinkType {
+        SubLinkType::try_from(self.sub_link_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_sub_link_type(&mut self, value: SubLinkType) {
+        self.sub_link_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlternativeSubPlan {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `subplans`.
+    pub subplans: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FieldSelect {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `fieldnum`.
+    pub fieldnum: i32,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `resulttypmod`.
+    pub resulttypmod: i32,
+    /// Protobuf JSON name: `resultcollid`.
+    pub resultcollid: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FieldStore {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `newvals`.
+    pub newvals: Vec<Node>,
+    /// Protobuf JSON name: `fieldnums`.
+    pub fieldnums: Vec<Node>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RelabelType {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `resulttypmod`.
+    pub resulttypmod: i32,
+    /// Protobuf JSON name: `resultcollid`.
+    pub resultcollid: u32,
+    /// Protobuf JSON name: `relabelformat`.
+    pub relabelformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl RelabelType {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn relabelformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.relabelformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_relabelformat(&mut self, value: CoercionForm) {
+        self.relabelformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CoerceViaIo {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `resultcollid`.
+    pub resultcollid: u32,
+    /// Protobuf JSON name: `coerceformat`.
+    pub coerceformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl CoerceViaIo {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn coerceformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.coerceformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_coerceformat(&mut self, value: CoercionForm) {
+        self.coerceformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ArrayCoerceExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `elemexpr`.
+    pub elemexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `resulttypmod`.
+    pub resulttypmod: i32,
+    /// Protobuf JSON name: `resultcollid`.
+    pub resultcollid: u32,
+    /// Protobuf JSON name: `coerceformat`.
+    pub coerceformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl ArrayCoerceExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn coerceformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.coerceformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_coerceformat(&mut self, value: CoercionForm) {
+        self.coerceformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ConvertRowtypeExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `convertformat`.
+    pub convertformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl ConvertRowtypeExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn convertformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.convertformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_convertformat(&mut self, value: CoercionForm) {
+        self.convertformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CollateExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `collOid`.
+    pub coll_oid: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CaseExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `casetype`.
+    pub casetype: u32,
+    /// Protobuf JSON name: `casecollid`.
+    pub casecollid: u32,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `defresult`.
+    pub defresult: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CaseWhen {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `result`.
+    pub result: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CaseTestExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `typeId`.
+    pub type_id: u32,
+    /// Protobuf JSON name: `typeMod`.
+    pub type_mod: i32,
+    /// Protobuf JSON name: `collation`.
+    pub collation: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ArrayExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `array_typeid`.
+    pub array_typeid: u32,
+    /// Protobuf JSON name: `array_collid`.
+    pub array_collid: u32,
+    /// Protobuf JSON name: `element_typeid`.
+    pub element_typeid: u32,
+    /// Protobuf JSON name: `elements`.
+    pub elements: Vec<Node>,
+    /// Protobuf JSON name: `multidims`.
+    pub multidims: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RowExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `row_typeid`.
+    pub row_typeid: u32,
+    /// Protobuf JSON name: `row_format`.
+    pub row_format: i32,
+    /// Protobuf JSON name: `colnames`.
+    pub colnames: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl RowExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn row_format(&self) -> CoercionForm {
+        CoercionForm::try_from(self.row_format).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_row_format(&mut self, value: CoercionForm) {
+        self.row_format = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RowCompareExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `rctype`.
+    pub rctype: i32,
+    /// Protobuf JSON name: `opnos`.
+    pub opnos: Vec<Node>,
+    /// Protobuf JSON name: `opfamilies`.
+    pub opfamilies: Vec<Node>,
+    /// Protobuf JSON name: `inputcollids`.
+    pub inputcollids: Vec<Node>,
+    /// Protobuf JSON name: `largs`.
+    pub largs: Vec<Node>,
+    /// Protobuf JSON name: `rargs`.
+    pub rargs: Vec<Node>,
+}
+
+impl RowCompareExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn rctype(&self) -> RowCompareType {
+        RowCompareType::try_from(self.rctype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_rctype(&mut self, value: RowCompareType) {
+        self.rctype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CoalesceExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `coalescetype`.
+    pub coalescetype: u32,
+    /// Protobuf JSON name: `coalescecollid`.
+    pub coalescecollid: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MinMaxExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `minmaxtype`.
+    pub minmaxtype: u32,
+    /// Protobuf JSON name: `minmaxcollid`.
+    pub minmaxcollid: u32,
+    /// Protobuf JSON name: `inputcollid`.
+    pub inputcollid: u32,
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl MinMaxExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> MinMaxOp {
+        MinMaxOp::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: MinMaxOp) {
+        self.op = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SqlValueFunction {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `type`.
+    pub r#type: u32,
+    /// Protobuf JSON name: `typmod`.
+    pub typmod: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl SqlValueFunction {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> SqlValueFunctionOp {
+        SqlValueFunctionOp::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: SqlValueFunctionOp) {
+        self.op = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct XmlExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `named_args`.
+    pub named_args: Vec<Node>,
+    /// Protobuf JSON name: `arg_names`.
+    pub arg_names: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `xmloption`.
+    pub xmloption: i32,
+    /// Protobuf JSON name: `indent`.
+    pub indent: bool,
+    /// Protobuf JSON name: `type`.
+    pub r#type: u32,
+    /// Protobuf JSON name: `typmod`.
+    pub typmod: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl XmlExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> XmlExprOp {
+        XmlExprOp::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: XmlExprOp) {
+        self.op = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn xmloption(&self) -> XmlOptionType {
+        XmlOptionType::try_from(self.xmloption).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_xmloption(&mut self, value: XmlOptionType) {
+        self.xmloption = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonFormat {
+    /// Protobuf JSON name: `format_type`.
+    pub format_type: i32,
+    /// Protobuf JSON name: `encoding`.
+    pub encoding: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonFormat {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn format_type(&self) -> JsonFormatType {
+        JsonFormatType::try_from(self.format_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_format_type(&mut self, value: JsonFormatType) {
+        self.format_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn encoding(&self) -> JsonEncoding {
+        JsonEncoding::try_from(self.encoding).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_encoding(&mut self, value: JsonEncoding) {
+        self.encoding = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonReturning {
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+    /// Protobuf JSON name: `typid`.
+    pub typid: u32,
+    /// Protobuf JSON name: `typmod`.
+    pub typmod: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonValueExpr {
+    /// Protobuf JSON name: `raw_expr`.
+    pub raw_expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `formatted_expr`.
+    pub formatted_expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonConstructorExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `type`.
+    pub r#type: i32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `func`.
+    pub func: Option<Box<Node>>,
+    /// Protobuf JSON name: `coercion`.
+    pub coercion: Option<Box<Node>>,
+    /// Protobuf JSON name: `returning`.
+    pub returning: Option<JsonReturning>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+    /// Protobuf JSON name: `unique`.
+    pub unique: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonConstructorExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn r#type(&self) -> JsonConstructorType {
+        JsonConstructorType::try_from(self.r#type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_type(&mut self, value: JsonConstructorType) {
+        self.r#type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonIsPredicate {
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+    /// Protobuf JSON name: `item_type`.
+    pub item_type: i32,
+    /// Protobuf JSON name: `unique_keys`.
+    pub unique_keys: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonIsPredicate {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn item_type(&self) -> JsonValueType {
+        JsonValueType::try_from(self.item_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_item_type(&mut self, value: JsonValueType) {
+        self.item_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonBehavior {
+    /// Protobuf JSON name: `btype`.
+    pub btype: i32,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `coerce`.
+    pub coerce: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonBehavior {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn btype(&self) -> JsonBehaviorType {
+        JsonBehaviorType::try_from(self.btype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_btype(&mut self, value: JsonBehaviorType) {
+        self.btype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `column_name`.
+    pub column_name: ::std::string::String,
+    /// Protobuf JSON name: `formatted_expr`.
+    pub formatted_expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+    /// Protobuf JSON name: `path_spec`.
+    pub path_spec: Option<Box<Node>>,
+    /// Protobuf JSON name: `returning`.
+    pub returning: Option<JsonReturning>,
+    /// Protobuf JSON name: `passing_names`.
+    pub passing_names: Vec<Node>,
+    /// Protobuf JSON name: `passing_values`.
+    pub passing_values: Vec<Node>,
+    /// Protobuf JSON name: `on_empty`.
+    pub on_empty: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `on_error`.
+    pub on_error: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `use_io_coercion`.
+    pub use_io_coercion: bool,
+    /// Protobuf JSON name: `use_json_coercion`.
+    pub use_json_coercion: bool,
+    /// Protobuf JSON name: `wrapper`.
+    pub wrapper: i32,
+    /// Protobuf JSON name: `omit_quotes`.
+    pub omit_quotes: bool,
+    /// Protobuf JSON name: `collation`.
+    pub collation: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> JsonExprOp {
+        JsonExprOp::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: JsonExprOp) {
+        self.op = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn wrapper(&self) -> JsonWrapper {
+        JsonWrapper::try_from(self.wrapper).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_wrapper(&mut self, value: JsonWrapper) {
+        self.wrapper = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTablePath {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTablePathScan {
+    /// Protobuf JSON name: `plan`.
+    pub plan: Option<Box<Node>>,
+    /// Protobuf JSON name: `path`.
+    pub path: Option<JsonTablePath>,
+    /// Protobuf JSON name: `errorOnError`.
+    pub error_on_error: bool,
+    /// Protobuf JSON name: `child`.
+    pub child: Option<Box<Node>>,
+    /// Protobuf JSON name: `colMin`.
+    pub col_min: i32,
+    /// Protobuf JSON name: `colMax`.
+    pub col_max: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTableSiblingJoin {
+    /// Protobuf JSON name: `plan`.
+    pub plan: Option<Box<Node>>,
+    /// Protobuf JSON name: `lplan`.
+    pub lplan: Option<Box<Node>>,
+    /// Protobuf JSON name: `rplan`.
+    pub rplan: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NullTest {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `nulltesttype`.
+    pub nulltesttype: i32,
+    /// Protobuf JSON name: `argisrow`.
+    pub argisrow: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl NullTest {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn nulltesttype(&self) -> NullTestType {
+        NullTestType::try_from(self.nulltesttype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_nulltesttype(&mut self, value: NullTestType) {
+        self.nulltesttype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct BooleanTest {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `booltesttype`.
+    pub booltesttype: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl BooleanTest {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn booltesttype(&self) -> BoolTestType {
+        BoolTestType::try_from(self.booltesttype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_booltesttype(&mut self, value: BoolTestType) {
+        self.booltesttype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MergeAction {
+    /// Protobuf JSON name: `matchKind`.
+    pub match_kind: i32,
+    /// Protobuf JSON name: `commandType`.
+    pub command_type: i32,
+    /// Protobuf JSON name: `override`.
+    pub r#override: i32,
+    /// Protobuf JSON name: `qual`.
+    pub qual: Option<Box<Node>>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `updateColnos`.
+    pub update_colnos: Vec<Node>,
+}
+
+impl MergeAction {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn match_kind(&self) -> MergeMatchKind {
+        MergeMatchKind::try_from(self.match_kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_match_kind(&mut self, value: MergeMatchKind) {
+        self.match_kind = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn command_type(&self) -> CmdType {
+        CmdType::try_from(self.command_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_command_type(&mut self, value: CmdType) {
+        self.command_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn r#override(&self) -> OverridingKind {
+        OverridingKind::try_from(self.r#override).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_override(&mut self, value: OverridingKind) {
+        self.r#override = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CoerceToDomain {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `resulttype`.
+    pub resulttype: u32,
+    /// Protobuf JSON name: `resulttypmod`.
+    pub resulttypmod: i32,
+    /// Protobuf JSON name: `resultcollid`.
+    pub resultcollid: u32,
+    /// Protobuf JSON name: `coercionformat`.
+    pub coercionformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl CoerceToDomain {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn coercionformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.coercionformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_coercionformat(&mut self, value: CoercionForm) {
+        self.coercionformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CoerceToDomainValue {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `typeId`.
+    pub type_id: u32,
+    /// Protobuf JSON name: `typeMod`.
+    pub type_mod: i32,
+    /// Protobuf JSON name: `collation`.
+    pub collation: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SetToDefault {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `typeId`.
+    pub type_id: u32,
+    /// Protobuf JSON name: `typeMod`.
+    pub type_mod: i32,
+    /// Protobuf JSON name: `collation`.
+    pub collation: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CurrentOfExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `cvarno`.
+    pub cvarno: u32,
+    /// Protobuf JSON name: `cursor_name`.
+    pub cursor_name: ::std::string::String,
+    /// Protobuf JSON name: `cursor_param`.
+    pub cursor_param: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NextValueExpr {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `seqid`.
+    pub seqid: u32,
+    /// Protobuf JSON name: `typeId`.
+    pub type_id: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct InferenceElem {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `infercollid`.
+    pub infercollid: u32,
+    /// Protobuf JSON name: `inferopclass`.
+    pub inferopclass: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TargetEntry {
+    /// Protobuf JSON name: `xpr`.
+    pub xpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `resno`.
+    pub resno: i32,
+    /// Protobuf JSON name: `resname`.
+    pub resname: ::std::string::String,
+    /// Protobuf JSON name: `ressortgroupref`.
+    pub ressortgroupref: u32,
+    /// Protobuf JSON name: `resorigtbl`.
+    pub resorigtbl: u32,
+    /// Protobuf JSON name: `resorigcol`.
+    pub resorigcol: i32,
+    /// Protobuf JSON name: `resjunk`.
+    pub resjunk: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTblRef {
+    /// Protobuf JSON name: `rtindex`.
+    pub rtindex: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JoinExpr {
+    /// Protobuf JSON name: `jointype`.
+    pub jointype: i32,
+    /// Protobuf JSON name: `isNatural`.
+    pub is_natural: bool,
+    /// Protobuf JSON name: `larg`.
+    pub larg: Option<Box<Node>>,
+    /// Protobuf JSON name: `rarg`.
+    pub rarg: Option<Box<Node>>,
+    /// Protobuf JSON name: `usingClause`.
+    pub using_clause: Vec<Node>,
+    /// Protobuf JSON name: `join_using_alias`.
+    pub join_using_alias: Option<Alias>,
+    /// Protobuf JSON name: `quals`.
+    pub quals: Option<Box<Node>>,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `rtindex`.
+    pub rtindex: i32,
+}
+
+impl JoinExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn jointype(&self) -> JoinType {
+        JoinType::try_from(self.jointype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_jointype(&mut self, value: JoinType) {
+        self.jointype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FromExpr {
+    /// Protobuf JSON name: `fromlist`.
+    pub fromlist: Vec<Node>,
+    /// Protobuf JSON name: `quals`.
+    pub quals: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct OnConflictExpr {
+    /// Protobuf JSON name: `action`.
+    pub action: i32,
+    /// Protobuf JSON name: `arbiterElems`.
+    pub arbiter_elems: Vec<Node>,
+    /// Protobuf JSON name: `arbiterWhere`.
+    pub arbiter_where: Option<Box<Node>>,
+    /// Protobuf JSON name: `constraint`.
+    pub constraint: u32,
+    /// Protobuf JSON name: `onConflictSet`.
+    pub on_conflict_set: Vec<Node>,
+    /// Protobuf JSON name: `onConflictWhere`.
+    pub on_conflict_where: Option<Box<Node>>,
+    /// Protobuf JSON name: `exclRelIndex`.
+    pub excl_rel_index: i32,
+    /// Protobuf JSON name: `exclRelTlist`.
+    pub excl_rel_tlist: Vec<Node>,
+}
+
+impl OnConflictExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn action(&self) -> OnConflictAction {
+        OnConflictAction::try_from(self.action).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_action(&mut self, value: OnConflictAction) {
+        self.action = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Query {
+    /// Protobuf JSON name: `commandType`.
+    pub command_type: i32,
+    /// Protobuf JSON name: `querySource`.
+    pub query_source: i32,
+    /// Protobuf JSON name: `canSetTag`.
+    pub can_set_tag: bool,
+    /// Protobuf JSON name: `utilityStmt`.
+    pub utility_stmt: Option<Box<Node>>,
+    /// Protobuf JSON name: `resultRelation`.
+    pub result_relation: i32,
+    /// Protobuf JSON name: `hasAggs`.
+    pub has_aggs: bool,
+    /// Protobuf JSON name: `hasWindowFuncs`.
+    pub has_window_funcs: bool,
+    /// Protobuf JSON name: `hasTargetSRFs`.
+    pub has_target_srfs: bool,
+    /// Protobuf JSON name: `hasSubLinks`.
+    pub has_sub_links: bool,
+    /// Protobuf JSON name: `hasDistinctOn`.
+    pub has_distinct_on: bool,
+    /// Protobuf JSON name: `hasRecursive`.
+    pub has_recursive: bool,
+    /// Protobuf JSON name: `hasModifyingCTE`.
+    pub has_modifying_cte: bool,
+    /// Protobuf JSON name: `hasForUpdate`.
+    pub has_for_update: bool,
+    /// Protobuf JSON name: `hasRowSecurity`.
+    pub has_row_security: bool,
+    /// Protobuf JSON name: `isReturn`.
+    pub is_return: bool,
+    /// Protobuf JSON name: `cteList`.
+    pub cte_list: Vec<Node>,
+    /// Protobuf JSON name: `rtable`.
+    pub rtable: Vec<Node>,
+    /// Protobuf JSON name: `rteperminfos`.
+    pub rteperminfos: Vec<Node>,
+    /// Protobuf JSON name: `jointree`.
+    pub jointree: Option<Box<FromExpr>>,
+    /// Protobuf JSON name: `mergeActionList`.
+    pub merge_action_list: Vec<Node>,
+    /// Protobuf JSON name: `mergeTargetRelation`.
+    pub merge_target_relation: i32,
+    /// Protobuf JSON name: `mergeJoinCondition`.
+    pub merge_join_condition: Option<Box<Node>>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `override`.
+    pub r#override: i32,
+    /// Protobuf JSON name: `onConflict`.
+    pub on_conflict: Option<Box<OnConflictExpr>>,
+    /// Protobuf JSON name: `returningList`.
+    pub returning_list: Vec<Node>,
+    /// Protobuf JSON name: `groupClause`.
+    pub group_clause: Vec<Node>,
+    /// Protobuf JSON name: `groupDistinct`.
+    pub group_distinct: bool,
+    /// Protobuf JSON name: `groupingSets`.
+    pub grouping_sets: Vec<Node>,
+    /// Protobuf JSON name: `havingQual`.
+    pub having_qual: Option<Box<Node>>,
+    /// Protobuf JSON name: `windowClause`.
+    pub window_clause: Vec<Node>,
+    /// Protobuf JSON name: `distinctClause`.
+    pub distinct_clause: Vec<Node>,
+    /// Protobuf JSON name: `sortClause`.
+    pub sort_clause: Vec<Node>,
+    /// Protobuf JSON name: `limitOffset`.
+    pub limit_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `limitCount`.
+    pub limit_count: Option<Box<Node>>,
+    /// Protobuf JSON name: `limitOption`.
+    pub limit_option: i32,
+    /// Protobuf JSON name: `rowMarks`.
+    pub row_marks: Vec<Node>,
+    /// Protobuf JSON name: `setOperations`.
+    pub set_operations: Option<Box<Node>>,
+    /// Protobuf JSON name: `constraintDeps`.
+    pub constraint_deps: Vec<Node>,
+    /// Protobuf JSON name: `withCheckOptions`.
+    pub with_check_options: Vec<Node>,
+    /// Protobuf JSON name: `stmt_location`.
+    pub stmt_location: i32,
+    /// Protobuf JSON name: `stmt_len`.
+    pub stmt_len: i32,
+}
+
+impl Query {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn command_type(&self) -> CmdType {
+        CmdType::try_from(self.command_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_command_type(&mut self, value: CmdType) {
+        self.command_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn query_source(&self) -> QuerySource {
+        QuerySource::try_from(self.query_source).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_query_source(&mut self, value: QuerySource) {
+        self.query_source = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn r#override(&self) -> OverridingKind {
+        OverridingKind::try_from(self.r#override).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_override(&mut self, value: OverridingKind) {
+        self.r#override = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn limit_option(&self) -> LimitOption {
+        LimitOption::try_from(self.limit_option).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_limit_option(&mut self, value: LimitOption) {
+        self.limit_option = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TypeName {
+    /// Protobuf JSON name: `names`.
+    pub names: Vec<Node>,
+    /// Protobuf JSON name: `typeOid`.
+    pub type_oid: u32,
+    /// Protobuf JSON name: `setof`.
+    pub setof: bool,
+    /// Protobuf JSON name: `pct_type`.
+    pub pct_type: bool,
+    /// Protobuf JSON name: `typmods`.
+    pub typmods: Vec<Node>,
+    /// Protobuf JSON name: `typemod`.
+    pub typemod: i32,
+    /// Protobuf JSON name: `arrayBounds`.
+    pub array_bounds: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ColumnRef {
+    /// Protobuf JSON name: `fields`.
+    pub fields: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ParamRef {
+    /// Protobuf JSON name: `number`.
+    pub number: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AExpr {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: Vec<Node>,
+    /// Protobuf JSON name: `lexpr`.
+    pub lexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `rexpr`.
+    pub rexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl AExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> AExprKind {
+        AExprKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: AExprKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TypeCast {
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CollateClause {
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `collname`.
+    pub collname: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RoleSpec {
+    /// Protobuf JSON name: `roletype`.
+    pub roletype: i32,
+    /// Protobuf JSON name: `rolename`.
+    pub rolename: ::std::string::String,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl RoleSpec {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn roletype(&self) -> RoleSpecType {
+        RoleSpecType::try_from(self.roletype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_roletype(&mut self, value: RoleSpecType) {
+        self.roletype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FuncCall {
+    /// Protobuf JSON name: `funcname`.
+    pub funcname: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `agg_order`.
+    pub agg_order: Vec<Node>,
+    /// Protobuf JSON name: `agg_filter`.
+    pub agg_filter: Option<Box<Node>>,
+    /// Protobuf JSON name: `over`.
+    pub over: Option<Box<WindowDef>>,
+    /// Protobuf JSON name: `agg_within_group`.
+    pub agg_within_group: bool,
+    /// Protobuf JSON name: `agg_star`.
+    pub agg_star: bool,
+    /// Protobuf JSON name: `agg_distinct`.
+    pub agg_distinct: bool,
+    /// Protobuf JSON name: `func_variadic`.
+    pub func_variadic: bool,
+    /// Protobuf JSON name: `funcformat`.
+    pub funcformat: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl FuncCall {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn funcformat(&self) -> CoercionForm {
+        CoercionForm::try_from(self.funcformat).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_funcformat(&mut self, value: CoercionForm) {
+        self.funcformat = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AStar {}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AIndices {
+    /// Protobuf JSON name: `is_slice`.
+    pub is_slice: bool,
+    /// Protobuf JSON name: `lidx`.
+    pub lidx: Option<Box<Node>>,
+    /// Protobuf JSON name: `uidx`.
+    pub uidx: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AIndirection {
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `indirection`.
+    pub indirection: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AArrayExpr {
+    /// Protobuf JSON name: `elements`.
+    pub elements: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ResTarget {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `indirection`.
+    pub indirection: Vec<Node>,
+    /// Protobuf JSON name: `val`.
+    pub val: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MultiAssignRef {
+    /// Protobuf JSON name: `source`.
+    pub source: Option<Box<Node>>,
+    /// Protobuf JSON name: `colno`.
+    pub colno: i32,
+    /// Protobuf JSON name: `ncolumns`.
+    pub ncolumns: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SortBy {
+    /// Protobuf JSON name: `node`.
+    pub node: Option<Box<Node>>,
+    /// Protobuf JSON name: `sortby_dir`.
+    pub sortby_dir: i32,
+    /// Protobuf JSON name: `sortby_nulls`.
+    pub sortby_nulls: i32,
+    /// Protobuf JSON name: `useOp`.
+    pub use_op: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl SortBy {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn sortby_dir(&self) -> SortByDir {
+        SortByDir::try_from(self.sortby_dir).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_sortby_dir(&mut self, value: SortByDir) {
+        self.sortby_dir = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn sortby_nulls(&self) -> SortByNulls {
+        SortByNulls::try_from(self.sortby_nulls).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_sortby_nulls(&mut self, value: SortByNulls) {
+        self.sortby_nulls = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WindowDef {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `refname`.
+    pub refname: ::std::string::String,
+    /// Protobuf JSON name: `partitionClause`.
+    pub partition_clause: Vec<Node>,
+    /// Protobuf JSON name: `orderClause`.
+    pub order_clause: Vec<Node>,
+    /// Protobuf JSON name: `frameOptions`.
+    pub frame_options: i32,
+    /// Protobuf JSON name: `startOffset`.
+    pub start_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `endOffset`.
+    pub end_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeSubselect {
+    /// Protobuf JSON name: `lateral`.
+    pub lateral: bool,
+    /// Protobuf JSON name: `subquery`.
+    pub subquery: Option<Box<Node>>,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeFunction {
+    /// Protobuf JSON name: `lateral`.
+    pub lateral: bool,
+    /// Protobuf JSON name: `ordinality`.
+    pub ordinality: bool,
+    /// Protobuf JSON name: `is_rowsfrom`.
+    pub is_rowsfrom: bool,
+    /// Protobuf JSON name: `functions`.
+    pub functions: Vec<Node>,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `coldeflist`.
+    pub coldeflist: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTableFunc {
+    /// Protobuf JSON name: `lateral`.
+    pub lateral: bool,
+    /// Protobuf JSON name: `docexpr`.
+    pub docexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `rowexpr`.
+    pub rowexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `namespaces`.
+    pub namespaces: Vec<Node>,
+    /// Protobuf JSON name: `columns`.
+    pub columns: Vec<Node>,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTableFuncCol {
+    /// Protobuf JSON name: `colname`.
+    pub colname: ::std::string::String,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `for_ordinality`.
+    pub for_ordinality: bool,
+    /// Protobuf JSON name: `is_not_null`.
+    pub is_not_null: bool,
+    /// Protobuf JSON name: `colexpr`.
+    pub colexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `coldefexpr`.
+    pub coldefexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTableSample {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<Box<Node>>,
+    /// Protobuf JSON name: `method`.
+    pub method: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `repeatable`.
+    pub repeatable: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ColumnDef {
+    /// Protobuf JSON name: `colname`.
+    pub colname: ::std::string::String,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `compression`.
+    pub compression: ::std::string::String,
+    /// Protobuf JSON name: `inhcount`.
+    pub inhcount: i32,
+    /// Protobuf JSON name: `is_local`.
+    pub is_local: bool,
+    /// Protobuf JSON name: `is_not_null`.
+    pub is_not_null: bool,
+    /// Protobuf JSON name: `is_from_type`.
+    pub is_from_type: bool,
+    /// Protobuf JSON name: `storage`.
+    pub storage: ::std::string::String,
+    /// Protobuf JSON name: `storage_name`.
+    pub storage_name: ::std::string::String,
+    /// Protobuf JSON name: `raw_default`.
+    pub raw_default: Option<Box<Node>>,
+    /// Protobuf JSON name: `cooked_default`.
+    pub cooked_default: Option<Box<Node>>,
+    /// Protobuf JSON name: `identity`.
+    pub identity: ::std::string::String,
+    /// Protobuf JSON name: `identitySequence`.
+    pub identity_sequence: Option<RangeVar>,
+    /// Protobuf JSON name: `generated`.
+    pub generated: ::std::string::String,
+    /// Protobuf JSON name: `collClause`.
+    pub coll_clause: Option<Box<CollateClause>>,
+    /// Protobuf JSON name: `collOid`.
+    pub coll_oid: u32,
+    /// Protobuf JSON name: `constraints`.
+    pub constraints: Vec<Node>,
+    /// Protobuf JSON name: `fdwoptions`.
+    pub fdwoptions: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TableLikeClause {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `options`.
+    pub options: u32,
+    /// Protobuf JSON name: `relationOid`.
+    pub relation_oid: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct IndexElem {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `indexcolname`.
+    pub indexcolname: ::std::string::String,
+    /// Protobuf JSON name: `collation`.
+    pub collation: Vec<Node>,
+    /// Protobuf JSON name: `opclass`.
+    pub opclass: Vec<Node>,
+    /// Protobuf JSON name: `opclassopts`.
+    pub opclassopts: Vec<Node>,
+    /// Protobuf JSON name: `ordering`.
+    pub ordering: i32,
+    /// Protobuf JSON name: `nulls_ordering`.
+    pub nulls_ordering: i32,
+}
+
+impl IndexElem {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn ordering(&self) -> SortByDir {
+        SortByDir::try_from(self.ordering).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_ordering(&mut self, value: SortByDir) {
+        self.ordering = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn nulls_ordering(&self) -> SortByNulls {
+        SortByNulls::try_from(self.nulls_ordering).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_nulls_ordering(&mut self, value: SortByNulls) {
+        self.nulls_ordering = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DefElem {
+    /// Protobuf JSON name: `defnamespace`.
+    pub defnamespace: ::std::string::String,
+    /// Protobuf JSON name: `defname`.
+    pub defname: ::std::string::String,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<Node>>,
+    /// Protobuf JSON name: `defaction`.
+    pub defaction: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl DefElem {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn defaction(&self) -> DefElemAction {
+        DefElemAction::try_from(self.defaction).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_defaction(&mut self, value: DefElemAction) {
+        self.defaction = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct LockingClause {
+    /// Protobuf JSON name: `lockedRels`.
+    pub locked_rels: Vec<Node>,
+    /// Protobuf JSON name: `strength`.
+    pub strength: i32,
+    /// Protobuf JSON name: `waitPolicy`.
+    pub wait_policy: i32,
+}
+
+impl LockingClause {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn strength(&self) -> LockClauseStrength {
+        LockClauseStrength::try_from(self.strength).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_strength(&mut self, value: LockClauseStrength) {
+        self.strength = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn wait_policy(&self) -> LockWaitPolicy {
+        LockWaitPolicy::try_from(self.wait_policy).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_wait_policy(&mut self, value: LockWaitPolicy) {
+        self.wait_policy = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct XmlSerialize {
+    /// Protobuf JSON name: `xmloption`.
+    pub xmloption: i32,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `indent`.
+    pub indent: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl XmlSerialize {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn xmloption(&self) -> XmlOptionType {
+        XmlOptionType::try_from(self.xmloption).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_xmloption(&mut self, value: XmlOptionType) {
+        self.xmloption = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PartitionElem {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `collation`.
+    pub collation: Vec<Node>,
+    /// Protobuf JSON name: `opclass`.
+    pub opclass: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PartitionSpec {
+    /// Protobuf JSON name: `strategy`.
+    pub strategy: i32,
+    /// Protobuf JSON name: `partParams`.
+    pub part_params: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl PartitionSpec {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn strategy(&self) -> PartitionStrategy {
+        PartitionStrategy::try_from(self.strategy).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_strategy(&mut self, value: PartitionStrategy) {
+        self.strategy = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PartitionBoundSpec {
+    /// Protobuf JSON name: `strategy`.
+    pub strategy: ::std::string::String,
+    /// Protobuf JSON name: `is_default`.
+    pub is_default: bool,
+    /// Protobuf JSON name: `modulus`.
+    pub modulus: i32,
+    /// Protobuf JSON name: `remainder`.
+    pub remainder: i32,
+    /// Protobuf JSON name: `listdatums`.
+    pub listdatums: Vec<Node>,
+    /// Protobuf JSON name: `lowerdatums`.
+    pub lowerdatums: Vec<Node>,
+    /// Protobuf JSON name: `upperdatums`.
+    pub upperdatums: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PartitionRangeDatum {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `value`.
+    pub value: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl PartitionRangeDatum {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> PartitionRangeDatumKind {
+        PartitionRangeDatumKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: PartitionRangeDatumKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SinglePartitionSpec {}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PartitionCmd {
+    /// Protobuf JSON name: `name`.
+    pub name: Option<RangeVar>,
+    /// Protobuf JSON name: `bound`.
+    pub bound: Option<PartitionBoundSpec>,
+    /// Protobuf JSON name: `concurrent`.
+    pub concurrent: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTblEntry {
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `eref`.
+    pub eref: Option<Alias>,
+    /// Protobuf JSON name: `rtekind`.
+    pub rtekind: i32,
+    /// Protobuf JSON name: `relid`.
+    pub relid: u32,
+    /// Protobuf JSON name: `inh`.
+    pub inh: bool,
+    /// Protobuf JSON name: `relkind`.
+    pub relkind: ::std::string::String,
+    /// Protobuf JSON name: `rellockmode`.
+    pub rellockmode: i32,
+    /// Protobuf JSON name: `perminfoindex`.
+    pub perminfoindex: u32,
+    /// Protobuf JSON name: `tablesample`.
+    pub tablesample: Option<Box<TableSampleClause>>,
+    /// Protobuf JSON name: `subquery`.
+    pub subquery: Option<Box<Query>>,
+    /// Protobuf JSON name: `security_barrier`.
+    pub security_barrier: bool,
+    /// Protobuf JSON name: `jointype`.
+    pub jointype: i32,
+    /// Protobuf JSON name: `joinmergedcols`.
+    pub joinmergedcols: i32,
+    /// Protobuf JSON name: `joinaliasvars`.
+    pub joinaliasvars: Vec<Node>,
+    /// Protobuf JSON name: `joinleftcols`.
+    pub joinleftcols: Vec<Node>,
+    /// Protobuf JSON name: `joinrightcols`.
+    pub joinrightcols: Vec<Node>,
+    /// Protobuf JSON name: `join_using_alias`.
+    pub join_using_alias: Option<Alias>,
+    /// Protobuf JSON name: `functions`.
+    pub functions: Vec<Node>,
+    /// Protobuf JSON name: `funcordinality`.
+    pub funcordinality: bool,
+    /// Protobuf JSON name: `tablefunc`.
+    pub tablefunc: Option<Box<TableFunc>>,
+    /// Protobuf JSON name: `values_lists`.
+    pub values_lists: Vec<Node>,
+    /// Protobuf JSON name: `ctename`.
+    pub ctename: ::std::string::String,
+    /// Protobuf JSON name: `ctelevelsup`.
+    pub ctelevelsup: u32,
+    /// Protobuf JSON name: `self_reference`.
+    pub self_reference: bool,
+    /// Protobuf JSON name: `coltypes`.
+    pub coltypes: Vec<Node>,
+    /// Protobuf JSON name: `coltypmods`.
+    pub coltypmods: Vec<Node>,
+    /// Protobuf JSON name: `colcollations`.
+    pub colcollations: Vec<Node>,
+    /// Protobuf JSON name: `enrname`.
+    pub enrname: ::std::string::String,
+    /// Protobuf JSON name: `enrtuples`.
+    pub enrtuples: f64,
+    /// Protobuf JSON name: `lateral`.
+    pub lateral: bool,
+    /// Protobuf JSON name: `inFromCl`.
+    pub in_from_cl: bool,
+    /// Protobuf JSON name: `securityQuals`.
+    pub security_quals: Vec<Node>,
+}
+
+impl RangeTblEntry {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn rtekind(&self) -> RteKind {
+        RteKind::try_from(self.rtekind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_rtekind(&mut self, value: RteKind) {
+        self.rtekind = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn jointype(&self) -> JoinType {
+        JoinType::try_from(self.jointype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_jointype(&mut self, value: JoinType) {
+        self.jointype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RtePermissionInfo {
+    /// Protobuf JSON name: `relid`.
+    pub relid: u32,
+    /// Protobuf JSON name: `inh`.
+    pub inh: bool,
+    /// Protobuf JSON name: `requiredPerms`.
+    pub required_perms: u64,
+    /// Protobuf JSON name: `checkAsUser`.
+    pub check_as_user: u32,
+    /// Protobuf JSON name: `selectedCols`.
+    pub selected_cols: Vec<u64>,
+    /// Protobuf JSON name: `insertedCols`.
+    pub inserted_cols: Vec<u64>,
+    /// Protobuf JSON name: `updatedCols`.
+    pub updated_cols: Vec<u64>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RangeTblFunction {
+    /// Protobuf JSON name: `funcexpr`.
+    pub funcexpr: Option<Box<Node>>,
+    /// Protobuf JSON name: `funccolcount`.
+    pub funccolcount: i32,
+    /// Protobuf JSON name: `funccolnames`.
+    pub funccolnames: Vec<Node>,
+    /// Protobuf JSON name: `funccoltypes`.
+    pub funccoltypes: Vec<Node>,
+    /// Protobuf JSON name: `funccoltypmods`.
+    pub funccoltypmods: Vec<Node>,
+    /// Protobuf JSON name: `funccolcollations`.
+    pub funccolcollations: Vec<Node>,
+    /// Protobuf JSON name: `funcparams`.
+    pub funcparams: Vec<u64>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TableSampleClause {
+    /// Protobuf JSON name: `tsmhandler`.
+    pub tsmhandler: u32,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `repeatable`.
+    pub repeatable: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WithCheckOption {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `relname`.
+    pub relname: ::std::string::String,
+    /// Protobuf JSON name: `polname`.
+    pub polname: ::std::string::String,
+    /// Protobuf JSON name: `qual`.
+    pub qual: Option<Box<Node>>,
+    /// Protobuf JSON name: `cascaded`.
+    pub cascaded: bool,
+}
+
+impl WithCheckOption {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> WcoKind {
+        WcoKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: WcoKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SortGroupClause {
+    /// Protobuf JSON name: `tleSortGroupRef`.
+    pub tle_sort_group_ref: u32,
+    /// Protobuf JSON name: `eqop`.
+    pub eqop: u32,
+    /// Protobuf JSON name: `sortop`.
+    pub sortop: u32,
+    /// Protobuf JSON name: `nulls_first`.
+    pub nulls_first: bool,
+    /// Protobuf JSON name: `hashable`.
+    pub hashable: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GroupingSet {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `content`.
+    pub content: Vec<Node>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl GroupingSet {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> GroupingSetKind {
+        GroupingSetKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: GroupingSetKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WindowClause {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `refname`.
+    pub refname: ::std::string::String,
+    /// Protobuf JSON name: `partitionClause`.
+    pub partition_clause: Vec<Node>,
+    /// Protobuf JSON name: `orderClause`.
+    pub order_clause: Vec<Node>,
+    /// Protobuf JSON name: `frameOptions`.
+    pub frame_options: i32,
+    /// Protobuf JSON name: `startOffset`.
+    pub start_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `endOffset`.
+    pub end_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `startInRangeFunc`.
+    pub start_in_range_func: u32,
+    /// Protobuf JSON name: `endInRangeFunc`.
+    pub end_in_range_func: u32,
+    /// Protobuf JSON name: `inRangeColl`.
+    pub in_range_coll: u32,
+    /// Protobuf JSON name: `inRangeAsc`.
+    pub in_range_asc: bool,
+    /// Protobuf JSON name: `inRangeNullsFirst`.
+    pub in_range_nulls_first: bool,
+    /// Protobuf JSON name: `winref`.
+    pub winref: u32,
+    /// Protobuf JSON name: `copiedOrder`.
+    pub copied_order: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RowMarkClause {
+    /// Protobuf JSON name: `rti`.
+    pub rti: u32,
+    /// Protobuf JSON name: `strength`.
+    pub strength: i32,
+    /// Protobuf JSON name: `waitPolicy`.
+    pub wait_policy: i32,
+    /// Protobuf JSON name: `pushedDown`.
+    pub pushed_down: bool,
+}
+
+impl RowMarkClause {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn strength(&self) -> LockClauseStrength {
+        LockClauseStrength::try_from(self.strength).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_strength(&mut self, value: LockClauseStrength) {
+        self.strength = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn wait_policy(&self) -> LockWaitPolicy {
+        LockWaitPolicy::try_from(self.wait_policy).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_wait_policy(&mut self, value: LockWaitPolicy) {
+        self.wait_policy = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct WithClause {
+    /// Protobuf JSON name: `ctes`.
+    pub ctes: Vec<Node>,
+    /// Protobuf JSON name: `recursive`.
+    pub recursive: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct InferClause {
+    /// Protobuf JSON name: `indexElems`.
+    pub index_elems: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `conname`.
+    pub conname: ::std::string::String,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct OnConflictClause {
+    /// Protobuf JSON name: `action`.
+    pub action: i32,
+    /// Protobuf JSON name: `infer`.
+    pub infer: Option<Box<InferClause>>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl OnConflictClause {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn action(&self) -> OnConflictAction {
+        OnConflictAction::try_from(self.action).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_action(&mut self, value: OnConflictAction) {
+        self.action = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CteSearchClause {
+    /// Protobuf JSON name: `search_col_list`.
+    pub search_col_list: Vec<Node>,
+    /// Protobuf JSON name: `search_breadth_first`.
+    pub search_breadth_first: bool,
+    /// Protobuf JSON name: `search_seq_column`.
+    pub search_seq_column: ::std::string::String,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CteCycleClause {
+    /// Protobuf JSON name: `cycle_col_list`.
+    pub cycle_col_list: Vec<Node>,
+    /// Protobuf JSON name: `cycle_mark_column`.
+    pub cycle_mark_column: ::std::string::String,
+    /// Protobuf JSON name: `cycle_mark_value`.
+    pub cycle_mark_value: Option<Box<Node>>,
+    /// Protobuf JSON name: `cycle_mark_default`.
+    pub cycle_mark_default: Option<Box<Node>>,
+    /// Protobuf JSON name: `cycle_path_column`.
+    pub cycle_path_column: ::std::string::String,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+    /// Protobuf JSON name: `cycle_mark_type`.
+    pub cycle_mark_type: u32,
+    /// Protobuf JSON name: `cycle_mark_typmod`.
+    pub cycle_mark_typmod: i32,
+    /// Protobuf JSON name: `cycle_mark_collation`.
+    pub cycle_mark_collation: u32,
+    /// Protobuf JSON name: `cycle_mark_neop`.
+    pub cycle_mark_neop: u32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CommonTableExpr {
+    /// Protobuf JSON name: `ctename`.
+    pub ctename: ::std::string::String,
+    /// Protobuf JSON name: `aliascolnames`.
+    pub aliascolnames: Vec<Node>,
+    /// Protobuf JSON name: `ctematerialized`.
+    pub ctematerialized: i32,
+    /// Protobuf JSON name: `ctequery`.
+    pub ctequery: Option<Box<Node>>,
+    /// Protobuf JSON name: `search_clause`.
+    pub search_clause: Option<CteSearchClause>,
+    /// Protobuf JSON name: `cycle_clause`.
+    pub cycle_clause: Option<Box<CteCycleClause>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+    /// Protobuf JSON name: `cterecursive`.
+    pub cterecursive: bool,
+    /// Protobuf JSON name: `cterefcount`.
+    pub cterefcount: i32,
+    /// Protobuf JSON name: `ctecolnames`.
+    pub ctecolnames: Vec<Node>,
+    /// Protobuf JSON name: `ctecoltypes`.
+    pub ctecoltypes: Vec<Node>,
+    /// Protobuf JSON name: `ctecoltypmods`.
+    pub ctecoltypmods: Vec<Node>,
+    /// Protobuf JSON name: `ctecolcollations`.
+    pub ctecolcollations: Vec<Node>,
+}
+
+impl CommonTableExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn ctematerialized(&self) -> CteMaterialize {
+        CteMaterialize::try_from(self.ctematerialized).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_ctematerialized(&mut self, value: CteMaterialize) {
+        self.ctematerialized = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MergeWhenClause {
+    /// Protobuf JSON name: `matchKind`.
+    pub match_kind: i32,
+    /// Protobuf JSON name: `commandType`.
+    pub command_type: i32,
+    /// Protobuf JSON name: `override`.
+    pub r#override: i32,
+    /// Protobuf JSON name: `condition`.
+    pub condition: Option<Box<Node>>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `values`.
+    pub values: Vec<Node>,
+}
+
+impl MergeWhenClause {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn match_kind(&self) -> MergeMatchKind {
+        MergeMatchKind::try_from(self.match_kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_match_kind(&mut self, value: MergeMatchKind) {
+        self.match_kind = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn command_type(&self) -> CmdType {
+        CmdType::try_from(self.command_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_command_type(&mut self, value: CmdType) {
+        self.command_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn r#override(&self) -> OverridingKind {
+        OverridingKind::try_from(self.r#override).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_override(&mut self, value: OverridingKind) {
+        self.r#override = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TriggerTransition {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `isNew`.
+    pub is_new: bool,
+    /// Protobuf JSON name: `isTable`.
+    pub is_table: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonOutput {
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `returning`.
+    pub returning: Option<JsonReturning>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonArgument {
+    /// Protobuf JSON name: `val`.
+    pub val: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonFuncExpr {
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `column_name`.
+    pub column_name: ::std::string::String,
+    /// Protobuf JSON name: `context_item`.
+    pub context_item: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `pathspec`.
+    pub pathspec: Option<Box<Node>>,
+    /// Protobuf JSON name: `passing`.
+    pub passing: Vec<Node>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `on_empty`.
+    pub on_empty: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `on_error`.
+    pub on_error: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `wrapper`.
+    pub wrapper: i32,
+    /// Protobuf JSON name: `quotes`.
+    pub quotes: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonFuncExpr {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> JsonExprOp {
+        JsonExprOp::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: JsonExprOp) {
+        self.op = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn wrapper(&self) -> JsonWrapper {
+        JsonWrapper::try_from(self.wrapper).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_wrapper(&mut self, value: JsonWrapper) {
+        self.wrapper = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn quotes(&self) -> JsonQuotes {
+        JsonQuotes::try_from(self.quotes).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_quotes(&mut self, value: JsonQuotes) {
+        self.quotes = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTablePathSpec {
+    /// Protobuf JSON name: `string`.
+    pub string: Option<Box<Node>>,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `name_location`.
+    pub name_location: i32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTable {
+    /// Protobuf JSON name: `context_item`.
+    pub context_item: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `pathspec`.
+    pub pathspec: Option<Box<JsonTablePathSpec>>,
+    /// Protobuf JSON name: `passing`.
+    pub passing: Vec<Node>,
+    /// Protobuf JSON name: `columns`.
+    pub columns: Vec<Node>,
+    /// Protobuf JSON name: `on_error`.
+    pub on_error: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `alias`.
+    pub alias: Option<Alias>,
+    /// Protobuf JSON name: `lateral`.
+    pub lateral: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonTableColumn {
+    /// Protobuf JSON name: `coltype`.
+    pub coltype: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `pathspec`.
+    pub pathspec: Option<Box<JsonTablePathSpec>>,
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+    /// Protobuf JSON name: `wrapper`.
+    pub wrapper: i32,
+    /// Protobuf JSON name: `quotes`.
+    pub quotes: i32,
+    /// Protobuf JSON name: `columns`.
+    pub columns: Vec<Node>,
+    /// Protobuf JSON name: `on_empty`.
+    pub on_empty: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `on_error`.
+    pub on_error: Option<Box<JsonBehavior>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl JsonTableColumn {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn coltype(&self) -> JsonTableColumnType {
+        JsonTableColumnType::try_from(self.coltype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_coltype(&mut self, value: JsonTableColumnType) {
+        self.coltype = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn wrapper(&self) -> JsonWrapper {
+        JsonWrapper::try_from(self.wrapper).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_wrapper(&mut self, value: JsonWrapper) {
+        self.wrapper = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn quotes(&self) -> JsonQuotes {
+        JsonQuotes::try_from(self.quotes).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_quotes(&mut self, value: JsonQuotes) {
+        self.quotes = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonKeyValue {
+    /// Protobuf JSON name: `key`.
+    pub key: Option<Box<Node>>,
+    /// Protobuf JSON name: `value`.
+    pub value: Option<Box<JsonValueExpr>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonParseExpr {
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `unique_keys`.
+    pub unique_keys: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonScalarExpr {
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonSerializeExpr {
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonObjectConstructor {
+    /// Protobuf JSON name: `exprs`.
+    pub exprs: Vec<Node>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+    /// Protobuf JSON name: `unique`.
+    pub unique: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonArrayConstructor {
+    /// Protobuf JSON name: `exprs`.
+    pub exprs: Vec<Node>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonArrayQueryConstructor {
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `format`.
+    pub format: Option<JsonFormat>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonAggConstructor {
+    /// Protobuf JSON name: `output`.
+    pub output: Option<JsonOutput>,
+    /// Protobuf JSON name: `agg_filter`.
+    pub agg_filter: Option<Box<Node>>,
+    /// Protobuf JSON name: `agg_order`.
+    pub agg_order: Vec<Node>,
+    /// Protobuf JSON name: `over`.
+    pub over: Option<Box<WindowDef>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonObjectAgg {
+    /// Protobuf JSON name: `constructor`.
+    pub constructor: Option<Box<JsonAggConstructor>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<JsonKeyValue>>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+    /// Protobuf JSON name: `unique`.
+    pub unique: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct JsonArrayAgg {
+    /// Protobuf JSON name: `constructor`.
+    pub constructor: Option<Box<JsonAggConstructor>>,
+    /// Protobuf JSON name: `arg`.
+    pub arg: Option<Box<JsonValueExpr>>,
+    /// Protobuf JSON name: `absent_on_null`.
+    pub absent_on_null: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RawStmt {
+    /// Protobuf JSON name: `stmt`.
+    pub stmt: Option<Box<Node>>,
+    /// Protobuf JSON name: `stmt_location`.
+    pub stmt_location: i32,
+    /// Protobuf JSON name: `stmt_len`.
+    pub stmt_len: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct InsertStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `cols`.
+    pub cols: Vec<Node>,
+    /// Protobuf JSON name: `selectStmt`.
+    pub select_stmt: Option<Box<Node>>,
+    /// Protobuf JSON name: `onConflictClause`.
+    pub on_conflict_clause: Option<Box<OnConflictClause>>,
+    /// Protobuf JSON name: `returningList`.
+    pub returning_list: Vec<Node>,
+    /// Protobuf JSON name: `withClause`.
+    pub with_clause: Option<WithClause>,
+    /// Protobuf JSON name: `override`.
+    pub r#override: i32,
+}
+
+impl InsertStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn r#override(&self) -> OverridingKind {
+        OverridingKind::try_from(self.r#override).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_override(&mut self, value: OverridingKind) {
+        self.r#override = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DeleteStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `usingClause`.
+    pub using_clause: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `returningList`.
+    pub returning_list: Vec<Node>,
+    /// Protobuf JSON name: `withClause`.
+    pub with_clause: Option<WithClause>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct UpdateStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `fromClause`.
+    pub from_clause: Vec<Node>,
+    /// Protobuf JSON name: `returningList`.
+    pub returning_list: Vec<Node>,
+    /// Protobuf JSON name: `withClause`.
+    pub with_clause: Option<WithClause>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MergeStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `sourceRelation`.
+    pub source_relation: Option<Box<Node>>,
+    /// Protobuf JSON name: `joinCondition`.
+    pub join_condition: Option<Box<Node>>,
+    /// Protobuf JSON name: `mergeWhenClauses`.
+    pub merge_when_clauses: Vec<Node>,
+    /// Protobuf JSON name: `returningList`.
+    pub returning_list: Vec<Node>,
+    /// Protobuf JSON name: `withClause`.
+    pub with_clause: Option<WithClause>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SelectStmt {
+    /// Protobuf JSON name: `distinctClause`.
+    pub distinct_clause: Vec<Node>,
+    /// Protobuf JSON name: `intoClause`.
+    pub into_clause: Option<Box<IntoClause>>,
+    /// Protobuf JSON name: `targetList`.
+    pub target_list: Vec<Node>,
+    /// Protobuf JSON name: `fromClause`.
+    pub from_clause: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `groupClause`.
+    pub group_clause: Vec<Node>,
+    /// Protobuf JSON name: `groupDistinct`.
+    pub group_distinct: bool,
+    /// Protobuf JSON name: `havingClause`.
+    pub having_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `windowClause`.
+    pub window_clause: Vec<Node>,
+    /// Protobuf JSON name: `valuesLists`.
+    pub values_lists: Vec<Node>,
+    /// Protobuf JSON name: `sortClause`.
+    pub sort_clause: Vec<Node>,
+    /// Protobuf JSON name: `limitOffset`.
+    pub limit_offset: Option<Box<Node>>,
+    /// Protobuf JSON name: `limitCount`.
+    pub limit_count: Option<Box<Node>>,
+    /// Protobuf JSON name: `limitOption`.
+    pub limit_option: i32,
+    /// Protobuf JSON name: `lockingClause`.
+    pub locking_clause: Vec<Node>,
+    /// Protobuf JSON name: `withClause`.
+    pub with_clause: Option<WithClause>,
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `all`.
+    pub all: bool,
+    /// Protobuf JSON name: `larg`.
+    pub larg: Option<Box<SelectStmt>>,
+    /// Protobuf JSON name: `rarg`.
+    pub rarg: Option<Box<SelectStmt>>,
+}
+
+impl SelectStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn limit_option(&self) -> LimitOption {
+        LimitOption::try_from(self.limit_option).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_limit_option(&mut self, value: LimitOption) {
+        self.limit_option = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> SetOperation {
+        SetOperation::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: SetOperation) {
+        self.op = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SetOperationStmt {
+    /// Protobuf JSON name: `op`.
+    pub op: i32,
+    /// Protobuf JSON name: `all`.
+    pub all: bool,
+    /// Protobuf JSON name: `larg`.
+    pub larg: Option<Box<Node>>,
+    /// Protobuf JSON name: `rarg`.
+    pub rarg: Option<Box<Node>>,
+    /// Protobuf JSON name: `colTypes`.
+    pub col_types: Vec<Node>,
+    /// Protobuf JSON name: `colTypmods`.
+    pub col_typmods: Vec<Node>,
+    /// Protobuf JSON name: `colCollations`.
+    pub col_collations: Vec<Node>,
+    /// Protobuf JSON name: `groupClauses`.
+    pub group_clauses: Vec<Node>,
+}
+
+impl SetOperationStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn op(&self) -> SetOperation {
+        SetOperation::try_from(self.op).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_op(&mut self, value: SetOperation) {
+        self.op = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ReturnStmt {
+    /// Protobuf JSON name: `returnval`.
+    pub returnval: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PlAssignStmt {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `indirection`.
+    pub indirection: Vec<Node>,
+    /// Protobuf JSON name: `nnames`.
+    pub nnames: i32,
+    /// Protobuf JSON name: `val`.
+    pub val: Option<Box<SelectStmt>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateSchemaStmt {
+    /// Protobuf JSON name: `schemaname`.
+    pub schemaname: ::std::string::String,
+    /// Protobuf JSON name: `authrole`.
+    pub authrole: Option<RoleSpec>,
+    /// Protobuf JSON name: `schemaElts`.
+    pub schema_elts: Vec<Node>,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTableStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `cmds`.
+    pub cmds: Vec<Node>,
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+impl AlterTableStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ReplicaIdentityStmt {
+    /// Protobuf JSON name: `identity_type`.
+    pub identity_type: ::std::string::String,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTableCmd {
+    /// Protobuf JSON name: `subtype`.
+    pub subtype: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `num`.
+    pub num: i32,
+    /// Protobuf JSON name: `newowner`.
+    pub newowner: Option<RoleSpec>,
+    /// Protobuf JSON name: `def`.
+    pub def: Option<Box<Node>>,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+    /// Protobuf JSON name: `recurse`.
+    pub recurse: bool,
+}
+
+impl AlterTableCmd {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn subtype(&self) -> AlterTableType {
+        AlterTableType::try_from(self.subtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_subtype(&mut self, value: AlterTableType) {
+        self.subtype = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterCollationStmt {
+    /// Protobuf JSON name: `collname`.
+    pub collname: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterDomainStmt {
+    /// Protobuf JSON name: `subtype`.
+    pub subtype: ::std::string::String,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Vec<Node>,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `def`.
+    pub def: Option<Box<Node>>,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+impl AlterDomainStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GrantStmt {
+    /// Protobuf JSON name: `is_grant`.
+    pub is_grant: bool,
+    /// Protobuf JSON name: `targtype`.
+    pub targtype: i32,
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `objects`.
+    pub objects: Vec<Node>,
+    /// Protobuf JSON name: `privileges`.
+    pub privileges: Vec<Node>,
+    /// Protobuf JSON name: `grantees`.
+    pub grantees: Vec<Node>,
+    /// Protobuf JSON name: `grant_option`.
+    pub grant_option: bool,
+    /// Protobuf JSON name: `grantor`.
+    pub grantor: Option<RoleSpec>,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+}
+
+impl GrantStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn targtype(&self) -> GrantTargetType {
+        GrantTargetType::try_from(self.targtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_targtype(&mut self, value: GrantTargetType) {
+        self.targtype = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ObjectWithArgs {
+    /// Protobuf JSON name: `objname`.
+    pub objname: Vec<Node>,
+    /// Protobuf JSON name: `objargs`.
+    pub objargs: Vec<Node>,
+    /// Protobuf JSON name: `objfuncargs`.
+    pub objfuncargs: Vec<Node>,
+    /// Protobuf JSON name: `args_unspecified`.
+    pub args_unspecified: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AccessPriv {
+    /// Protobuf JSON name: `priv_name`.
+    pub priv_name: ::std::string::String,
+    /// Protobuf JSON name: `cols`.
+    pub cols: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GrantRoleStmt {
+    /// Protobuf JSON name: `granted_roles`.
+    pub granted_roles: Vec<Node>,
+    /// Protobuf JSON name: `grantee_roles`.
+    pub grantee_roles: Vec<Node>,
+    /// Protobuf JSON name: `is_grant`.
+    pub is_grant: bool,
+    /// Protobuf JSON name: `opt`.
+    pub opt: Vec<Node>,
+    /// Protobuf JSON name: `grantor`.
+    pub grantor: Option<RoleSpec>,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+}
+
+impl GrantRoleStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterDefaultPrivilegesStmt {
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `action`.
+    pub action: Option<GrantStmt>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CopyStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+    /// Protobuf JSON name: `attlist`.
+    pub attlist: Vec<Node>,
+    /// Protobuf JSON name: `is_from`.
+    pub is_from: bool,
+    /// Protobuf JSON name: `is_program`.
+    pub is_program: bool,
+    /// Protobuf JSON name: `filename`.
+    pub filename: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct VariableSetStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `is_local`.
+    pub is_local: bool,
+}
+
+impl VariableSetStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> VariableSetKind {
+        VariableSetKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: VariableSetKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct VariableShowStmt {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `tableElts`.
+    pub table_elts: Vec<Node>,
+    /// Protobuf JSON name: `inhRelations`.
+    pub inh_relations: Vec<Node>,
+    /// Protobuf JSON name: `partbound`.
+    pub partbound: Option<PartitionBoundSpec>,
+    /// Protobuf JSON name: `partspec`.
+    pub partspec: Option<PartitionSpec>,
+    /// Protobuf JSON name: `ofTypename`.
+    pub of_typename: Option<TypeName>,
+    /// Protobuf JSON name: `constraints`.
+    pub constraints: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `oncommit`.
+    pub oncommit: i32,
+    /// Protobuf JSON name: `tablespacename`.
+    pub tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `accessMethod`.
+    pub access_method: ::std::string::String,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+}
+
+impl CreateStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn oncommit(&self) -> OnCommitAction {
+        OnCommitAction::try_from(self.oncommit).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_oncommit(&mut self, value: OnCommitAction) {
+        self.oncommit = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Constraint {
+    /// Protobuf JSON name: `contype`.
+    pub contype: i32,
+    /// Protobuf JSON name: `conname`.
+    pub conname: ::std::string::String,
+    /// Protobuf JSON name: `deferrable`.
+    pub deferrable: bool,
+    /// Protobuf JSON name: `initdeferred`.
+    pub initdeferred: bool,
+    /// Protobuf JSON name: `skip_validation`.
+    pub skip_validation: bool,
+    /// Protobuf JSON name: `initially_valid`.
+    pub initially_valid: bool,
+    /// Protobuf JSON name: `is_no_inherit`.
+    pub is_no_inherit: bool,
+    /// Protobuf JSON name: `raw_expr`.
+    pub raw_expr: Option<Box<Node>>,
+    /// Protobuf JSON name: `cooked_expr`.
+    pub cooked_expr: ::std::string::String,
+    /// Protobuf JSON name: `generated_when`.
+    pub generated_when: ::std::string::String,
+    /// Protobuf JSON name: `inhcount`.
+    pub inhcount: i32,
+    /// Protobuf JSON name: `nulls_not_distinct`.
+    pub nulls_not_distinct: bool,
+    /// Protobuf JSON name: `keys`.
+    pub keys: Vec<Node>,
+    /// Protobuf JSON name: `including`.
+    pub including: Vec<Node>,
+    /// Protobuf JSON name: `exclusions`.
+    pub exclusions: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `indexname`.
+    pub indexname: ::std::string::String,
+    /// Protobuf JSON name: `indexspace`.
+    pub indexspace: ::std::string::String,
+    /// Protobuf JSON name: `reset_default_tblspc`.
+    pub reset_default_tblspc: bool,
+    /// Protobuf JSON name: `access_method`.
+    pub access_method: ::std::string::String,
+    /// Protobuf JSON name: `where_clause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `pktable`.
+    pub pktable: Option<RangeVar>,
+    /// Protobuf JSON name: `fk_attrs`.
+    pub fk_attrs: Vec<Node>,
+    /// Protobuf JSON name: `pk_attrs`.
+    pub pk_attrs: Vec<Node>,
+    /// Protobuf JSON name: `fk_matchtype`.
+    pub fk_matchtype: ::std::string::String,
+    /// Protobuf JSON name: `fk_upd_action`.
+    pub fk_upd_action: ::std::string::String,
+    /// Protobuf JSON name: `fk_del_action`.
+    pub fk_del_action: ::std::string::String,
+    /// Protobuf JSON name: `fk_del_set_cols`.
+    pub fk_del_set_cols: Vec<Node>,
+    /// Protobuf JSON name: `old_conpfeqop`.
+    pub old_conpfeqop: Vec<Node>,
+    /// Protobuf JSON name: `old_pktable_oid`.
+    pub old_pktable_oid: u32,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl Constraint {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn contype(&self) -> ConstrType {
+        ConstrType::try_from(self.contype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_contype(&mut self, value: ConstrType) {
+        self.contype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateTableSpaceStmt {
+    /// Protobuf JSON name: `tablespacename`.
+    pub tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `owner`.
+    pub owner: Option<RoleSpec>,
+    /// Protobuf JSON name: `location`.
+    pub location: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropTableSpaceStmt {
+    /// Protobuf JSON name: `tablespacename`.
+    pub tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTableSpaceOptionsStmt {
+    /// Protobuf JSON name: `tablespacename`.
+    pub tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `isReset`.
+    pub is_reset: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTableMoveAllStmt {
+    /// Protobuf JSON name: `orig_tablespacename`.
+    pub orig_tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `new_tablespacename`.
+    pub new_tablespacename: ::std::string::String,
+    /// Protobuf JSON name: `nowait`.
+    pub nowait: bool,
+}
+
+impl AlterTableMoveAllStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateExtensionStmt {
+    /// Protobuf JSON name: `extname`.
+    pub extname: ::std::string::String,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterExtensionStmt {
+    /// Protobuf JSON name: `extname`.
+    pub extname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterExtensionContentsStmt {
+    /// Protobuf JSON name: `extname`.
+    pub extname: ::std::string::String,
+    /// Protobuf JSON name: `action`.
+    pub action: i32,
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+}
+
+impl AlterExtensionContentsStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateFdwStmt {
+    /// Protobuf JSON name: `fdwname`.
+    pub fdwname: ::std::string::String,
+    /// Protobuf JSON name: `func_options`.
+    pub func_options: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterFdwStmt {
+    /// Protobuf JSON name: `fdwname`.
+    pub fdwname: ::std::string::String,
+    /// Protobuf JSON name: `func_options`.
+    pub func_options: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateForeignServerStmt {
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `servertype`.
+    pub servertype: ::std::string::String,
+    /// Protobuf JSON name: `version`.
+    pub version: ::std::string::String,
+    /// Protobuf JSON name: `fdwname`.
+    pub fdwname: ::std::string::String,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterForeignServerStmt {
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `version`.
+    pub version: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `has_version`.
+    pub has_version: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateForeignTableStmt {
+    /// Protobuf JSON name: `base`.
+    pub base_stmt: Option<CreateStmt>,
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateUserMappingStmt {
+    /// Protobuf JSON name: `user`.
+    pub user: Option<RoleSpec>,
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterUserMappingStmt {
+    /// Protobuf JSON name: `user`.
+    pub user: Option<RoleSpec>,
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropUserMappingStmt {
+    /// Protobuf JSON name: `user`.
+    pub user: Option<RoleSpec>,
+    /// Protobuf JSON name: `servername`.
+    pub servername: ::std::string::String,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ImportForeignSchemaStmt {
+    /// Protobuf JSON name: `server_name`.
+    pub server_name: ::std::string::String,
+    /// Protobuf JSON name: `remote_schema`.
+    pub remote_schema: ::std::string::String,
+    /// Protobuf JSON name: `local_schema`.
+    pub local_schema: ::std::string::String,
+    /// Protobuf JSON name: `list_type`.
+    pub list_type: i32,
+    /// Protobuf JSON name: `table_list`.
+    pub table_list: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+impl ImportForeignSchemaStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn list_type(&self) -> ImportForeignSchemaType {
+        ImportForeignSchemaType::try_from(self.list_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_list_type(&mut self, value: ImportForeignSchemaType) {
+        self.list_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreatePolicyStmt {
+    /// Protobuf JSON name: `policy_name`.
+    pub policy_name: ::std::string::String,
+    /// Protobuf JSON name: `table`.
+    pub table: Option<RangeVar>,
+    /// Protobuf JSON name: `cmd_name`.
+    pub cmd_name: ::std::string::String,
+    /// Protobuf JSON name: `permissive`.
+    pub permissive: bool,
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `qual`.
+    pub qual: Option<Box<Node>>,
+    /// Protobuf JSON name: `with_check`.
+    pub with_check: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterPolicyStmt {
+    /// Protobuf JSON name: `policy_name`.
+    pub policy_name: ::std::string::String,
+    /// Protobuf JSON name: `table`.
+    pub table: Option<RangeVar>,
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `qual`.
+    pub qual: Option<Box<Node>>,
+    /// Protobuf JSON name: `with_check`.
+    pub with_check: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateAmStmt {
+    /// Protobuf JSON name: `amname`.
+    pub amname: ::std::string::String,
+    /// Protobuf JSON name: `handler_name`.
+    pub handler_name: Vec<Node>,
+    /// Protobuf JSON name: `amtype`.
+    pub amtype: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateTrigStmt {
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `isconstraint`.
+    pub isconstraint: bool,
+    /// Protobuf JSON name: `trigname`.
+    pub trigname: ::std::string::String,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `funcname`.
+    pub funcname: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `row`.
+    pub row: bool,
+    /// Protobuf JSON name: `timing`.
+    pub timing: i32,
+    /// Protobuf JSON name: `events`.
+    pub events: i32,
+    /// Protobuf JSON name: `columns`.
+    pub columns: Vec<Node>,
+    /// Protobuf JSON name: `whenClause`.
+    pub when_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `transitionRels`.
+    pub transition_rels: Vec<Node>,
+    /// Protobuf JSON name: `deferrable`.
+    pub deferrable: bool,
+    /// Protobuf JSON name: `initdeferred`.
+    pub initdeferred: bool,
+    /// Protobuf JSON name: `constrrel`.
+    pub constrrel: Option<RangeVar>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateEventTrigStmt {
+    /// Protobuf JSON name: `trigname`.
+    pub trigname: ::std::string::String,
+    /// Protobuf JSON name: `eventname`.
+    pub eventname: ::std::string::String,
+    /// Protobuf JSON name: `whenclause`.
+    pub whenclause: Vec<Node>,
+    /// Protobuf JSON name: `funcname`.
+    pub funcname: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterEventTrigStmt {
+    /// Protobuf JSON name: `trigname`.
+    pub trigname: ::std::string::String,
+    /// Protobuf JSON name: `tgenabled`.
+    pub tgenabled: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreatePLangStmt {
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `plname`.
+    pub plname: ::std::string::String,
+    /// Protobuf JSON name: `plhandler`.
+    pub plhandler: Vec<Node>,
+    /// Protobuf JSON name: `plinline`.
+    pub plinline: Vec<Node>,
+    /// Protobuf JSON name: `plvalidator`.
+    pub plvalidator: Vec<Node>,
+    /// Protobuf JSON name: `pltrusted`.
+    pub pltrusted: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateRoleStmt {
+    /// Protobuf JSON name: `stmt_type`.
+    pub stmt_type: i32,
+    /// Protobuf JSON name: `role`.
+    pub role: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+impl CreateRoleStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn stmt_type(&self) -> RoleStmtType {
+        RoleStmtType::try_from(self.stmt_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_stmt_type(&mut self, value: RoleStmtType) {
+        self.stmt_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterRoleStmt {
+    /// Protobuf JSON name: `role`.
+    pub role: Option<RoleSpec>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `action`.
+    pub action: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterRoleSetStmt {
+    /// Protobuf JSON name: `role`.
+    pub role: Option<RoleSpec>,
+    /// Protobuf JSON name: `database`.
+    pub database: ::std::string::String,
+    /// Protobuf JSON name: `setstmt`.
+    pub setstmt: Option<VariableSetStmt>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropRoleStmt {
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateSeqStmt {
+    /// Protobuf JSON name: `sequence`.
+    pub sequence: Option<RangeVar>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `ownerId`.
+    pub owner_id: u32,
+    /// Protobuf JSON name: `for_identity`.
+    pub for_identity: bool,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterSeqStmt {
+    /// Protobuf JSON name: `sequence`.
+    pub sequence: Option<RangeVar>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `for_identity`.
+    pub for_identity: bool,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DefineStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `oldstyle`.
+    pub oldstyle: bool,
+    /// Protobuf JSON name: `defnames`.
+    pub defnames: Vec<Node>,
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+    /// Protobuf JSON name: `definition`.
+    pub definition: Vec<Node>,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+}
+
+impl DefineStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> ObjectType {
+        ObjectType::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: ObjectType) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateDomainStmt {
+    /// Protobuf JSON name: `domainname`.
+    pub domainname: Vec<Node>,
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `collClause`.
+    pub coll_clause: Option<Box<CollateClause>>,
+    /// Protobuf JSON name: `constraints`.
+    pub constraints: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateOpClassStmt {
+    /// Protobuf JSON name: `opclassname`.
+    pub opclassname: Vec<Node>,
+    /// Protobuf JSON name: `opfamilyname`.
+    pub opfamilyname: Vec<Node>,
+    /// Protobuf JSON name: `amname`.
+    pub amname: ::std::string::String,
+    /// Protobuf JSON name: `datatype`.
+    pub datatype: Option<TypeName>,
+    /// Protobuf JSON name: `items`.
+    pub items: Vec<Node>,
+    /// Protobuf JSON name: `isDefault`.
+    pub is_default: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateOpClassItem {
+    /// Protobuf JSON name: `itemtype`.
+    pub itemtype: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: Option<ObjectWithArgs>,
+    /// Protobuf JSON name: `number`.
+    pub number: i32,
+    /// Protobuf JSON name: `order_family`.
+    pub order_family: Vec<Node>,
+    /// Protobuf JSON name: `class_args`.
+    pub class_args: Vec<Node>,
+    /// Protobuf JSON name: `storedtype`.
+    pub storedtype: Option<TypeName>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateOpFamilyStmt {
+    /// Protobuf JSON name: `opfamilyname`.
+    pub opfamilyname: Vec<Node>,
+    /// Protobuf JSON name: `amname`.
+    pub amname: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterOpFamilyStmt {
+    /// Protobuf JSON name: `opfamilyname`.
+    pub opfamilyname: Vec<Node>,
+    /// Protobuf JSON name: `amname`.
+    pub amname: ::std::string::String,
+    /// Protobuf JSON name: `isDrop`.
+    pub is_drop: bool,
+    /// Protobuf JSON name: `items`.
+    pub items: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropStmt {
+    /// Protobuf JSON name: `objects`.
+    pub objects: Vec<Node>,
+    /// Protobuf JSON name: `removeType`.
+    pub remove_type: i32,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+    /// Protobuf JSON name: `concurrent`.
+    pub concurrent: bool,
+}
+
+impl DropStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn remove_type(&self) -> ObjectType {
+        ObjectType::try_from(self.remove_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_remove_type(&mut self, value: ObjectType) {
+        self.remove_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TruncateStmt {
+    /// Protobuf JSON name: `relations`.
+    pub relations: Vec<Node>,
+    /// Protobuf JSON name: `restart_seqs`.
+    pub restart_seqs: bool,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+}
+
+impl TruncateStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CommentStmt {
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `comment`.
+    pub comment: ::std::string::String,
+}
+
+impl CommentStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SecLabelStmt {
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `provider`.
+    pub provider: ::std::string::String,
+    /// Protobuf JSON name: `label`.
+    pub label: ::std::string::String,
+}
+
+impl SecLabelStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DeclareCursorStmt {
+    /// Protobuf JSON name: `portalname`.
+    pub portalname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: i32,
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ClosePortalStmt {
+    /// Protobuf JSON name: `portalname`.
+    pub portalname: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FetchStmt {
+    /// Protobuf JSON name: `direction`.
+    pub direction: i32,
+    /// Protobuf JSON name: `howMany`.
+    pub how_many: i64,
+    /// Protobuf JSON name: `portalname`.
+    pub portalname: ::std::string::String,
+    /// Protobuf JSON name: `ismove`.
+    pub ismove: bool,
+}
+
+impl FetchStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn direction(&self) -> FetchDirection {
+        FetchDirection::try_from(self.direction).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_direction(&mut self, value: FetchDirection) {
+        self.direction = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct IndexStmt {
+    /// Protobuf JSON name: `idxname`.
+    pub idxname: ::std::string::String,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `accessMethod`.
+    pub access_method: ::std::string::String,
+    /// Protobuf JSON name: `tableSpace`.
+    pub table_space: ::std::string::String,
+    /// Protobuf JSON name: `indexParams`.
+    pub index_params: Vec<Node>,
+    /// Protobuf JSON name: `indexIncludingParams`.
+    pub index_including_params: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `excludeOpNames`.
+    pub exclude_op_names: Vec<Node>,
+    /// Protobuf JSON name: `idxcomment`.
+    pub idxcomment: ::std::string::String,
+    /// Protobuf JSON name: `indexOid`.
+    pub index_oid: u32,
+    /// Protobuf JSON name: `oldNumber`.
+    pub old_number: u32,
+    /// Protobuf JSON name: `oldCreateSubid`.
+    pub old_create_subid: u32,
+    /// Protobuf JSON name: `oldFirstRelfilelocatorSubid`.
+    pub old_first_relfilelocator_subid: u32,
+    /// Protobuf JSON name: `unique`.
+    pub unique: bool,
+    /// Protobuf JSON name: `nulls_not_distinct`.
+    pub nulls_not_distinct: bool,
+    /// Protobuf JSON name: `primary`.
+    pub primary: bool,
+    /// Protobuf JSON name: `isconstraint`.
+    pub isconstraint: bool,
+    /// Protobuf JSON name: `deferrable`.
+    pub deferrable: bool,
+    /// Protobuf JSON name: `initdeferred`.
+    pub initdeferred: bool,
+    /// Protobuf JSON name: `transformed`.
+    pub transformed: bool,
+    /// Protobuf JSON name: `concurrent`.
+    pub concurrent: bool,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+    /// Protobuf JSON name: `reset_default_tblspc`.
+    pub reset_default_tblspc: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateStatsStmt {
+    /// Protobuf JSON name: `defnames`.
+    pub defnames: Vec<Node>,
+    /// Protobuf JSON name: `stat_types`.
+    pub stat_types: Vec<Node>,
+    /// Protobuf JSON name: `exprs`.
+    pub exprs: Vec<Node>,
+    /// Protobuf JSON name: `relations`.
+    pub relations: Vec<Node>,
+    /// Protobuf JSON name: `stxcomment`.
+    pub stxcomment: ::std::string::String,
+    /// Protobuf JSON name: `transformed`.
+    pub transformed: bool,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct StatsElem {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `expr`.
+    pub expr: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterStatsStmt {
+    /// Protobuf JSON name: `defnames`.
+    pub defnames: Vec<Node>,
+    /// Protobuf JSON name: `stxstattarget`.
+    pub stxstattarget: Option<Box<Node>>,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateFunctionStmt {
+    /// Protobuf JSON name: `is_procedure`.
+    pub is_procedure: bool,
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `funcname`.
+    pub funcname: Vec<Node>,
+    /// Protobuf JSON name: `parameters`.
+    pub parameters: Vec<Node>,
+    /// Protobuf JSON name: `returnType`.
+    pub return_type: Option<TypeName>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `sql_body`.
+    pub sql_body: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct FunctionParameter {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `argType`.
+    pub arg_type: Option<TypeName>,
+    /// Protobuf JSON name: `mode`.
+    pub mode: i32,
+    /// Protobuf JSON name: `defexpr`.
+    pub defexpr: Option<Box<Node>>,
+}
+
+impl FunctionParameter {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn mode(&self) -> FunctionParameterMode {
+        FunctionParameterMode::try_from(self.mode).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_mode(&mut self, value: FunctionParameterMode) {
+        self.mode = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterFunctionStmt {
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `func`.
+    pub func: Option<ObjectWithArgs>,
+    /// Protobuf JSON name: `actions`.
+    pub actions: Vec<Node>,
+}
+
+impl AlterFunctionStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DoStmt {
+    /// Protobuf JSON name: `args`.
+    pub args: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct InlineCodeBlock {
+    /// Protobuf JSON name: `source_text`.
+    pub source_text: ::std::string::String,
+    /// Protobuf JSON name: `langOid`.
+    pub lang_oid: u32,
+    /// Protobuf JSON name: `langIsTrusted`.
+    pub lang_is_trusted: bool,
+    /// Protobuf JSON name: `atomic`.
+    pub atomic: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CallStmt {
+    /// Protobuf JSON name: `funccall`.
+    pub funccall: Option<Box<FuncCall>>,
+    /// Protobuf JSON name: `funcexpr`.
+    pub funcexpr: Option<Box<FuncExpr>>,
+    /// Protobuf JSON name: `outargs`.
+    pub outargs: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CallContext {
+    /// Protobuf JSON name: `atomic`.
+    pub atomic: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RenameStmt {
+    /// Protobuf JSON name: `renameType`.
+    pub rename_type: i32,
+    /// Protobuf JSON name: `relationType`.
+    pub relation_type: i32,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `subname`.
+    pub subname: ::std::string::String,
+    /// Protobuf JSON name: `newname`.
+    pub newname: ::std::string::String,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+impl RenameStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn rename_type(&self) -> ObjectType {
+        ObjectType::try_from(self.rename_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_rename_type(&mut self, value: ObjectType) {
+        self.rename_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn relation_type(&self) -> ObjectType {
+        ObjectType::try_from(self.relation_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_relation_type(&mut self, value: ObjectType) {
+        self.relation_type = value as i32;
+    }
+
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterObjectDependsStmt {
+    /// Protobuf JSON name: `objectType`.
+    pub object_type: i32,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `extname`.
+    pub extname: Option<String>,
+    /// Protobuf JSON name: `remove`.
+    pub remove: bool,
+}
+
+impl AlterObjectDependsStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn object_type(&self) -> ObjectType {
+        ObjectType::try_from(self.object_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_object_type(&mut self, value: ObjectType) {
+        self.object_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterObjectSchemaStmt {
+    /// Protobuf JSON name: `objectType`.
+    pub object_type: i32,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `newschema`.
+    pub newschema: ::std::string::String,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+impl AlterObjectSchemaStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn object_type(&self) -> ObjectType {
+        ObjectType::try_from(self.object_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_object_type(&mut self, value: ObjectType) {
+        self.object_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterOwnerStmt {
+    /// Protobuf JSON name: `objectType`.
+    pub object_type: i32,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `object`.
+    pub object: Option<Box<Node>>,
+    /// Protobuf JSON name: `newowner`.
+    pub newowner: Option<RoleSpec>,
+}
+
+impl AlterOwnerStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn object_type(&self) -> ObjectType {
+        ObjectType::try_from(self.object_type).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_object_type(&mut self, value: ObjectType) {
+        self.object_type = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterOperatorStmt {
+    /// Protobuf JSON name: `opername`.
+    pub opername: Option<ObjectWithArgs>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTypeStmt {
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RuleStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `rulename`.
+    pub rulename: ::std::string::String,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `event`.
+    pub event: i32,
+    /// Protobuf JSON name: `instead`.
+    pub instead: bool,
+    /// Protobuf JSON name: `actions`.
+    pub actions: Vec<Node>,
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+}
+
+impl RuleStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn event(&self) -> CmdType {
+        CmdType::try_from(self.event).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_event(&mut self, value: CmdType) {
+        self.event = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NotifyStmt {
+    /// Protobuf JSON name: `conditionname`.
+    pub conditionname: ::std::string::String,
+    /// Protobuf JSON name: `payload`.
+    pub payload: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ListenStmt {
+    /// Protobuf JSON name: `conditionname`.
+    pub conditionname: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct UnlistenStmt {
+    /// Protobuf JSON name: `conditionname`.
+    pub conditionname: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TransactionStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `savepoint_name`.
+    pub savepoint_name: ::std::string::String,
+    /// Protobuf JSON name: `gid`.
+    pub gid: ::std::string::String,
+    /// Protobuf JSON name: `chain`.
+    pub chain: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl TransactionStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> TransactionStmtKind {
+        TransactionStmtKind::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: TransactionStmtKind) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CompositeTypeStmt {
+    /// Protobuf JSON name: `typevar`.
+    pub typevar: Option<RangeVar>,
+    /// Protobuf JSON name: `coldeflist`.
+    pub coldeflist: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateEnumStmt {
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Vec<Node>,
+    /// Protobuf JSON name: `vals`.
+    pub vals: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateRangeStmt {
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Vec<Node>,
+    /// Protobuf JSON name: `params`.
+    pub params: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterEnumStmt {
+    /// Protobuf JSON name: `typeName`.
+    pub type_name: Vec<Node>,
+    /// Protobuf JSON name: `oldVal`.
+    pub old_val: ::std::string::String,
+    /// Protobuf JSON name: `newVal`.
+    pub new_val: ::std::string::String,
+    /// Protobuf JSON name: `newValNeighbor`.
+    pub new_val_neighbor: ::std::string::String,
+    /// Protobuf JSON name: `newValIsAfter`.
+    pub new_val_is_after: bool,
+    /// Protobuf JSON name: `skipIfNewValExists`.
+    pub skip_if_new_val_exists: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ViewStmt {
+    /// Protobuf JSON name: `view`.
+    pub view: Option<RangeVar>,
+    /// Protobuf JSON name: `aliases`.
+    pub aliases: Vec<Node>,
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `withCheckOption`.
+    pub with_check_option: i32,
+}
+
+impl ViewStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn with_check_option(&self) -> ViewCheckOption {
+        ViewCheckOption::try_from(self.with_check_option).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_with_check_option(&mut self, value: ViewCheckOption) {
+        self.with_check_option = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct LoadStmt {
+    /// Protobuf JSON name: `filename`.
+    pub filename: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreatedbStmt {
+    /// Protobuf JSON name: `dbname`.
+    pub dbname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterDatabaseStmt {
+    /// Protobuf JSON name: `dbname`.
+    pub dbname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterDatabaseRefreshCollStmt {
+    /// Protobuf JSON name: `dbname`.
+    pub dbname: ::std::string::String,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterDatabaseSetStmt {
+    /// Protobuf JSON name: `dbname`.
+    pub dbname: ::std::string::String,
+    /// Protobuf JSON name: `setstmt`.
+    pub setstmt: Option<VariableSetStmt>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropdbStmt {
+    /// Protobuf JSON name: `dbname`.
+    pub dbname: ::std::string::String,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterSystemStmt {
+    /// Protobuf JSON name: `setstmt`.
+    pub setstmt: Option<VariableSetStmt>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ClusterStmt {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `indexname`.
+    pub indexname: ::std::string::String,
+    /// Protobuf JSON name: `params`.
+    pub params: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct VacuumStmt {
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `rels`.
+    pub rels: Vec<Node>,
+    /// Protobuf JSON name: `is_vacuumcmd`.
+    pub is_vacuumcmd: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct VacuumRelation {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `oid`.
+    pub oid: u32,
+    /// Protobuf JSON name: `va_cols`.
+    pub va_cols: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ExplainStmt {
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateTableAsStmt {
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+    /// Protobuf JSON name: `into`.
+    pub into: Option<Box<IntoClause>>,
+    /// Protobuf JSON name: `objtype`.
+    pub objtype: i32,
+    /// Protobuf JSON name: `is_select_into`.
+    pub is_select_into: bool,
+    /// Protobuf JSON name: `if_not_exists`.
+    pub if_not_exists: bool,
+}
+
+impl CreateTableAsStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn objtype(&self) -> ObjectType {
+        ObjectType::try_from(self.objtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_objtype(&mut self, value: ObjectType) {
+        self.objtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RefreshMatViewStmt {
+    /// Protobuf JSON name: `concurrent`.
+    pub concurrent: bool,
+    /// Protobuf JSON name: `skipData`.
+    pub skip_data: bool,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CheckPointStmt {}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DiscardStmt {
+    /// Protobuf JSON name: `target`.
+    pub target: i32,
+}
+
+impl DiscardStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn target(&self) -> DiscardMode {
+        DiscardMode::try_from(self.target).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_target(&mut self, value: DiscardMode) {
+        self.target = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct LockStmt {
+    /// Protobuf JSON name: `relations`.
+    pub relations: Vec<Node>,
+    /// Protobuf JSON name: `mode`.
+    pub mode: i32,
+    /// Protobuf JSON name: `nowait`.
+    pub nowait: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ConstraintsSetStmt {
+    /// Protobuf JSON name: `constraints`.
+    pub constraints: Vec<Node>,
+    /// Protobuf JSON name: `deferred`.
+    pub deferred: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ReindexStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `params`.
+    pub params: Vec<Node>,
+}
+
+impl ReindexStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> ReindexObjectType {
+        ReindexObjectType::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: ReindexObjectType) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateConversionStmt {
+    /// Protobuf JSON name: `conversion_name`.
+    pub conversion_name: Vec<Node>,
+    /// Protobuf JSON name: `for_encoding_name`.
+    pub for_encoding_name: ::std::string::String,
+    /// Protobuf JSON name: `to_encoding_name`.
+    pub to_encoding_name: ::std::string::String,
+    /// Protobuf JSON name: `func_name`.
+    pub func_name: Vec<Node>,
+    /// Protobuf JSON name: `def`.
+    pub def: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateCastStmt {
+    /// Protobuf JSON name: `sourcetype`.
+    pub sourcetype: Option<TypeName>,
+    /// Protobuf JSON name: `targettype`.
+    pub targettype: Option<TypeName>,
+    /// Protobuf JSON name: `func`.
+    pub func: Option<ObjectWithArgs>,
+    /// Protobuf JSON name: `context`.
+    pub context: i32,
+    /// Protobuf JSON name: `inout`.
+    pub inout: bool,
+}
+
+impl CreateCastStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn context(&self) -> CoercionContext {
+        CoercionContext::try_from(self.context).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_context(&mut self, value: CoercionContext) {
+        self.context = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateTransformStmt {
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `type_name`.
+    pub type_name: Option<TypeName>,
+    /// Protobuf JSON name: `lang`.
+    pub lang: ::std::string::String,
+    /// Protobuf JSON name: `fromsql`.
+    pub fromsql: Option<ObjectWithArgs>,
+    /// Protobuf JSON name: `tosql`.
+    pub tosql: Option<ObjectWithArgs>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PrepareStmt {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `argtypes`.
+    pub argtypes: Vec<Node>,
+    /// Protobuf JSON name: `query`.
+    pub query: Option<Box<Node>>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ExecuteStmt {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `params`.
+    pub params: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DeallocateStmt {
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `isall`.
+    pub isall: bool,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropOwnedStmt {
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+}
+
+impl DropOwnedStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ReassignOwnedStmt {
+    /// Protobuf JSON name: `roles`.
+    pub roles: Vec<Node>,
+    /// Protobuf JSON name: `newrole`.
+    pub newrole: Option<RoleSpec>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTsDictionaryStmt {
+    /// Protobuf JSON name: `dictname`.
+    pub dictname: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterTsConfigurationStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `cfgname`.
+    pub cfgname: Vec<Node>,
+    /// Protobuf JSON name: `tokentype`.
+    pub tokentype: Vec<Node>,
+    /// Protobuf JSON name: `dicts`.
+    pub dicts: Vec<Node>,
+    /// Protobuf JSON name: `override`.
+    pub r#override: bool,
+    /// Protobuf JSON name: `replace`.
+    pub replace: bool,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+}
+
+impl AlterTsConfigurationStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> AlterTsConfigType {
+        AlterTsConfigType::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: AlterTsConfigType) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PublicationTable {
+    /// Protobuf JSON name: `relation`.
+    pub relation: Option<RangeVar>,
+    /// Protobuf JSON name: `whereClause`.
+    pub where_clause: Option<Box<Node>>,
+    /// Protobuf JSON name: `columns`.
+    pub columns: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct PublicationObjSpec {
+    /// Protobuf JSON name: `pubobjtype`.
+    pub pubobjtype: i32,
+    /// Protobuf JSON name: `name`.
+    pub name: ::std::string::String,
+    /// Protobuf JSON name: `pubtable`.
+    pub pubtable: Option<Box<PublicationTable>>,
+    /// Protobuf JSON name: `location`.
+    pub location: i32,
+}
+
+impl PublicationObjSpec {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn pubobjtype(&self) -> PublicationObjSpecType {
+        PublicationObjSpecType::try_from(self.pubobjtype).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_pubobjtype(&mut self, value: PublicationObjSpecType) {
+        self.pubobjtype = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreatePublicationStmt {
+    /// Protobuf JSON name: `pubname`.
+    pub pubname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `pubobjects`.
+    pub pubobjects: Vec<Node>,
+    /// Protobuf JSON name: `for_all_tables`.
+    pub for_all_tables: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterPublicationStmt {
+    /// Protobuf JSON name: `pubname`.
+    pub pubname: ::std::string::String,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+    /// Protobuf JSON name: `pubobjects`.
+    pub pubobjects: Vec<Node>,
+    /// Protobuf JSON name: `for_all_tables`.
+    pub for_all_tables: bool,
+    /// Protobuf JSON name: `action`.
+    pub action: i32,
+}
+
+impl AlterPublicationStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn action(&self) -> AlterPublicationAction {
+        AlterPublicationAction::try_from(self.action).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_action(&mut self, value: AlterPublicationAction) {
+        self.action = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CreateSubscriptionStmt {
+    /// Protobuf JSON name: `subname`.
+    pub subname: ::std::string::String,
+    /// Protobuf JSON name: `conninfo`.
+    pub conninfo: ::std::string::String,
+    /// Protobuf JSON name: `publication`.
+    pub publication: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct AlterSubscriptionStmt {
+    /// Protobuf JSON name: `kind`.
+    pub kind: i32,
+    /// Protobuf JSON name: `subname`.
+    pub subname: ::std::string::String,
+    /// Protobuf JSON name: `conninfo`.
+    pub conninfo: ::std::string::String,
+    /// Protobuf JSON name: `publication`.
+    pub publication: Vec<Node>,
+    /// Protobuf JSON name: `options`.
+    pub options: Vec<Node>,
+}
+
+impl AlterSubscriptionStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn kind(&self) -> AlterSubscriptionType {
+        AlterSubscriptionType::try_from(self.kind).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_kind(&mut self, value: AlterSubscriptionType) {
+        self.kind = value as i32;
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DropSubscriptionStmt {
+    /// Protobuf JSON name: `subname`.
+    pub subname: ::std::string::String,
+    /// Protobuf JSON name: `missing_ok`.
+    pub missing_ok: bool,
+    /// Protobuf JSON name: `behavior`.
+    pub behavior: i32,
+}
+
+impl DropSubscriptionStmt {
+    /// Return the enum value, or its default for an unknown integer.
+    pub fn behavior(&self) -> DropBehavior {
+        DropBehavior::try_from(self.behavior).unwrap_or_default()
+    }
+
+    /// Set the integer field to a known enum value.
+    pub fn set_behavior(&mut self, value: DropBehavior) {
+        self.behavior = value as i32;
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
