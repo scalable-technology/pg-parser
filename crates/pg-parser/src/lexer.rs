@@ -18,7 +18,11 @@ use crate::protobuf::{KeywordKind, ScanResult, ScanToken, Token as PgToken};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TokenKind {
-    Keyword(KeywordKind),
+    /// A `kwlist.h` keyword: its category and its own protobuf token id.
+    Keyword {
+        kind: KeywordKind,
+        token: PgToken,
+    },
     Ident,
     QuotedIdent,
     StringLiteral,
@@ -86,19 +90,12 @@ pub fn scan(sql: &str) -> Result<ScanResult> {
         .map(|token| {
             let text = source_text(sql, token.span.start, token.span.end)?;
             let keyword_kind = match token.kind {
-                TokenKind::Keyword(kind) => kind,
+                TokenKind::Keyword { kind, .. } => kind,
                 TokenKind::NationalChar => KeywordKind::ColNameKeyword,
                 _ => KeywordKind::NoKeyword,
             };
             let value = match token.kind {
-                TokenKind::Keyword(_) => {
-                    lookup_keyword(text)
-                        .ok_or_else(|| Error::Syntax {
-                            message: "unknown keyword token".into(),
-                            offset: token.span.start,
-                        })?
-                        .token as i32
-                }
+                TokenKind::Keyword { token, .. } => token as i32,
                 TokenKind::Ident | TokenKind::QuotedIdent => PgToken::Ident as i32,
                 TokenKind::StringLiteral
                 | TokenKind::EscapeStringLiteral
@@ -367,7 +364,10 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
                 }
             }
             let kind = match lookup_keyword(source_text(sql, start, i)?) {
-                Some(kw) => TokenKind::Keyword(kw.kind),
+                Some(kw) => TokenKind::Keyword {
+                    kind: kw.kind,
+                    token: kw.token,
+                },
                 None => TokenKind::Ident,
             };
             tokens.push(Token {
@@ -924,14 +924,59 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                TokenKind::Keyword(KeywordKind::ReservedKeyword),
+                TokenKind::Keyword {
+                    kind: KeywordKind::ReservedKeyword,
+                    token: PgToken::Select,
+                },
                 TokenKind::DollarQuotedString,
                 TokenKind::Typecast,
-                TokenKind::Keyword(KeywordKind::UnreservedKeyword),
+                TokenKind::Keyword {
+                    kind: KeywordKind::UnreservedKeyword,
+                    token: PgToken::TextP,
+                },
                 TokenKind::Comma,
                 TokenKind::Param(1),
             ]
         );
+    }
+
+    #[test]
+    fn every_keyword_lexes_to_its_own_token_id() {
+        let mut checked = 0;
+        for kw in crate::keywords::KEYWORDS {
+            for word in [kw.name.to_string(), kw.name.to_ascii_uppercase()] {
+                let tokens = tokenize(&word).expect("keyword lexes");
+                assert_eq!(
+                    tokens,
+                    vec![Token {
+                        kind: TokenKind::Keyword {
+                            kind: kw.kind,
+                            token: kw.token,
+                        },
+                        span: Span::new(0, word.len()),
+                    }],
+                    "{word:?}"
+                );
+                let scanned = scan(&word).expect("keyword scans").tokens;
+                assert_eq!(scanned.len(), 1, "{word:?}");
+                assert_eq!(scanned[0].token, kw.token as i32, "{word:?}");
+                assert_eq!(scanned[0].keyword_kind, kw.kind as i32, "{word:?}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2 * crate::keywords::KEYWORDS.len());
+        assert!(checked > 900);
+
+        let kinds = |sql| {
+            tokenize(sql)
+                .expect("valid tokens")
+                .into_iter()
+                .map(|t| t.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds("selectx"), vec![TokenKind::Ident]);
+        assert_eq!(kinds("\"select\""), vec![TokenKind::QuotedIdent]);
+        assert_eq!(kinds("\"SELECT\""), vec![TokenKind::QuotedIdent]);
     }
 
     #[test]
