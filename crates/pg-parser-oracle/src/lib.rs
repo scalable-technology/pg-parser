@@ -3,7 +3,7 @@
 
 pub mod slt;
 
-/// Outcome of comparing `pg_parser::split` against `pg_query::split_with_parser`.
+/// Outcome of comparing the two crates' `split_with_scanner` results exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDiff {
     pub oracle_count: usize,
@@ -21,27 +21,21 @@ pub struct ParseDiff {
     pub detail: Option<String>,
 }
 
-/// Compare statement splitting between `pg-parser` and `libpg_query`.
+/// Compare scanner splitting by exact statement text and accept/reject parity.
 pub fn diff_split(sql: &str) -> SplitDiff {
-    let oracle = pg_query::split_with_parser(sql);
-    let pure = pg_parser::split(sql);
+    let oracle = pg_query::split_with_scanner(sql);
+    let pure = pg_parser::split_with_scanner(sql);
     match (oracle, pure) {
         (Ok(o), Ok(p)) => {
-            let o_norm: Vec<&str> = o
-                .into_iter()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let p_norm: Vec<&str> = p.iter().map(|sp| sp.slice(sql).trim()).collect();
-            let matched = o_norm == p_norm;
+            let matched = o == p;
             let detail = if matched {
                 None
             } else {
-                Some(format!("oracle={o_norm:?} vs pg_parser={p_norm:?}"))
+                Some(format!("oracle={o:?} vs pg_parser={p:?}"))
             };
             SplitDiff {
-                oracle_count: o_norm.len(),
-                pure_count: p_norm.len(),
+                oracle_count: o.len(),
+                pure_count: p.len(),
                 matched,
                 detail,
             }
@@ -236,14 +230,127 @@ mod tests {
 
     #[test]
     fn oracle_split_matches_seed_cases() {
-        let cases = [
-            "SELECT 1; SELECT 2;",
-            "SELECT 'a;b'; /* /* ; */ */ SELECT $$c;d$$;",
-            "SELECT 1 -- comment with ;\n; SELECT $tag$hello;world$tag$::text;",
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT 1; SELECT 2;", &["SELECT 1", " SELECT 2"]),
+            (
+                "SELECT 'a;b'; /* /* ; */ */ SELECT $$c;d$$;",
+                &["SELECT 'a;b'", " /* /* ; */ */ SELECT $$c;d$$"],
+            ),
+            ("-- lead\nSELECT 1; -- trail\n", &["-- lead\nSELECT 1"]),
+            (
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;",
+                &[
+                    "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1",
+                    " SELECT 2",
+                    " END",
+                    " SELECT 3",
+                ],
+            ),
+            (
+                "SELECT 1; SELEC 2; SELECT 3;",
+                &["SELECT 1", " SELECT 3"],
+            ),
+            ("SELECT 1;;  ; SELECT 2", &["SELECT 1", " SELECT 2"]),
+            // N'...' scans as the NCHAR keyword plus SCONST, so it counts as a
+            // statement; a quoted "N" is an identifier and has no keyword.
+            ("N'example'", &["N'example'"]),
+            (
+                "SELECT 1; n'x'; SELECT 2",
+                &["SELECT 1", " n'x'", " SELECT 2"],
+            ),
+            ("SELECT N'a'; SELECT 1", &["SELECT N'a'", " SELECT 1"]),
+            ("\"N\"'x'; SELECT 1", &[" SELECT 1"]),
+            ("SELECT 1); SELECT 2; SELECT 3", &[]),
+            (
+                "SELECT (1; 2); SELECT 3",
+                &["SELECT (1; 2)", " SELECT 3"],
+            ),
+            ("", &[]),
+            (" \t\r\n", &[]),
+            ("/* SELECT 1; */ -- SELECT 2;\n", &[]),
+            ("SELEC 2", &[]),
+            ("SELECT 1", &["SELECT 1"]),
+            ("SELECT 1 \t\n", &["SELECT 1 \t\n"]),
+            ("SELECT 1 -- trail\n", &["SELECT 1 -- trail\n"]),
+            ("SELECT 1 /* trail */", &["SELECT 1 /* trail */"]),
+            ("SELECT (1; 2", &[]),
+            ("SELECT 1; SELECT 2)", &["SELECT 1"]),
+            (
+                "update; between; left; select",
+                &["update", " between", " left", " select"],
+            ),
+            (
+                "/* λ */ SELECT '雪'; SELECT $$é;λ$$",
+                &["/* λ */ SELECT '雪'", " SELECT $$é;λ$$"],
+            ),
+            (
+                "SELECT 1 -- comment with ;\n; SELECT $tag$hello;world$tag$::text;",
+                &[
+                    "SELECT 1 -- comment with ;\n",
+                    " SELECT $tag$hello;world$tag$::text",
+                ],
+            ),
         ];
-        for sql in cases {
+        for &(sql, expected) in cases {
+            let oracle = pg_query::split_with_scanner(sql).expect("oracle accepts probe");
+            assert_eq!(oracle, expected, "oracle probe changed on {sql:?}");
             let d = diff_split(sql);
             assert!(d.matched, "split mismatch on `{sql}`: {:?}", d.detail);
+            assert_eq!(d.oracle_count, oracle.len());
+            assert_eq!(d.pure_count, oracle.len());
+        }
+
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT 1; SELECT 'unterminated",
+            "/* unterminated",
+            "SELECT $$unterminated",
+            "SELECT 1 -- \0",
+            "SELECT $$\0$$",
+        ] {
+            assert!(pg_query::split_with_scanner(sql).is_err());
+            let d = diff_split(sql);
+            assert!(d.matched, "split mismatch on {sql:?}: {:?}", d.detail);
+        }
+    }
+
+    #[test]
+    fn public_sql_entry_points_reject_nul() {
+        let cases = [
+            ("SELECT '\0'", 8),
+            ("SELECT 1\0", 8),
+            ("-- \0\nSELECT 1", 3),
+            ("\0", 0),
+            ("SELECT $$\0$$", 9),
+            ("SELECT \"a\0\"", 9),
+            ("SELECT 'é\0\0'", 10),
+        ];
+        for (sql, expected_offset) in cases {
+            assert!(pg_query::scan(sql).is_err(), "oracle accepted {sql:?}");
+            diff_scan(sql).unwrap_or_else(|e| panic!("scan mismatch on {sql:?}: {e}"));
+            assert!(pg_query::split_with_scanner(sql).is_err());
+            let d = diff_split(sql);
+            assert!(d.matched, "split mismatch on {sql:?}: {:?}", d.detail);
+
+            for (name, result) in [
+                ("scan", pg_parser::scan(sql).map(|_| ())),
+                (
+                    "split_with_scanner",
+                    pg_parser::split_with_scanner(sql).map(|_| ()),
+                ),
+                ("parse", pg_parser::parse(sql).map(|_| ())),
+                (
+                    "parse_with_options",
+                    pg_parser::parser::parse_with_options(sql, pg_parser::ParserOptions::default())
+                        .map(|_| ()),
+                ),
+                ("parse_plpgsql", pg_parser::parse_plpgsql(sql).map(|_| ())),
+            ] {
+                assert!(
+                    matches!(result, Err(pg_parser::Error::Syntax { offset, .. }) if offset == expected_offset),
+                    "{name} must reject the first NUL at byte {expected_offset} in {sql:?}: {result:?}"
+                );
+            }
         }
     }
 

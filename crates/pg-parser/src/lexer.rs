@@ -1,4 +1,4 @@
-//! PostgreSQL 17 SQL lexer (`scan`) and statement splitter (`split`).
+//! PostgreSQL 17 SQL lexer (`scan`).
 //!
 //! Handles core PostgreSQL lexical rules:
 //! - `--` line comments and arbitrarily nested `/* /* */ */` block comments
@@ -66,20 +66,6 @@ impl Token {
     }
 }
 
-/// Byte span of one top-level SQL statement returned by [`split`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct StatementSpan {
-    pub start: usize,
-    pub len: usize,
-}
-
-impl StatementSpan {
-    pub fn slice<'a>(&self, sql: &'a str) -> &'a str {
-        &sql[self.start..self.start + self.len]
-    }
-}
-
 /// Scan SQL into PostgreSQL 17 protobuf tokens, including comments.
 ///
 /// Token offsets are half-open byte ranges into `sql`. Whitespace is omitted;
@@ -89,6 +75,7 @@ impl StatementSpan {
 /// Like PostgreSQL's core scanner, it leaves `U&`/`UESCAPE` and bit/hex
 /// string content validation to later parser or type-input stages.
 pub fn scan(sql: &str) -> Result<ScanResult> {
+    crate::input::reject_nul(sql)?;
     i32::try_from(sql.len()).map_err(|_| Error::Syntax {
         message: "SQL input exceeds PostgreSQL's scanner offset range".into(),
         offset: 0,
@@ -490,39 +477,6 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     }
 
     Ok(tokens)
-}
-
-/// Split a multi-statement SQL script into top-level statement spans, matching
-/// PostgreSQL's lexical boundaries (never splitting inside quotes, dollar-quotes,
-/// or nested block comments).
-pub fn split(sql: &str) -> Result<Vec<StatementSpan>> {
-    let tokens = tokenize(sql)?;
-    let mut out = Vec::new();
-    let mut stmt_start: Option<usize> = None;
-    let mut stmt_end: usize = 0;
-
-    for tok in &tokens {
-        if tok.kind == TokenKind::Semicolon {
-            if let Some(start) = stmt_start.take() {
-                out.push(StatementSpan {
-                    start,
-                    len: stmt_end - start,
-                });
-            }
-        } else {
-            if stmt_start.is_none() {
-                stmt_start = Some(tok.span.start);
-            }
-            stmt_end = tok.span.end;
-        }
-    }
-    if let Some(start) = stmt_start {
-        out.push(StatementSpan {
-            start,
-            len: stmt_end - start,
-        });
-    }
-    Ok(out)
 }
 
 fn lexical_error(offset: usize, message: &str) -> Error {
@@ -975,15 +929,6 @@ mod tests {
                 TokenKind::Param(1),
             ]
         );
-    }
-
-    #[test]
-    fn splits_statements_across_dollar_quotes_and_comments() {
-        let sql = "CREATE FUNCTION f() RETURNS INT AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql; /* ; */ SELECT 'a;b';";
-        let spans = split(sql).unwrap();
-        assert_eq!(spans.len(), 2);
-        assert!(spans[0].slice(sql).starts_with("CREATE FUNCTION"));
-        assert_eq!(spans[1].slice(sql), "SELECT 'a;b'");
     }
 
     #[test]
