@@ -3,9 +3,6 @@
 
 use crate::protobuf::{KeywordKind, Token};
 
-/// Compatibility name for the protobuf keyword category.
-pub use crate::protobuf::KeywordKind as KeywordCategory;
-
 /// A recognized PostgreSQL keyword entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeywordInfo {

@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Render everything before writing, so unsupported input leaves output alone.
     let protobuf = emit::protobuf(&schema)?;
     let tests = emit::oracle_tests(&schema);
-    let keywords = keywords::generate(&kwlist)?;
+    let keywords = keywords::generate(&kwlist, &schema)?;
     fs::write(root.join("crates/pg-parser/src/protobuf.rs"), protobuf)?;
     fs::write(
         root.join("crates/pg-parser-oracle/tests/protobuf_enums.rs"),

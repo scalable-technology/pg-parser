@@ -18,7 +18,7 @@ pub mod protobuf;
 pub use ast::{ParseResult, RawStmt, Statement};
 pub use deparse::deparse;
 pub use error::{Error, Result, Span};
-pub use keywords::{lookup_keyword, KeywordCategory};
+pub use keywords::lookup_keyword;
 pub use lexer::{scan, split, StatementSpan, Token, TokenKind};
 pub use parser::{parse, ParserOptions};
 pub use plpgsql::{parse_plpgsql, PlPgSqlFunction};

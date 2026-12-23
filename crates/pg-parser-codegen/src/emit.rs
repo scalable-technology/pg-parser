@@ -26,7 +26,7 @@ pub fn type_name(name: &str) -> String {
     identifier(name.to_upper_camel_case())
 }
 
-fn variant_name(enumeration: &Enumeration, proto_name: &str) -> String {
+pub(crate) fn variant_name(enumeration: &Enumeration, proto_name: &str) -> String {
     let prefix = type_name(&enumeration.name);
     let name = type_name(proto_name);
     let stripped = name.strip_prefix(&prefix).unwrap_or(&name);

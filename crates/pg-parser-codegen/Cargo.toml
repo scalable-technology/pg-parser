@@ -7,6 +7,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pg-parser = { path = "../pg-parser", default-features = false }
 # Match prost-build's case conversion using its existing, pure-Rust dependency.
 heck = "=0.5.0"
