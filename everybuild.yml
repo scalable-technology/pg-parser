@@ -33,11 +33,19 @@ pipelines:
           bash <<'EOF'
           set -euo pipefail
           if [ -f /workspace/Cargo.toml ]; then cd /workspace; else cd /workspace/src; fi
-          git config --global --add safe.directory "$PWD"
-          git rev-parse --is-inside-work-tree >/dev/null
+          # The source arrives as `git archive` output, with no .git, so compare
+          # against a snapshot of the committed files instead of `git diff`.
+          generated="crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs"
+          snapshot="$(mktemp -d)"
+          for f in $generated; do
+            mkdir -p "$snapshot/$(dirname "$f")"
+            cp "$f" "$snapshot/$f"
+          done
           cargo test -p pg-parser-codegen
           cargo run -p pg-parser-codegen
-          git diff --exit-code -- crates/pg-parser/src/protobuf.rs crates/pg-parser/src/keywords.rs crates/pg-parser-oracle/tests/protobuf_enums.rs crates/pg-parser-oracle/src/convert.rs
+          for f in $generated; do
+            cmp "$snapshot/$f" "$f" || { echo "FAIL: $f is stale; run cargo run -p pg-parser-codegen" >&2; exit 1; }
+          done
           echo "PG-PARSER CODEGEN GATE: PASS"
           EOF
         needs: [setup]
