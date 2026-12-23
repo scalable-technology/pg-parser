@@ -13,6 +13,7 @@ pipelines:
       - name: setup
         run: |
           rustc --version && cargo --version
+          rustup component add rustfmt
           rustup target add wasm32-unknown-unknown
           [ -e /etc/hosts ] || printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > /etc/hosts
           chmod 1777 /tmp
