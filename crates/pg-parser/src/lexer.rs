@@ -10,9 +10,9 @@
 
 use crate::error::{Error, Result, Span};
 use crate::keywords::lookup_keyword;
-use crate::protobuf::KeywordKind;
+use crate::protobuf::{KeywordKind, ScanResult, ScanToken, Token as PgToken};
 
-/// Token category emitted by [`scan`].
+/// Token category used by the SQL parser's internal lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TokenKind {
@@ -38,6 +38,8 @@ pub enum TokenKind {
     Semicolon, // ;
     Dot,       // .
     Colon,     // :
+    SqlComment,
+    CComment,
 }
 
 /// A single lexical token with its source byte [`Span`].
@@ -51,7 +53,7 @@ pub struct Token {
 impl Token {
     /// Return the exact source slice for this token.
     pub fn text<'a>(&self, sql: &'a str) -> &'a str {
-        &sql[self.span.start..self.span.end]
+        sql.get(self.span.start..self.span.end).unwrap_or("")
     }
 }
 
@@ -69,41 +71,153 @@ impl StatementSpan {
     }
 }
 
-/// Scan SQL into PostgreSQL 17 tokens (skipping whitespace and comments).
-pub fn scan(sql: &str) -> Result<Vec<Token>> {
+/// Scan SQL into PostgreSQL 17 protobuf tokens, including comments.
+///
+/// Token offsets are half-open byte ranges into `sql`. Whitespace is omitted;
+/// token values and keyword categories match `pg_query::scan`.
+pub fn scan(sql: &str) -> Result<ScanResult> {
+    i32::try_from(sql.len()).map_err(|_| Error::Syntax {
+        message: "SQL input exceeds PostgreSQL's scanner offset range".into(),
+        offset: 0,
+    })?;
+    let tokens = lex(sql, true)?
+        .into_iter()
+        .map(|token| {
+            let text = source_text(sql, token.span.start, token.span.end)?;
+            let keyword_kind = match token.kind {
+                TokenKind::Keyword(kind) => kind,
+                _ => KeywordKind::NoKeyword,
+            };
+            let value = match token.kind {
+                TokenKind::Keyword(_) => {
+                    lookup_keyword(text)
+                        .ok_or_else(|| Error::Syntax {
+                            message: "unknown keyword token".into(),
+                            offset: token.span.start,
+                        })?
+                        .token
+                }
+                TokenKind::Ident | TokenKind::QuotedIdent => PgToken::Ident,
+                TokenKind::StringLiteral
+                | TokenKind::EscapeStringLiteral
+                | TokenKind::DollarQuotedString => PgToken::Sconst,
+                TokenKind::IntegerLiteral => {
+                    let value = text.bytes().filter(|b| *b != b'_').try_fold(0i32, |n, b| {
+                        n.checked_mul(10)?
+                            .checked_add(i32::from(b.checked_sub(b'0')?))
+                    });
+                    if value.is_some() {
+                        PgToken::Iconst
+                    } else {
+                        PgToken::Fconst
+                    }
+                }
+                TokenKind::FloatLiteral => PgToken::Fconst,
+                TokenKind::Param(_) => PgToken::Param,
+                TokenKind::Typecast => PgToken::Typecast,
+                TokenKind::DotDot => PgToken::DotDot,
+                TokenKind::ColonEq => PgToken::ColonEquals,
+                TokenKind::EqualsGt => PgToken::EqualsGreater,
+                TokenKind::Operator => match text {
+                    "<=" => PgToken::LessEquals,
+                    ">=" => PgToken::GreaterEquals,
+                    "<>" | "!=" => PgToken::NotEquals,
+                    "+" => PgToken::Ascii43,
+                    "-" => PgToken::Ascii45,
+                    "*" => PgToken::Ascii42,
+                    "/" => PgToken::Ascii47,
+                    "%" => PgToken::Ascii37,
+                    "^" => PgToken::Ascii94,
+                    "<" => PgToken::Ascii60,
+                    ">" => PgToken::Ascii62,
+                    "=" => PgToken::Ascii61,
+                    _ => PgToken::Op,
+                },
+                TokenKind::LParen => PgToken::Ascii40,
+                TokenKind::RParen => PgToken::Ascii41,
+                TokenKind::LBracket => PgToken::Ascii91,
+                TokenKind::RBracket => PgToken::Ascii93,
+                TokenKind::Comma => PgToken::Ascii44,
+                TokenKind::Semicolon => PgToken::Ascii59,
+                TokenKind::Dot => PgToken::Ascii46,
+                TokenKind::Colon => PgToken::Ascii58,
+                TokenKind::SqlComment => PgToken::SqlComment,
+                TokenKind::CComment => PgToken::CComment,
+            };
+            let offset = |value| {
+                i32::try_from(value).map_err(|_| Error::Syntax {
+                    message: "token offset exceeds PostgreSQL's scanner range".into(),
+                    offset: token.span.start,
+                })
+            };
+            Ok(ScanToken {
+                start: offset(token.span.start)?,
+                end: offset(token.span.end)?,
+                token: value as i32,
+                keyword_kind: keyword_kind as i32,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ScanResult {
+        version: crate::PG_VERSION_NUM as i32,
+        tokens,
+    })
+}
+
+/// Tokenize SQL for the parser, skipping whitespace and comments.
+pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
+    lex(sql, false)
+}
+
+fn source_text(sql: &str, start: usize, end: usize) -> Result<&str> {
+    sql.get(start..end).ok_or_else(|| Error::Syntax {
+        message: "invalid token byte range".into(),
+        offset: start,
+    })
+}
+
+fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
 
-    while i < len {
-        let b = bytes[i];
-
+    while let Some(&b) = bytes.get(i) {
         // Whitespace
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
 
-        // Line comment: -- ...\n
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        // Line comments end before either CR or LF; neither belongs to the token.
+        if b == b'-' && i + 1 < len && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|b| !matches!(b, b'\r' | b'\n')) {
                 i += 1;
+            }
+            if keep_comments {
+                tokens.push(Token {
+                    kind: TokenKind::SqlComment,
+                    span: Span::new(start, i),
+                });
             }
             continue;
         }
 
         // Nested block comment: /* ... /* ... */ ... */
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if b == b'/' && i + 1 < len && bytes.get(i + 1) == Some(&b'*') {
             let start = i;
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                if bytes.get(i) == Some(&b'/') && i + 1 < len && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                } else if bytes.get(i) == Some(&b'*')
+                    && i + 1 < len
+                    && bytes.get(i + 1) == Some(&b'/')
+                {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -116,19 +230,25 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
                     offset: start,
                 });
             }
+            if keep_comments {
+                tokens.push(Token {
+                    kind: TokenKind::CComment,
+                    span: Span::new(start, i),
+                });
+            }
             continue;
         }
 
         // Escape string literal: E'...' / e'...'
-        if (b == b'E' || b == b'e') && i + 1 < len && bytes[i + 1] == b'\'' {
+        if (b == b'E' || b == b'e') && i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
             let start = i;
             i += 2;
             let mut closed = false;
             while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
+                if bytes.get(i) == Some(&b'\\') && i + 1 < len {
                     i += 2;
-                } else if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                } else if bytes.get(i) == Some(&b'\'') {
+                    if i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
                         i += 2;
                     } else {
                         i += 1;
@@ -158,8 +278,8 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
             i += 1;
             let mut closed = false;
             while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                if bytes.get(i) == Some(&b'\'') {
+                    if i + 1 < len && bytes.get(i + 1) == Some(&b'\'') {
                         i += 2;
                     } else {
                         i += 1;
@@ -189,8 +309,8 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
             i += 1;
             let mut closed = false;
             while i < len {
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
+                if bytes.get(i) == Some(&b'"') {
+                    if i + 1 < len && bytes.get(i + 1) == Some(&b'"') {
                         i += 2;
                     } else {
                         i += 1;
@@ -217,28 +337,32 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         // Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
         if b == b'$' {
             let start = i;
-            if i + 1 < len && bytes[i + 1].is_ascii_digit() {
+            if i + 1 < len && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                 i += 1;
                 let num_start = i;
-                while i < len && bytes[i].is_ascii_digit() {
+                while i < len && bytes.get(i).is_some_and(u8::is_ascii_digit) {
                     i += 1;
                 }
-                let n: u32 = sql[num_start..i].parse().map_err(|_| Error::Syntax {
-                    message: "parameter number out of range".into(),
-                    offset: start,
-                })?;
+                let n: u32 =
+                    source_text(sql, num_start, i)?
+                        .parse()
+                        .map_err(|_| Error::Syntax {
+                            message: "parameter number out of range".into(),
+                            offset: start,
+                        })?;
                 tokens.push(Token {
                     kind: TokenKind::Param(n),
                     span: Span::new(start, i),
                 });
                 continue;
             }
-            if let Some(tag_end) = scan_dollar_tag(bytes, i) {
-                let tag = &bytes[i..=tag_end];
+            if let Some((tag_end, tag)) =
+                scan_dollar_tag(bytes, i).and_then(|end| bytes.get(i..=end).map(|tag| (end, tag)))
+            {
                 i = tag_end + 1;
                 let mut found = false;
                 while i + tag.len() <= len {
-                    if &bytes[i..i + tag.len()] == tag {
+                    if bytes.get(i..i + tag.len()) == Some(tag) {
                         i += tag.len();
                         found = true;
                         break;
@@ -260,27 +384,39 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         }
 
         // Numbers (integers & floats)
-        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+        if b.is_ascii_digit()
+            || (b == b'.' && i + 1 < len && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
             let start = i;
             let mut is_float = b == b'.';
             i += 1;
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            while i < len
+                && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
+            {
                 i += 1;
             }
-            if !is_float && i < len && bytes[i] == b'.' && !(i + 1 < len && bytes[i + 1] == b'.') {
+            if !is_float
+                && i < len
+                && bytes.get(i) == Some(&b'.')
+                && !(i + 1 < len && bytes.get(i + 1) == Some(&b'.'))
+            {
                 is_float = true;
                 i += 1;
-                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                while i < len
+                    && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
+                {
                     i += 1;
                 }
             }
-            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+            if i < len && (bytes.get(i) == Some(&b'e') || bytes.get(i) == Some(&b'E')) {
                 is_float = true;
                 i += 1;
-                if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                if i < len && (bytes.get(i) == Some(&b'+') || bytes.get(i) == Some(&b'-')) {
                     i += 1;
                 }
-                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                while i < len
+                    && (bytes.get(i).is_some_and(u8::is_ascii_digit) || bytes.get(i) == Some(&b'_'))
+                {
                     i += 1;
                 }
             }
@@ -298,20 +434,19 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         // Unquoted identifier or keyword (including UTF-8 non-ASCII ident chars)
         if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
             let start = i;
-            let ch = sql[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-            while i < len {
-                let nb = bytes[i];
+            // PostgreSQL accepts every high-bit byte in identifiers. Consuming
+            // the whole run also preserves UTF-8 boundaries without decoding.
+            i += 1;
+            while let Some(&nb) = bytes.get(i) {
                 if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
                     i += 1;
                 } else if nb >= 0x80 {
-                    let c = sql[i..].chars().next().unwrap();
-                    i += c.len_utf8();
+                    i += 1;
                 } else {
                     break;
                 }
             }
-            let kind = match lookup_keyword(&sql[start..i]) {
+            let kind = match lookup_keyword(source_text(sql, start, i)?) {
                 Some(kw) => TokenKind::Keyword(kw.kind),
                 None => TokenKind::Ident,
             };
@@ -323,8 +458,8 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         }
 
         // Two-character punctuation
-        if i + 1 < len {
-            let pair = (b, bytes[i + 1]);
+        if let Some(&next) = bytes.get(i + 1) {
+            let pair = (b, next);
             let kind = match pair {
                 (b':', b':') => Some(TokenKind::Typecast),
                 (b'.', b'.') => Some(TokenKind::DotDot),
@@ -366,10 +501,12 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         // PostgreSQL operator characters (~!@#^&|`?+-*/%<>=)
         if is_op_char(b) {
             let start = i;
-            while i < len && is_op_char(bytes[i]) {
+            while i < len && bytes.get(i).is_some_and(|b| is_op_char(*b)) {
                 // Stop before a comment start (-- or /*) embedded in an operator run.
-                if (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
-                    || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*')
+                if (bytes.get(i) == Some(&b'-') && i + 1 < len && bytes.get(i + 1) == Some(&b'-'))
+                    || (bytes.get(i) == Some(&b'/')
+                        && i + 1 < len
+                        && bytes.get(i + 1) == Some(&b'*'))
                 {
                     break;
                 }
@@ -383,10 +520,7 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
         }
 
         return Err(Error::Syntax {
-            message: format!(
-                "unexpected character '{}'",
-                sql[i..].chars().next().unwrap()
-            ),
+            message: format!("unexpected character '{}'", char::from(b)),
             offset: i,
         });
     }
@@ -398,7 +532,7 @@ pub fn scan(sql: &str) -> Result<Vec<Token>> {
 /// PostgreSQL's lexical boundaries (never splitting inside quotes, dollar-quotes,
 /// or nested block comments).
 pub fn split(sql: &str) -> Result<Vec<StatementSpan>> {
-    let tokens = scan(sql)?;
+    let tokens = tokenize(sql)?;
     let mut out = Vec::new();
     let mut stmt_start: Option<usize> = None;
     let mut stmt_end: usize = 0;
@@ -432,16 +566,15 @@ fn scan_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     if start + 1 >= len {
         return None;
     }
-    if bytes[start + 1] == b'$' {
+    if bytes.get(start + 1) == Some(&b'$') {
         return Some(start + 1);
     }
-    let first = bytes[start + 1];
+    let first = *bytes.get(start + 1)?;
     if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
         return None;
     }
     let mut i = start + 2;
-    while i < len {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'$' {
             return Some(i);
         }
@@ -483,7 +616,7 @@ mod tests {
     #[test]
     fn scans_dollar_quotes_nested_comments_and_casts() {
         let sql = "SELECT /* outer /* inner ; */ */ $fn$BEGIN RETURN 1; END;$fn$::text, $1";
-        let tokens = scan(sql).unwrap();
+        let tokens = tokenize(sql).unwrap();
         let kinds: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
         assert_eq!(
             kinds,

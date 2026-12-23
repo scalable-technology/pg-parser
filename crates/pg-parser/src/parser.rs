@@ -2,7 +2,7 @@
 
 use crate::ast::{Expr, Literal, ParseResult, RawStmt, SelectStmt, SelectTarget, Statement};
 use crate::error::{Error, Result, Span};
-use crate::lexer::{scan, Token, TokenKind};
+use crate::lexer::{tokenize, Token, TokenKind};
 use crate::PG_VERSION_NUM;
 
 /// Configuration options for [`parse_with_options`].
@@ -25,7 +25,7 @@ pub fn parse(sql: &str) -> Result<ParseResult> {
 
 /// Parse one or more PostgreSQL 17 SQL statements with explicit [`ParserOptions`].
 pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult> {
-    let tokens = scan(sql)?;
+    let tokens = tokenize(sql)?;
     let mut parser = Parser {
         sql,
         tokens: &tokens,
