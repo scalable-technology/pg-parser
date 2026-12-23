@@ -6034,21 +6034,16 @@ impl ScanToken {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum QuerySource {
+    #[default]
     Undefined = 0,
     QsrcOriginal = 1,
     QsrcParser = 2,
     QsrcInsteadRule = 3,
     QsrcQualInsteadRule = 4,
     QsrcNonInsteadRule = 5,
-}
-
-impl Default for QuerySource {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<QuerySource> for i32 {
@@ -6106,20 +6101,15 @@ impl QuerySource {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SortByDir {
+    #[default]
     Undefined = 0,
     SortbyDefault = 1,
     SortbyAsc = 2,
     SortbyDesc = 3,
     SortbyUsing = 4,
-}
-
-impl Default for SortByDir {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SortByDir> for i32 {
@@ -6174,19 +6164,14 @@ impl SortByDir {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SortByNulls {
+    #[default]
     Undefined = 0,
     SortbyNullsDefault = 1,
     SortbyNullsFirst = 2,
     SortbyNullsLast = 3,
-}
-
-impl Default for SortByNulls {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SortByNulls> for i32 {
@@ -6238,19 +6223,14 @@ impl SortByNulls {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SetQuantifier {
+    #[default]
     Undefined = 0,
     Default = 1,
     All = 2,
     Distinct = 3,
-}
-
-impl Default for SetQuantifier {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SetQuantifier> for i32 {
@@ -6302,9 +6282,10 @@ impl SetQuantifier {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AExprKind {
+    #[default]
     Undefined = 0,
     AexprOp = 1,
     AexprOpAny = 2,
@@ -6320,12 +6301,6 @@ pub enum AExprKind {
     AexprNotBetween = 12,
     AexprBetweenSym = 13,
     AexprNotBetweenSym = 14,
-}
-
-impl Default for AExprKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AExprKind> for i32 {
@@ -6410,21 +6385,16 @@ impl AExprKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum RoleSpecType {
+    #[default]
     Undefined = 0,
     RolespecCstring = 1,
     RolespecCurrentRole = 2,
     RolespecCurrentUser = 3,
     RolespecSessionUser = 4,
     RolespecPublic = 5,
-}
-
-impl Default for RoleSpecType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<RoleSpecType> for i32 {
@@ -6482,9 +6452,10 @@ impl RoleSpecType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum TableLikeOption {
+    #[default]
     Undefined = 0,
     CreateTableLikeComments = 1,
     CreateTableLikeCompression = 2,
@@ -6496,12 +6467,6 @@ pub enum TableLikeOption {
     CreateTableLikeStatistics = 8,
     CreateTableLikeStorage = 9,
     CreateTableLikeAll = 10,
-}
-
-impl Default for TableLikeOption {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<TableLikeOption> for i32 {
@@ -6574,20 +6539,15 @@ impl TableLikeOption {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum DefElemAction {
+    #[default]
     Undefined = 0,
     DefelemUnspec = 1,
     DefelemSet = 2,
     DefelemAdd = 3,
     DefelemDrop = 4,
-}
-
-impl Default for DefElemAction {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<DefElemAction> for i32 {
@@ -6642,19 +6602,14 @@ impl DefElemAction {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum PartitionStrategy {
+    #[default]
     Undefined = 0,
     List = 1,
     Range = 2,
     Hash = 3,
-}
-
-impl Default for PartitionStrategy {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<PartitionStrategy> for i32 {
@@ -6706,19 +6661,14 @@ impl PartitionStrategy {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum PartitionRangeDatumKind {
+    #[default]
     Undefined = 0,
     PartitionRangeDatumMinvalue = 1,
     PartitionRangeDatumValue = 2,
     PartitionRangeDatumMaxvalue = 3,
-}
-
-impl Default for PartitionRangeDatumKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<PartitionRangeDatumKind> for i32 {
@@ -6770,9 +6720,10 @@ impl PartitionRangeDatumKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum RteKind {
+    #[default]
     RtekindUndefined = 0,
     RteRelation = 1,
     RteSubquery = 2,
@@ -6783,12 +6734,6 @@ pub enum RteKind {
     RteCte = 7,
     RteNamedtuplestore = 8,
     RteResult = 9,
-}
-
-impl Default for RteKind {
-    fn default() -> Self {
-        Self::RtekindUndefined
-    }
 }
 
 impl From<RteKind> for i32 {
@@ -6858,9 +6803,10 @@ impl RteKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum WcoKind {
+    #[default]
     WcokindUndefined = 0,
     WcoViewCheck = 1,
     WcoRlsInsertCheck = 2,
@@ -6868,12 +6814,6 @@ pub enum WcoKind {
     WcoRlsConflictCheck = 4,
     WcoRlsMergeUpdateCheck = 5,
     WcoRlsMergeDeleteCheck = 6,
-}
-
-impl Default for WcoKind {
-    fn default() -> Self {
-        Self::WcokindUndefined
-    }
 }
 
 impl From<WcoKind> for i32 {
@@ -6934,21 +6874,16 @@ impl WcoKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum GroupingSetKind {
+    #[default]
     Undefined = 0,
     GroupingSetEmpty = 1,
     GroupingSetSimple = 2,
     GroupingSetRollup = 3,
     GroupingSetCube = 4,
     GroupingSetSets = 5,
-}
-
-impl Default for GroupingSetKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<GroupingSetKind> for i32 {
@@ -7006,19 +6941,14 @@ impl GroupingSetKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum CteMaterialize {
+    #[default]
     CtematerializeUndefined = 0,
     Default = 1,
     Always = 2,
     Never = 3,
-}
-
-impl Default for CteMaterialize {
-    fn default() -> Self {
-        Self::CtematerializeUndefined
-    }
 }
 
 impl From<CteMaterialize> for i32 {
@@ -7070,19 +7000,14 @@ impl CteMaterialize {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonQuotes {
+    #[default]
     Undefined = 0,
     JsQuotesUnspec = 1,
     JsQuotesKeep = 2,
     JsQuotesOmit = 3,
-}
-
-impl Default for JsonQuotes {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonQuotes> for i32 {
@@ -7134,21 +7059,16 @@ impl JsonQuotes {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonTableColumnType {
+    #[default]
     Undefined = 0,
     JtcForOrdinality = 1,
     JtcRegular = 2,
     JtcExists = 3,
     JtcFormatted = 4,
     JtcNested = 5,
-}
-
-impl Default for JsonTableColumnType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonTableColumnType> for i32 {
@@ -7206,20 +7126,15 @@ impl JsonTableColumnType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SetOperation {
+    #[default]
     Undefined = 0,
     SetopNone = 1,
     SetopUnion = 2,
     SetopIntersect = 3,
     SetopExcept = 4,
-}
-
-impl Default for SetOperation {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SetOperation> for i32 {
@@ -7274,9 +7189,10 @@ impl SetOperation {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ObjectType {
+    #[default]
     Undefined = 0,
     ObjectAccessMethod = 1,
     ObjectAggregate = 2,
@@ -7330,12 +7246,6 @@ pub enum ObjectType {
     ObjectType = 50,
     ObjectUserMapping = 51,
     ObjectView = 52,
-}
-
-impl Default for ObjectType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ObjectType> for i32 {
@@ -7534,18 +7444,13 @@ impl ObjectType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum DropBehavior {
+    #[default]
     Undefined = 0,
     DropRestrict = 1,
     DropCascade = 2,
-}
-
-impl Default for DropBehavior {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<DropBehavior> for i32 {
@@ -7594,9 +7499,10 @@ impl DropBehavior {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AlterTableType {
+    #[default]
     Undefined = 0,
     AtAddColumn = 1,
     AtAddColumnToView = 2,
@@ -7665,12 +7571,6 @@ pub enum AlterTableType {
     AtSetIdentity = 65,
     AtDropIdentity = 66,
     AtReAddStatistics = 67,
-}
-
-impl Default for AlterTableType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AlterTableType> for i32 {
@@ -7914,19 +7814,14 @@ impl AlterTableType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum GrantTargetType {
+    #[default]
     Undefined = 0,
     AclTargetObject = 1,
     AclTargetAllInSchema = 2,
     AclTargetDefaults = 3,
-}
-
-impl Default for GrantTargetType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<GrantTargetType> for i32 {
@@ -7978,9 +7873,10 @@ impl GrantTargetType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum VariableSetKind {
+    #[default]
     Undefined = 0,
     VarSetValue = 1,
     VarSetDefault = 2,
@@ -7988,12 +7884,6 @@ pub enum VariableSetKind {
     VarSetMulti = 4,
     VarReset = 5,
     VarResetAll = 6,
-}
-
-impl Default for VariableSetKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<VariableSetKind> for i32 {
@@ -8054,9 +7944,10 @@ impl VariableSetKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ConstrType {
+    #[default]
     Undefined = 0,
     ConstrNull = 1,
     ConstrNotnull = 2,
@@ -8072,12 +7963,6 @@ pub enum ConstrType {
     ConstrAttrNotDeferrable = 12,
     ConstrAttrDeferred = 13,
     ConstrAttrImmediate = 14,
-}
-
-impl Default for ConstrType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ConstrType> for i32 {
@@ -8162,19 +8047,14 @@ impl ConstrType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ImportForeignSchemaType {
+    #[default]
     Undefined = 0,
     FdwImportSchemaAll = 1,
     FdwImportSchemaLimitTo = 2,
     FdwImportSchemaExcept = 3,
-}
-
-impl Default for ImportForeignSchemaType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ImportForeignSchemaType> for i32 {
@@ -8226,19 +8106,14 @@ impl ImportForeignSchemaType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum RoleStmtType {
+    #[default]
     Undefined = 0,
     RolestmtRole = 1,
     RolestmtUser = 2,
     RolestmtGroup = 3,
-}
-
-impl Default for RoleStmtType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<RoleStmtType> for i32 {
@@ -8290,20 +8165,15 @@ impl RoleStmtType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum FetchDirection {
+    #[default]
     Undefined = 0,
     FetchForward = 1,
     FetchBackward = 2,
     FetchAbsolute = 3,
     FetchRelative = 4,
-}
-
-impl Default for FetchDirection {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<FetchDirection> for i32 {
@@ -8358,9 +8228,10 @@ impl FetchDirection {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum FunctionParameterMode {
+    #[default]
     Undefined = 0,
     FuncParamIn = 1,
     FuncParamOut = 2,
@@ -8368,12 +8239,6 @@ pub enum FunctionParameterMode {
     FuncParamVariadic = 4,
     FuncParamTable = 5,
     FuncParamDefault = 6,
-}
-
-impl Default for FunctionParameterMode {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<FunctionParameterMode> for i32 {
@@ -8434,9 +8299,10 @@ impl FunctionParameterMode {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum TransactionStmtKind {
+    #[default]
     Undefined = 0,
     TransStmtBegin = 1,
     TransStmtStart = 2,
@@ -8448,12 +8314,6 @@ pub enum TransactionStmtKind {
     TransStmtPrepare = 8,
     TransStmtCommitPrepared = 9,
     TransStmtRollbackPrepared = 10,
-}
-
-impl Default for TransactionStmtKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<TransactionStmtKind> for i32 {
@@ -8526,19 +8386,14 @@ impl TransactionStmtKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ViewCheckOption {
+    #[default]
     Undefined = 0,
     NoCheckOption = 1,
     LocalCheckOption = 2,
     CascadedCheckOption = 3,
-}
-
-impl Default for ViewCheckOption {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ViewCheckOption> for i32 {
@@ -8590,20 +8445,15 @@ impl ViewCheckOption {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum DiscardMode {
+    #[default]
     Undefined = 0,
     DiscardAll = 1,
     DiscardPlans = 2,
     DiscardSequences = 3,
     DiscardTemp = 4,
-}
-
-impl Default for DiscardMode {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<DiscardMode> for i32 {
@@ -8658,21 +8508,16 @@ impl DiscardMode {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ReindexObjectType {
+    #[default]
     Undefined = 0,
     ReindexObjectIndex = 1,
     ReindexObjectTable = 2,
     ReindexObjectSchema = 3,
     ReindexObjectSystem = 4,
     ReindexObjectDatabase = 5,
-}
-
-impl Default for ReindexObjectType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ReindexObjectType> for i32 {
@@ -8730,21 +8575,16 @@ impl ReindexObjectType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AlterTsConfigType {
+    #[default]
     AlterTsconfigTypeUndefined = 0,
     AlterTsconfigAddMapping = 1,
     AlterTsconfigAlterMappingForToken = 2,
     AlterTsconfigReplaceDict = 3,
     AlterTsconfigReplaceDictForToken = 4,
     AlterTsconfigDropMapping = 5,
-}
-
-impl Default for AlterTsConfigType {
-    fn default() -> Self {
-        Self::AlterTsconfigTypeUndefined
-    }
 }
 
 impl From<AlterTsConfigType> for i32 {
@@ -8804,20 +8644,15 @@ impl AlterTsConfigType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum PublicationObjSpecType {
+    #[default]
     Undefined = 0,
     PublicationobjTable = 1,
     PublicationobjTablesInSchema = 2,
     PublicationobjTablesInCurSchema = 3,
     PublicationobjContinuation = 4,
-}
-
-impl Default for PublicationObjSpecType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<PublicationObjSpecType> for i32 {
@@ -8872,19 +8707,14 @@ impl PublicationObjSpecType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AlterPublicationAction {
+    #[default]
     Undefined = 0,
     ApAddObjects = 1,
     ApDropObjects = 2,
     ApSetObjects = 3,
-}
-
-impl Default for AlterPublicationAction {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AlterPublicationAction> for i32 {
@@ -8936,9 +8766,10 @@ impl AlterPublicationAction {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AlterSubscriptionType {
+    #[default]
     Undefined = 0,
     AlterSubscriptionOptions = 1,
     AlterSubscriptionConnection = 2,
@@ -8948,12 +8779,6 @@ pub enum AlterSubscriptionType {
     AlterSubscriptionRefresh = 6,
     AlterSubscriptionEnabled = 7,
     AlterSubscriptionSkip = 8,
-}
-
-impl Default for AlterSubscriptionType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AlterSubscriptionType> for i32 {
@@ -9020,19 +8845,14 @@ impl AlterSubscriptionType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum OverridingKind {
+    #[default]
     Undefined = 0,
     OverridingNotSet = 1,
     OverridingUserValue = 2,
     OverridingSystemValue = 3,
-}
-
-impl Default for OverridingKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<OverridingKind> for i32 {
@@ -9084,20 +8904,15 @@ impl OverridingKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum OnCommitAction {
+    #[default]
     Undefined = 0,
     OncommitNoop = 1,
     OncommitPreserveRows = 2,
     OncommitDeleteRows = 3,
     OncommitDrop = 4,
-}
-
-impl Default for OnCommitAction {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<OnCommitAction> for i32 {
@@ -9152,18 +8967,13 @@ impl OnCommitAction {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum TableFuncType {
+    #[default]
     Undefined = 0,
     TftXmltable = 1,
     TftJsonTable = 2,
-}
-
-impl Default for TableFuncType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<TableFuncType> for i32 {
@@ -9212,20 +9022,15 @@ impl TableFuncType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ParamKind {
+    #[default]
     Undefined = 0,
     ParamExtern = 1,
     ParamExec = 2,
     ParamSublink = 3,
     ParamMultiexpr = 4,
-}
-
-impl Default for ParamKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<ParamKind> for i32 {
@@ -9280,20 +9085,15 @@ impl ParamKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum CoercionContext {
+    #[default]
     Undefined = 0,
     CoercionImplicit = 1,
     CoercionAssignment = 2,
     CoercionPlpgsql = 3,
     CoercionExplicit = 4,
-}
-
-impl Default for CoercionContext {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<CoercionContext> for i32 {
@@ -9348,20 +9148,15 @@ impl CoercionContext {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum CoercionForm {
+    #[default]
     Undefined = 0,
     CoerceExplicitCall = 1,
     CoerceExplicitCast = 2,
     CoerceImplicitCast = 3,
     CoerceSqlSyntax = 4,
-}
-
-impl Default for CoercionForm {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<CoercionForm> for i32 {
@@ -9416,19 +9211,14 @@ impl CoercionForm {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum BoolExprType {
+    #[default]
     Undefined = 0,
     AndExpr = 1,
     OrExpr = 2,
     NotExpr = 3,
-}
-
-impl Default for BoolExprType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<BoolExprType> for i32 {
@@ -9480,9 +9270,10 @@ impl BoolExprType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SubLinkType {
+    #[default]
     Undefined = 0,
     ExistsSublink = 1,
     AllSublink = 2,
@@ -9492,12 +9283,6 @@ pub enum SubLinkType {
     MultiexprSublink = 6,
     ArraySublink = 7,
     CteSublink = 8,
-}
-
-impl Default for SubLinkType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SubLinkType> for i32 {
@@ -9564,9 +9349,10 @@ impl SubLinkType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum RowCompareType {
+    #[default]
     Undefined = 0,
     RowcompareLt = 1,
     RowcompareLe = 2,
@@ -9574,12 +9360,6 @@ pub enum RowCompareType {
     RowcompareGe = 4,
     RowcompareGt = 5,
     RowcompareNe = 6,
-}
-
-impl Default for RowCompareType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<RowCompareType> for i32 {
@@ -9640,18 +9420,13 @@ impl RowCompareType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum MinMaxOp {
+    #[default]
     Undefined = 0,
     IsGreatest = 1,
     IsLeast = 2,
-}
-
-impl Default for MinMaxOp {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<MinMaxOp> for i32 {
@@ -9700,9 +9475,10 @@ impl MinMaxOp {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SqlValueFunctionOp {
+    #[default]
     SqlvalueFunctionOpUndefined = 0,
     SvfopCurrentDate = 1,
     SvfopCurrentTime = 2,
@@ -9719,12 +9495,6 @@ pub enum SqlValueFunctionOp {
     SvfopSessionUser = 13,
     SvfopCurrentCatalog = 14,
     SvfopCurrentSchema = 15,
-}
-
-impl Default for SqlValueFunctionOp {
-    fn default() -> Self {
-        Self::SqlvalueFunctionOpUndefined
-    }
 }
 
 impl From<SqlValueFunctionOp> for i32 {
@@ -9812,9 +9582,10 @@ impl SqlValueFunctionOp {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum XmlExprOp {
+    #[default]
     Undefined = 0,
     IsXmlconcat = 1,
     IsXmlelement = 2,
@@ -9824,12 +9595,6 @@ pub enum XmlExprOp {
     IsXmlroot = 6,
     IsXmlserialize = 7,
     IsDocument = 8,
-}
-
-impl Default for XmlExprOp {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<XmlExprOp> for i32 {
@@ -9896,18 +9661,13 @@ impl XmlExprOp {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum XmlOptionType {
+    #[default]
     Undefined = 0,
     XmloptionDocument = 1,
     XmloptionContent = 2,
-}
-
-impl Default for XmlOptionType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<XmlOptionType> for i32 {
@@ -9956,20 +9716,15 @@ impl XmlOptionType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonEncoding {
+    #[default]
     Undefined = 0,
     JsEncDefault = 1,
     JsEncUtf8 = 2,
     JsEncUtf16 = 3,
     JsEncUtf32 = 4,
-}
-
-impl Default for JsonEncoding {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonEncoding> for i32 {
@@ -10024,19 +9779,14 @@ impl JsonEncoding {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonFormatType {
+    #[default]
     Undefined = 0,
     JsFormatDefault = 1,
     JsFormatJson = 2,
     JsFormatJsonb = 3,
-}
-
-impl Default for JsonFormatType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonFormatType> for i32 {
@@ -10088,9 +9838,10 @@ impl JsonFormatType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonConstructorType {
+    #[default]
     Undefined = 0,
     JsctorJsonObject = 1,
     JsctorJsonArray = 2,
@@ -10099,12 +9850,6 @@ pub enum JsonConstructorType {
     JsctorJsonParse = 5,
     JsctorJsonScalar = 6,
     JsctorJsonSerialize = 7,
-}
-
-impl Default for JsonConstructorType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonConstructorType> for i32 {
@@ -10168,20 +9913,15 @@ impl JsonConstructorType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonValueType {
+    #[default]
     Undefined = 0,
     JsTypeAny = 1,
     JsTypeObject = 2,
     JsTypeArray = 3,
     JsTypeScalar = 4,
-}
-
-impl Default for JsonValueType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonValueType> for i32 {
@@ -10236,20 +9976,15 @@ impl JsonValueType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonWrapper {
+    #[default]
     Undefined = 0,
     JswUnspec = 1,
     JswNone = 2,
     JswConditional = 3,
     JswUnconditional = 4,
-}
-
-impl Default for JsonWrapper {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonWrapper> for i32 {
@@ -10304,9 +10039,10 @@ impl JsonWrapper {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonBehaviorType {
+    #[default]
     Undefined = 0,
     JsonBehaviorNull = 1,
     JsonBehaviorError = 2,
@@ -10317,12 +10053,6 @@ pub enum JsonBehaviorType {
     JsonBehaviorEmptyArray = 7,
     JsonBehaviorEmptyObject = 8,
     JsonBehaviorDefault = 9,
-}
-
-impl Default for JsonBehaviorType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonBehaviorType> for i32 {
@@ -10392,20 +10122,15 @@ impl JsonBehaviorType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JsonExprOp {
+    #[default]
     Undefined = 0,
     JsonExistsOp = 1,
     JsonQueryOp = 2,
     JsonValueOp = 3,
     JsonTableOp = 4,
-}
-
-impl Default for JsonExprOp {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JsonExprOp> for i32 {
@@ -10460,18 +10185,13 @@ impl JsonExprOp {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum NullTestType {
+    #[default]
     Undefined = 0,
     IsNull = 1,
     IsNotNull = 2,
-}
-
-impl Default for NullTestType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<NullTestType> for i32 {
@@ -10520,9 +10240,10 @@ impl NullTestType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum BoolTestType {
+    #[default]
     Undefined = 0,
     IsTrue = 1,
     IsNotTrue = 2,
@@ -10530,12 +10251,6 @@ pub enum BoolTestType {
     IsNotFalse = 4,
     IsUnknown = 5,
     IsNotUnknown = 6,
-}
-
-impl Default for BoolTestType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<BoolTestType> for i32 {
@@ -10596,19 +10311,14 @@ impl BoolTestType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum MergeMatchKind {
+    #[default]
     Undefined = 0,
     MergeWhenMatched = 1,
     MergeWhenNotMatchedBySource = 2,
     MergeWhenNotMatchedByTarget = 3,
-}
-
-impl Default for MergeMatchKind {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<MergeMatchKind> for i32 {
@@ -10660,9 +10370,10 @@ impl MergeMatchKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum CmdType {
+    #[default]
     Undefined = 0,
     CmdUnknown = 1,
     CmdSelect = 2,
@@ -10672,12 +10383,6 @@ pub enum CmdType {
     CmdMerge = 6,
     CmdUtility = 7,
     CmdNothing = 8,
-}
-
-impl Default for CmdType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<CmdType> for i32 {
@@ -10744,9 +10449,10 @@ impl CmdType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum JoinType {
+    #[default]
     Undefined = 0,
     JoinInner = 1,
     JoinLeft = 2,
@@ -10757,12 +10463,6 @@ pub enum JoinType {
     JoinRightAnti = 7,
     JoinUniqueOuter = 8,
     JoinUniqueInner = 9,
-}
-
-impl Default for JoinType {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<JoinType> for i32 {
@@ -10832,20 +10532,15 @@ impl JoinType {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AggStrategy {
+    #[default]
     Undefined = 0,
     AggPlain = 1,
     AggSorted = 2,
     AggHashed = 3,
     AggMixed = 4,
-}
-
-impl Default for AggStrategy {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AggStrategy> for i32 {
@@ -10900,19 +10595,14 @@ impl AggStrategy {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum AggSplit {
+    #[default]
     Undefined = 0,
     AggsplitSimple = 1,
     AggsplitInitialSerial = 2,
     AggsplitFinalDeserial = 3,
-}
-
-impl Default for AggSplit {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<AggSplit> for i32 {
@@ -10964,20 +10654,15 @@ impl AggSplit {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SetOpCmd {
+    #[default]
     Undefined = 0,
     SetopcmdIntersect = 1,
     SetopcmdIntersectAll = 2,
     SetopcmdExcept = 3,
     SetopcmdExceptAll = 4,
-}
-
-impl Default for SetOpCmd {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SetOpCmd> for i32 {
@@ -11032,18 +10717,13 @@ impl SetOpCmd {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum SetOpStrategy {
+    #[default]
     Undefined = 0,
     SetopSorted = 1,
     SetopHashed = 2,
-}
-
-impl Default for SetOpStrategy {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<SetOpStrategy> for i32 {
@@ -11092,19 +10772,14 @@ impl SetOpStrategy {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum OnConflictAction {
+    #[default]
     Undefined = 0,
     OnconflictNone = 1,
     OnconflictNothing = 2,
     OnconflictUpdate = 3,
-}
-
-impl Default for OnConflictAction {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<OnConflictAction> for i32 {
@@ -11156,19 +10831,14 @@ impl OnConflictAction {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum LimitOption {
+    #[default]
     Undefined = 0,
     Default = 1,
     Count = 2,
     WithTies = 3,
-}
-
-impl Default for LimitOption {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<LimitOption> for i32 {
@@ -11220,21 +10890,16 @@ impl LimitOption {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum LockClauseStrength {
+    #[default]
     Undefined = 0,
     LcsNone = 1,
     LcsForkeyshare = 2,
     LcsForshare = 3,
     LcsFornokeyupdate = 4,
     LcsForupdate = 5,
-}
-
-impl Default for LockClauseStrength {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<LockClauseStrength> for i32 {
@@ -11292,19 +10957,14 @@ impl LockClauseStrength {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum LockWaitPolicy {
+    #[default]
     Undefined = 0,
     LockWaitBlock = 1,
     LockWaitSkip = 2,
     LockWaitError = 3,
-}
-
-impl Default for LockWaitPolicy {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<LockWaitPolicy> for i32 {
@@ -11356,20 +11016,15 @@ impl LockWaitPolicy {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum LockTupleMode {
+    #[default]
     Undefined = 0,
     LockTupleKeyShare = 1,
     LockTupleShare = 2,
     LockTupleNoKeyExclusive = 3,
     LockTupleExclusive = 4,
-}
-
-impl Default for LockTupleMode {
-    fn default() -> Self {
-        Self::Undefined
-    }
 }
 
 impl From<LockTupleMode> for i32 {
@@ -11424,20 +11079,15 @@ impl LockTupleMode {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum KeywordKind {
+    #[default]
     NoKeyword = 0,
     UnreservedKeyword = 1,
     ColNameKeyword = 2,
     TypeFuncNameKeyword = 3,
     ReservedKeyword = 4,
-}
-
-impl Default for KeywordKind {
-    fn default() -> Self {
-        Self::NoKeyword
-    }
 }
 
 impl From<KeywordKind> for i32 {
@@ -11492,9 +11142,10 @@ impl KeywordKind {
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum Token {
+    #[default]
     Nul = 0,
     Ascii36 = 36,
     Ascii37 = 37,
@@ -12037,12 +11688,6 @@ pub enum Token {
     ModePlpgsqlAssign2 = 776,
     ModePlpgsqlAssign3 = 777,
     Uminus = 778,
-}
-
-impl Default for Token {
-    fn default() -> Self {
-        Self::Nul
-    }
 }
 
 impl From<Token> for i32 {

@@ -352,9 +352,7 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             // the whole run also preserves UTF-8 boundaries without decoding.
             i += 1;
             while let Some(&nb) = bytes.get(i) {
-                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
-                    i += 1;
-                } else if nb >= 0x80 {
+                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' || nb >= 0x80 {
                     i += 1;
                 } else {
                     break;
@@ -820,7 +818,8 @@ mod tests {
     #[test]
     fn operator_scan_tokens_match_pg17() {
         // Expected spans and token values come from pg_query 6.1.1 dump-scan.
-        let cases: &[(&str, &[(i32, i32, PgToken)])] = &[
+        type Case = (&'static str, &'static [(i32, i32, PgToken)]);
+        let cases: &[Case] = &[
             (
                 "a+-b",
                 &[
