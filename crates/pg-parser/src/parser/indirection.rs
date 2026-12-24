@@ -84,8 +84,6 @@ struct OpenSubscript {
     uidx: Option<Box<Node>>,
     /// The `A_Indices` height so far: one more than its highest bound.
     height: usize,
-    /// The token index the bound being read starts at.
-    item_start: usize,
 }
 
 impl Parser<'_> {
@@ -180,10 +178,9 @@ impl Parser<'_> {
                         if self.peek().is_some_and(|t| t.kind == TokenKind::RBracket) {
                             continue;
                         }
-                        open.item_start = self.pos;
                         return Ok(true);
                     }
-                    t => return Err(self.after_subscript_bound(t, open.item_start)),
+                    t => return Err(self.after_subscript_bound(t)),
                 }
             }
             let Some(t) = self.peek() else {
@@ -212,14 +209,12 @@ impl Parser<'_> {
                 lidx: None,
                 uidx: None,
                 height: 0,
-                item_start: self.pos,
             };
             match self.peek() {
                 // `[:` : a slice with no lower bound.
                 Some(c) if c.kind == TokenKind::Colon => {
                     self.bump();
                     open.slice = true;
-                    open.item_start = self.pos;
                     let empty = self.peek().is_some_and(|t| t.kind == TokenKind::RBracket);
                     ind.open = Some(open);
                     if !empty {
@@ -284,8 +279,8 @@ impl Parser<'_> {
     }
 
     /// The error for `token`, which is not `]` or a slice's first `:`, after
-    /// a subscript bound that started at token `start`. The oracle rejects
-    /// `;` and the end of input (`SELECT a[1;`, `SELECT a[1`), what
+    /// a subscript bound. The oracle rejects `;` and the end of input
+    /// (`SELECT a[1;`, `SELECT a[1`), what
     /// [`ends_expression`] names (`SELECT a[1 2]`, `SELECT a[b c]`,
     /// `SELECT a[1:2 'x']`, `SELECT a[b[1] 'x']`), `,` (`SELECT a[1,2]`),
     /// `)` (`SELECT a[1)`), a second `:` (`SELECT a[1:2:3]`), `AS`
@@ -293,18 +288,17 @@ impl Parser<'_> {
     /// gram.y a bound is followed only by `]` or `:`, so none of them can
     /// continue it: `,` and `)` close nothing opened inside the brackets,
     /// `AS` after an `a_expr` outside parentheses is only `target_el`'s,
-    /// and `NULLS_LA` is only in `opt_nulls_order`. A string or `$n` after
-    /// a bare name is a typed literal (`SELECT a[b 'x']`), not built yet; so
-    /// is an operator or another keyword.
+    /// and `NULLS_LA` is only in `opt_nulls_order`. An operator or another
+    /// keyword may go on with the bound, which is not built yet.
     #[cold]
     #[inline(never)]
-    fn after_subscript_bound(&self, token: Option<&Token>, start: usize) -> Error {
+    fn after_subscript_bound(&self, token: Option<&Token>) -> Error {
         match token {
             Some(t)
                 if matches!(
                     t.kind,
                     TokenKind::Semicolon | TokenKind::Comma | TokenKind::RParen | TokenKind::Colon
-                ) || ends_expression(t, self.is_bare_name(start))
+                ) || ends_expression(t)
                     || is_keyword(t, PgToken::As)
                     || is_keyword(t, PgToken::NullsLa) =>
             {
@@ -589,18 +583,11 @@ mod tests {
         }
     }
 
-    /// The oracle accepts each one with grammar not built yet: a typed
-    /// literal after a qualified name (`func_name Sconst`, and patch 01's
-    /// `func_name PARAM`), an operator or a keyword inside brackets, a
-    /// clause after a target `*`.
+    /// The oracle accepts each one with grammar not built yet: an operator
+    /// or a keyword inside brackets, a clause after a target `*`.
     #[test]
     fn unbuilt_neighbors_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a.b 'x'", 11),
-            ("SELECT a.b.c $1", 13),
-            ("SELECT (a.b 'x')", 12),
-            ("SELECT a[b 'x']", 11),
-            ("SELECT a[b.c 'x']", 13),
             ("SELECT a[1 + 2]", 11),
             ("SELECT a[b IS NULL]", 11),
             ("SELECT * FROM t", 9),

@@ -1,8 +1,6 @@
 //! Names: the value of a name token, and which tokens are names (the
 //! keyword classes of `gram.y`'s name nonterminals).
 
-use super::expr::{class, Class};
-use super::indirection::is_star;
 use super::{internal, Parser};
 use crate::error::Result;
 use crate::keywords::{KeywordInfo, KEYWORDS};
@@ -11,29 +9,34 @@ use crate::protobuf::{KeywordKind, Token as PgToken};
 use crate::values::ident;
 
 impl Parser<'_> {
-    /// Whether the expression that started at token `start` and ended just
-    /// before the cursor is a column-reference name with no parentheses and
-    /// no subscript or `*`: IDENT or a [`is_col_id`] keyword, then any number
-    /// of `.attr_name`. A string or `$n` after it may be a typed literal
-    /// (`SELECT abort 'x'`, `SELECT int 'x'`, `SELECT a.b 'x'`; with
-    /// libpg_query's patch 01, `func_name PARAM`: `SELECT a.b $1`). After a
-    /// subscript or a `*` the oracle rejects one (`SELECT a[1] 'x'`,
-    /// `SELECT a.* $1`): gram.y's `check_func_name` takes only names.
-    pub(super) fn is_bare_name(&self, start: usize) -> bool {
-        let Some(tokens) = self.tokens.get(start..self.pos) else {
-            return false;
+    /// The `func_name` that starts at the cursor, if one does: the token
+    /// index just past it. gram.y's `func_name: type_function_name | ColId
+    /// indirection`, where only names count: `check_func_name` rejects a
+    /// subscript or `*` in the indirection. So it is one
+    /// [`is_type_function_name`] token, or an [`is_col_id`] token and one or
+    /// more `.attr_name` ([`is_col_label`]), and a `.*` or `[` ends it.
+    ///
+    /// A `func_name` is the type of a typed literal when a string, `$n` or
+    /// `(` follows it (parser/typename.rs). Before anything else it is no
+    /// `func_name`: a ColId (and its `.attr_name` parts) is a column
+    /// reference, which parser/indirection.rs reads, and the oracle rejects
+    /// a string or `$n` after that (`SELECT a[1] 'x'`, `SELECT a.* $1`,
+    /// `SELECT coalesce 'x'`).
+    pub(super) fn func_name_end(&self) -> Option<usize> {
+        let first = self.tokens.get(self.pos)?;
+        let mut end = self.pos + 1;
+        while let (Some(dot), Some(attr)) = (self.tokens.get(end), self.tokens.get(end + 1)) {
+            if dot.kind != TokenKind::Dot || !is_col_label(&attr.kind) {
+                break;
+            }
+            end += 2;
+        }
+        let name = if end == self.pos + 1 {
+            is_type_function_name(&first.kind)
+        } else {
+            is_col_id(&first.kind)
         };
-        let Some((first, attrs)) = tokens.split_first() else {
-            return false;
-        };
-        // The expression parsed, so each `.` has an attr_name or `*` after it.
-        (class(first) == Class::Name || is_col_id(&first.kind))
-            && attrs.len() % 2 == 0
-            && attrs
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|[dot, attr]| dot.kind == TokenKind::Dot && !is_star(self.sql, attr))
+        name.then_some(end)
     }
 
     /// The name of the name token `token` at the cursor ([`Parser::name_value`]),
@@ -106,7 +109,10 @@ impl Parser<'_> {
 // `is_col_label`; column references and aliases (parser/expr.rs and
 // parser/mod.rs, M2c-8) call `is_col_id`, `is_col_label` and
 // `is_bare_col_label`; an indirection's `attr_name` (parser/indirection.rs,
-// M2c-9) calls `is_col_label`. `is_non_reserved_word` is for later slices.
+// M2c-9) calls `is_col_label`; a typed literal's `func_name` and a named
+// argument's `param_name` (`Parser::func_name_end`, parser/typename.rs,
+// M2c-11) call `is_type_function_name`, `is_col_id` and `is_col_label`.
+// `is_non_reserved_word` is for later slices.
 
 /// What a token is to `gram.y`'s name rules.
 enum NameToken {

@@ -63,19 +63,19 @@ pub(super) fn class(token: &Token) -> Class {
 /// - a name: always inside parentheses (`SELECT (a "b")`,
 ///   `SELECT (abort b)`) and after an alias (`SELECT 1 "a" b`,
 ///   `SELECT 1 abort b`); right after a target it is the alias;
-/// - a string or `$n`: unless `bare_name`, i.e. the expression is one
-///   name (IDENT or a ColId keyword), maybe qualified with `.name` parts,
-///   not in parentheses and with no subscript or `*`
-///   ([`Parser::is_bare_name`]). Then it may be a typed literal
-///   (`SELECT a 'x'`, `SELECT "a" $1`, `SELECT abort 'x'`,
-///   `SELECT a.b 'x'`), which is not built yet (M2c).
+/// - a string or `$n`: always. After a `func_name` it is a typed literal,
+///   which [`Parser::parse_expr`] reads before the expression ends
+///   (parser/typename.rs, M2c-11). So one that is left after an expression
+///   follows something that is no `func_name`: a constant, a cast, a
+///   subscript or `*`, a col_name keyword alone (`SELECT 'a' 'b'`,
+///   `SELECT a::t 'x'`, `SELECT a[1] 'x'`, `SELECT a.* $1`,
+///   `SELECT coalesce 'x'`), or a typed literal (`SELECT a 'x' 'y'`).
 ///
 /// A keyword is [`Class::Other`], never rejected here: the alias rules in
 /// parser/mod.rs decide what a keyword after an expression is.
-pub(super) fn ends_expression(token: &Token, bare_name: bool) -> bool {
+pub(super) fn ends_expression(token: &Token) -> bool {
     match class(token) {
-        Class::Number | Class::BitString | Class::Name => true,
-        Class::String | Class::Param => !bare_name,
+        Class::Number | Class::BitString | Class::Name | Class::String | Class::Param => true,
         Class::Other => false,
     }
 }
@@ -85,11 +85,13 @@ impl Parser<'_> {
     /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
     /// `:: Typename` ([`Parser::parse_typecasts`] reads both); or
     /// `CAST '(' expr AS Typename ')'` and any number of `:: Typename`
-    /// ([`Parser::parse_cast_expr`]). Parentheses make no `Node`. Sets
-    /// [`Parser::height`].
+    /// ([`Parser::parse_cast_expr`]); or a typed literal and any number of
+    /// `:: Typename` ([`Parser::parse_typed_literal`]). Parentheses make no
+    /// `Node`. Sets [`Parser::height`].
     ///
     /// The recursion (this, [`Parser::parse_paren_expr`],
-    /// [`Parser::parse_cast_expr`] and the type modifiers of a cast) passes
+    /// [`Parser::parse_cast_expr`], [`Parser::parse_typed_literal`] and the
+    /// type modifiers of a cast or a typed literal) passes
     /// only a `Box`: a `Node` is 584 bytes, and a
     /// debug frame holding a few of them costs kilobytes of stack per level.
     /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
@@ -100,6 +102,9 @@ impl Parser<'_> {
             Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
             // `CAST '(' a_expr AS Typename ')'` and the casts after it.
             Some(cast) if is_keyword(cast, PgToken::Cast) => return self.parse_cast_expr(),
+            // `text 'x'`, `a.b(1) $1`, `INTERVAL '1' DAY`, `N'x'`, ..., and
+            // the casts after it (parser/typename.rs).
+            _ if self.at_typed_literal() => return self.parse_typed_literal(),
             token => {
                 self.height = 0;
                 self.parse_atom(token)
@@ -135,7 +140,7 @@ impl Parser<'_> {
     /// `WITH_LA` can start other constructs (`NOT_LA a_expr`, a `WITH`
     /// clause), so they are Unsupported.
     #[inline(never)]
-    fn parse_atom(&mut self, token: Option<&Token>) -> Result<Box<Node>> {
+    pub(super) fn parse_atom(&mut self, token: Option<&Token>) -> Result<Box<Node>> {
         let Some(token) = token else {
             return Err(self.syntax(None));
         };
@@ -220,37 +225,31 @@ impl Parser<'_> {
             return Err(e);
         }
         self.bump();
-        let start = self.pos;
         let inner = self.parse_expr();
         self.leave();
         match inner {
-            Ok(inner) => self.close_paren(inner, start),
+            Ok(inner) => self.close_paren(inner),
             Err(e) => Err(e),
         }
     }
 
-    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`],
-    /// which started at token `start`.
+    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`].
     ///
     /// After the inner expression the oracle rejects what
     /// [`ends_expression`] names (`SELECT (1 2)`, `SELECT (a b)`,
     /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`) and the
     /// end of input (`SELECT (1`). Anything else may be valid (`,` makes a
-    /// row, an operator, a typed literal `(a 'x')`, ...), so it is
-    /// Unsupported. (`.` and `[` never get here: the inner expression's
-    /// indirection list took them, or rejected them after a constant or a
-    /// cast.)
+    /// row, an operator, ...), so it is Unsupported. (`.` and `[` never get
+    /// here: the inner expression's indirection list took them, or rejected
+    /// them after a constant, a cast or a typed literal.)
     #[inline(never)]
-    fn close_paren(&mut self, inner: Box<Node>, start: usize) -> Result<Box<Node>> {
+    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
                 Ok(inner)
             }
-            Some(t)
-                if t.kind == TokenKind::Semicolon
-                    || ends_expression(t, self.is_bare_name(start)) =>
-            {
+            Some(t) if t.kind == TokenKind::Semicolon || ends_expression(t) => {
                 Err(self.syntax(Some(t)))
             }
             Some(t) => Err(self.unsupported(t, "token inside parentheses")),

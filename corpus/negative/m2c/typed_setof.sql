@@ -1,0 +1,1 @@
+SELECT setof int 'x'

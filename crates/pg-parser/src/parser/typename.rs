@@ -1,5 +1,7 @@
-//! Type names (`gram.y`'s `Typename`) and the postfix cast
-//! `a_expr TYPECAST Typename`.
+//! Type names (`gram.y`'s `Typename`), the postfix cast
+//! `a_expr TYPECAST Typename`, `CAST(a_expr AS Typename)` and the typed
+//! literals of `AexprConst` (`text 'x'`, `INTERVAL '1' DAY`, `N'x'`,
+//! `a.b(1) $1`: [`Parser::parse_typed_literal`]).
 //!
 //! Built here (vendored `third_party/postgresql/gram.y`, REL_17_4; the
 //! libpg_query patches do not touch these rules):
@@ -38,7 +40,7 @@
 //! never a name ([`is_type_function_name`] and [`is_col_label`] reject it):
 //! the oracle rejects `SELECT 1::nulls first` and `SELECT 1::a.with time`.
 
-use super::expr::ends_expression;
+use super::expr::{class, ends_expression, Class};
 use super::indirection::Indirection;
 use super::names::{is_col_label, is_type_function_name};
 use super::{internal, is_keyword, offset_i32, Parser};
@@ -164,6 +166,9 @@ struct Casts {
     /// The `CAST '(' a_expr AS Typename ')'` the chain starts with, until
     /// its `)` is read.
     func: Option<FuncCast>,
+    /// Whether the `(` of a typed literal's type modifiers was just read,
+    /// so the caller parses the first one next ([`Parser::open_typed_literal`]).
+    first_item: bool,
     /// The error that ended the chain, if any ([`Parser::finish_casts`]
     /// returns it).
     error: Option<Error>,
@@ -175,25 +180,111 @@ struct Casts {
 enum FuncCast {
     /// After the `(`: the `a_expr` is next.
     Open { cast_at: usize },
-    /// The `a_expr`, which starts at token `start`, is being parsed: the
-    /// next item is it.
-    Operand { cast_at: usize, start: usize },
+    /// The `a_expr` is being parsed: the next item is it.
+    Operand { cast_at: usize },
     /// After the `a_expr`: `AS` is next.
-    As { cast_at: usize, start: usize },
+    As { cast_at: usize },
     /// After the `Typename`: the `)` is next.
     Typename,
 }
 
-/// A cast inside its `(expr_list)` of type modifiers.
+/// A cast or a typed literal inside its `(expr_list)` of type modifiers.
 struct OpenCast {
-    /// The index of its `::` token.
+    /// The index of its `::` token, or of a typed literal's first token.
     cast_at: usize,
     /// Its type name; the modifiers read so far are in `typmods`.
     type_name: Box<TypeName>,
     /// The height of its deepest modifier so far.
     typmods_height: usize,
-    /// The index of the token the current modifier starts at.
-    item_start: usize,
+    /// For a typed literal, what its `)` must be checked for.
+    literal: Option<Literal>,
+}
+
+/// A typed literal's type modifiers (`AexprConst`): `func_name '('
+/// func_arg_list opt_sort_clause ')' Sconst`, or `BIT [VARYING]`, `DECIMAL`,
+/// `DEC` or `NUMERIC` with `'(' expr_list ')'`.
+#[derive(Clone, Copy, Default)]
+struct Literal {
+    /// The token index of a `func_name`'s `(`. Its `func_arg_list` is also a
+    /// function call's (`func_application`), so with no string or `$n`
+    /// after the `)` it is a function call, not built yet (M2e).
+    call: Option<usize>,
+    /// The byte offset of the first named argument (`param_name => a_expr`
+    /// or `param_name := a_expr`), which gram.y's action rejects once the
+    /// string is read: "type modifier cannot have parameter name".
+    named: Option<usize>,
+    /// `ConstInterval Sconst opt_interval`: the fields come after the value.
+    fields: bool,
+}
+
+/// What starts the typed literal at the cursor
+/// ([`Parser::typed_literal_start`]).
+#[derive(Clone, Copy)]
+enum LiteralStart {
+    /// `N'...'`: the lexer's `NCHAR` token, then the string.
+    National,
+    /// A `ConstTypename` keyword and a token after it that only that type
+    /// takes ([`const_type_start`]).
+    Const,
+    /// `INTERVAL`, then a string, `$n` or `(`.
+    Interval,
+    /// A `func_name` that ends before token `end`
+    /// ([`Parser::func_name_end`]), then a string, `$n` or `(`.
+    FuncName { end: usize },
+}
+
+/// Whether `token` can be a typed literal's value: `Sconst`, or `PARAM`
+/// with libpg_query's patch 01 (`makeParamRefCast`).
+fn is_literal_value(token: &Token) -> bool {
+    matches!(class(token), Class::String | Class::Param)
+}
+
+/// Whether the `ConstTypename` or `ConstInterval` keyword `id`, with `next`
+/// after it, starts a typed literal.
+///
+/// These keywords are col_name keywords (`DOUBLE` is unreserved), so each
+/// is also a ColId: `SELECT int`, `SELECT int.b` and `SELECT int.b 'x'`
+/// are a column reference and a `func_name`. gram.y has `%expect 0`, so
+/// after one of them a token that only its type rule takes always goes on
+/// with the type, and the type then needs a string or `$n`: the oracle
+/// rejects `SELECT float(1)`, `SELECT numeric(1) 1`, `SELECT bit varying`,
+/// `SELECT char(3)`, `SELECT national char`, `SELECT time with time zone`,
+/// `SELECT interval(3)` and `SELECT double precision` (corpus/negative/m2c).
+/// `(` after `INT`, `INTEGER`, `SMALLINT`, `BIGINT`, `REAL` or `BOOLEAN` is
+/// no rule's at all: these are no `func_name`, and no rule lets `(` follow
+/// a column reference, so the type is read and the oracle's syntax error is
+/// at the `(` (`SELECT int(1)`, `SELECT boolean(1) 'x'`). `JSON '('` is the
+/// JSON constructor (`SELECT json(1)`), not built yet, and `DOUBLE` without
+/// `PRECISION` is a `func_name` (`SELECT double 'x'`).
+fn const_type_start(id: PgToken, next: &Token) -> Option<LiteralStart> {
+    let value = is_literal_value(next);
+    let paren = next.kind == TokenKind::LParen;
+    let keyword = |ids: &[PgToken]| ids.iter().any(|&k| is_keyword(next, k));
+    let commits = match id {
+        PgToken::IntP
+        | PgToken::Integer
+        | PgToken::Smallint
+        | PgToken::Bigint
+        | PgToken::Real
+        | PgToken::BooleanP
+        | PgToken::FloatP
+        | PgToken::DecimalP
+        | PgToken::Dec
+        | PgToken::Numeric
+        | PgToken::Varchar => value || paren,
+        PgToken::Json => value,
+        PgToken::Bit | PgToken::Character | PgToken::CharP | PgToken::Nchar => {
+            value || paren || keyword(&[PgToken::Varying])
+        }
+        PgToken::Time | PgToken::Timestamp => {
+            value || paren || keyword(&[PgToken::WithLa, PgToken::WithoutLa])
+        }
+        PgToken::DoubleP => keyword(&[PgToken::Precision]),
+        PgToken::National => keyword(&[PgToken::Character, PgToken::CharP]),
+        PgToken::Interval => return (value || paren).then_some(LiteralStart::Interval),
+        _ => false,
+    };
+    commits.then_some(LiteralStart::Const)
 }
 
 impl Parser<'_> {
@@ -255,6 +346,7 @@ impl Parser<'_> {
             height: self.height,
             open: None,
             func: None,
+            first_item: false,
             error: None,
         })
     }
@@ -309,8 +401,281 @@ impl Parser<'_> {
             height: 0,
             open: None,
             func: Some(FuncCast::Open { cast_at }),
+            first_item: false,
             error,
         })
+    }
+
+    /// Whether a typed literal starts at the cursor
+    /// ([`Parser::typed_literal_start`]). A `bool`, not the kind: this is
+    /// asked in [`Parser::parse_expr`], whose frame is on the recursion.
+    #[inline(never)]
+    pub(super) fn at_typed_literal(&self) -> bool {
+        self.typed_literal_start().is_some()
+    }
+
+    /// Whether a typed literal (`AexprConst`, M2c-11) starts at the cursor,
+    /// and its kind. Each kind is decided by the token after the type's
+    /// first token, or after its `func_name`, so this never reads past the
+    /// one name chain that the literal or the column reference then reads.
+    fn typed_literal_start(&self) -> Option<LiteralStart> {
+        let token = self.peek()?;
+        match token.kind {
+            TokenKind::NationalChar => return Some(LiteralStart::National),
+            TokenKind::Keyword { token: id, .. } => {
+                let next = self.tokens.get(self.pos + 1);
+                if let Some(start) = next.and_then(|next| const_type_start(id, next)) {
+                    return Some(start);
+                }
+            }
+            _ => {}
+        }
+        let end = self.func_name_end()?;
+        let after = self.tokens.get(end)?;
+        (is_literal_value(after) || after.kind == TokenKind::LParen)
+            .then_some(LiteralStart::FuncName { end })
+    }
+
+    /// The typed literal at the cursor ([`Parser::at_typed_literal`]), then
+    /// zero or more `:: Typename`. gram.y (`AexprConst`, with libpg_query's
+    /// patch 01):
+    ///
+    /// - `func_name Sconst`, `func_name '(' func_arg_list opt_sort_clause
+    ///   ')' Sconst`: `makeTypeNameFromNameList` at the name's first token,
+    ///   the arguments as its typmods;
+    /// - `ConstTypename Sconst`: `Numeric`, `ConstBit`, `ConstCharacter`,
+    ///   `ConstDatetime` or `JsonType`. A `BIT` or `CHAR` with no length
+    ///   has no typmods here (`ConstBit`, `ConstCharacter`);
+    /// - `ConstInterval Sconst opt_interval`, `ConstInterval '(' Iconst ')'
+    ///   Sconst`: the typmods of a cast to `interval` with the same fields
+    ///   or precision;
+    /// - `N'...'`: scan.l makes `NCHAR` and a string, so `ConstCharacter`;
+    /// - each with `PARAM` for `Sconst` (patch 01's `makeParamRefCast`).
+    ///
+    /// Each is `makeStringConstCast` (or `makeParamRefCast`): a `TypeCast`
+    /// at location -1 of an `AConst` string (or `ParamRef`) at its own
+    /// token. It is a `c_expr` with no indirection, so the oracle rejects
+    /// `.`, `[` and `(` after it (`SELECT text 'x'.a`, `text 'x'[1]`,
+    /// `text 'x'(1)`, `interval 'x' day(1)`); in parentheses it takes them.
+    ///
+    /// **Typed literal or function call.** A `func_name '('` is a typed
+    /// literal only if a string or `$n` follows its `)`; otherwise the same
+    /// tokens are `func_application` (a function call, M2e). Both read the
+    /// same `func_arg_list`, so the arguments are read once, as type
+    /// modifiers, and the token after the `)` decides; with no string or
+    /// `$n` there it is Unsupported at the `(`. What only a function call
+    /// takes is Unsupported where it is: `()`, `*`, `ALL`, `DISTINCT`,
+    /// `VARIADIC`, `ORDER BY`. A named argument is kept and rejected once
+    /// the string is read, as gram.y's action does.
+    ///
+    /// **Stack.** One level of type modifiers is this frame and one
+    /// [`Parser::parse_expr`], with the loop of [`Parser::parse_cast_expr`];
+    /// the rest is in [`Parser::open_typed_literal`] and the cast steps.
+    #[inline(never)]
+    pub(super) fn parse_typed_literal(&mut self) -> Result<Box<Node>> {
+        let mut casts = self.open_typed_literal();
+        while self.cast_step(&mut casts) {
+            let item = self.parse_expr();
+            self.push_item(&mut casts, item);
+        }
+        self.finish_casts(&mut casts)
+    }
+
+    /// The state for [`Parser::parse_typed_literal`]: the literal's type,
+    /// and either the whole literal or its open type modifiers. An error
+    /// waits in the state. (The kind is found again here, not passed down:
+    /// a value held across the call would cost stack in
+    /// [`Parser::parse_expr`], which is on the recursion.)
+    #[inline(never)]
+    fn open_typed_literal(&mut self) -> Box<Casts> {
+        let mut casts = Box::new(Casts {
+            arg: None,
+            list: None,
+            height: 0,
+            open: None,
+            func: None,
+            first_item: false,
+            error: None,
+        });
+        let result = match self.typed_literal_start() {
+            Some(start) => self.read_literal_type(&mut casts, start),
+            None => Err(self.cast_internal()),
+        };
+        if let Err(e) = result {
+            casts.error = Some(e);
+        }
+        casts
+    }
+
+    /// [`Parser::open_typed_literal`], with `?`.
+    fn read_literal_type(&mut self, casts: &mut Casts, start: LiteralStart) -> Result<()> {
+        let type_at = self.pos;
+        let Some(first) = self.peek() else {
+            return Err(self.cast_internal());
+        };
+        let location = offset_i32(first.span.start)?;
+        let mut literal = Literal::default();
+        let (type_name, modifiers) = match start {
+            LiteralStart::National => {
+                self.bump();
+                (system_type_name("bpchar", Vec::new(), location), false)
+            }
+            LiteralStart::Const => self.parse_const_type_name(first, location)?,
+            LiteralStart::Interval => {
+                self.bump();
+                let typmods = match self.parse_opt_precision()? {
+                    Some(precision) => vec![int_const(INTERVAL_FULL_RANGE, -1), precision],
+                    None => {
+                        literal.fields = true;
+                        Vec::new()
+                    }
+                };
+                (system_type_name("interval", typmods, location), false)
+            }
+            LiteralStart::FuncName { end } => {
+                // A name, then `.` and a name: func_name_end checked them.
+                let mut names = Vec::new();
+                while self.pos < end {
+                    if let Some(t) = self.peek().filter(|t| t.kind != TokenKind::Dot) {
+                        names.push(string_node(self.name_value(t)?));
+                    }
+                    self.bump();
+                }
+                literal.call = self
+                    .peek()
+                    .is_some_and(|t| t.kind == TokenKind::LParen)
+                    .then_some(self.pos);
+                (
+                    type_name(names, Vec::new(), location),
+                    literal.call.is_some(),
+                )
+            }
+        };
+        match self.peek() {
+            Some(open) if modifiers && open.kind == TokenKind::LParen => {
+                self.enter(open)?;
+                self.bump();
+                if literal.call.is_some() {
+                    // `name()` is only a function call: the oracle rejects
+                    // `SELECT a() 'x'`.
+                    if self.peek().is_some_and(|t| t.kind == TokenKind::RParen) {
+                        return Err(self.unsupported(open, "function call"));
+                    }
+                    self.named_argument(&mut literal);
+                }
+                casts.open = Some(OpenCast {
+                    cast_at: type_at,
+                    type_name,
+                    typmods_height: 0,
+                    literal: Some(literal),
+                });
+                casts.first_item = true;
+                Ok(())
+            }
+            _ => self.finish_literal(casts, type_at, *type_name, 0, literal),
+        }
+    }
+
+    /// `ConstTypename` at `first`, the cursor (at `location`), up to its
+    /// `opt_type_modifiers`, and whether it takes them (`BIT`, `DECIMAL`,
+    /// `DEC`, `NUMERIC` before a `(`).
+    fn parse_const_type_name(
+        &mut self,
+        first: &Token,
+        location: i32,
+    ) -> Result<(Box<TypeName>, bool)> {
+        match keyword_id(first) {
+            Some(PgToken::Bit) => {
+                self.bump();
+                Ok(self.parse_bit(location, true))
+            }
+            Some(
+                PgToken::Character
+                | PgToken::CharP
+                | PgToken::Varchar
+                | PgToken::National
+                | PgToken::Nchar,
+            ) => Ok((self.parse_character(first, location, true)?, false)),
+            _ => self.parse_simple_type_name(),
+        }
+    }
+
+    /// `param_name COLON_EQUALS` or `param_name EQUALS_GREATER` at the
+    /// start of an argument of the `func_name` literal `literal`: move past
+    /// it and keep the first one's offset (`func_arg_expr`; `param_name` is
+    /// a `type_function_name`).
+    fn named_argument(&mut self, literal: &mut Literal) {
+        if literal.call.is_none() {
+            return;
+        }
+        let (Some(name), Some(arrow)) = (self.peek(), self.tokens.get(self.pos + 1)) else {
+            return;
+        };
+        if is_type_function_name(&name.kind)
+            && matches!(arrow.kind, TokenKind::ColonEq | TokenKind::EqualsGt)
+        {
+            literal.named.get_or_insert(name.span.start);
+            self.pos += 2;
+        }
+    }
+
+    /// The value (a string or `$n`) of the typed literal whose type is
+    /// `type_name` (first token `type_at`; modifiers `typmods_height` high),
+    /// at the cursor: the `TypeCast`, the height bound, and the check of the
+    /// token after it.
+    ///
+    /// Anything but a string or `$n` there is a syntax error at it (the
+    /// oracle: `SELECT int 'x'` takes one, `SELECT char(3)`,
+    /// `SELECT numeric(1) 1`, `SELECT interval(3) 1`), except after a
+    /// `func_name`'s `)`: that is a function call, Unsupported at its `(`.
+    /// gram.y rejects a named argument after the string is read, so a
+    /// syntax error before it wins (`SELECT a(b => 1 2) 'x'`).
+    fn finish_literal(
+        &mut self,
+        casts: &mut Casts,
+        type_at: usize,
+        mut type_name: TypeName,
+        typmods_height: usize,
+        literal: Literal,
+    ) -> Result<()> {
+        let value = match (self.peek(), literal.call) {
+            (Some(t), _) if is_literal_value(t) => t,
+            (_, Some(open)) => {
+                return Err(match self.tokens.get(open) {
+                    Some(open) => self.unsupported(open, "function call"),
+                    None => self.cast_internal(),
+                })
+            }
+            (t, None) => return Err(self.syntax(t)),
+        };
+        if let Some(offset) = literal.named {
+            return Err(Error::Syntax {
+                message: "type modifier cannot have parameter name".into(),
+                offset,
+            });
+        }
+        let arg = self.parse_atom(Some(value))?;
+        if literal.fields {
+            type_name.typmods = self.parse_opt_interval()?;
+        }
+        let Some(first) = self.tokens.get(type_at) else {
+            return Err(self.cast_internal());
+        };
+        let height = typmods_height + 1;
+        if height > self.max_depth {
+            return Err(self.recursion_limit(first));
+        }
+        if let Some(next) = self.peek() {
+            if matches!(
+                next.kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
+            ) {
+                return Err(self.syntax(Some(next)));
+            }
+        }
+        casts.arg = Some(type_cast(arg, type_name, -1));
+        casts.height = height;
+        Ok(())
     }
 
     /// Read on up to the next subscript bound or type modifier (`true`: the
@@ -320,6 +685,10 @@ impl Parser<'_> {
     fn cast_step(&mut self, casts: &mut Casts) -> bool {
         if casts.error.is_some() {
             return false;
+        }
+        if casts.first_item {
+            casts.first_item = false;
+            return true;
         }
         match self.read_casts(casts) {
             Ok(more) => more,
@@ -370,32 +739,42 @@ impl Parser<'_> {
                 match self.peek() {
                     Some(t) if t.kind == TokenKind::Comma => {
                         self.bump();
-                        open.item_start = self.pos;
+                        if let Some(literal) = open.literal.as_mut() {
+                            self.named_argument(literal);
+                        }
                         return Ok(true);
                     }
                     Some(t) if t.kind == TokenKind::RParen => {
                         self.bump();
                         self.leave();
                     }
-                    t => return Err(self.after_type_modifier(t, open.item_start)),
+                    t => return Err(self.after_type_modifier(t)),
                 }
                 let Some(open) = casts.open.take() else {
                     return Err(self.cast_internal());
                 };
-                self.finish_cast(casts, open.cast_at, *open.type_name, open.typmods_height)?;
+                match open.literal {
+                    Some(literal) => self.finish_literal(
+                        casts,
+                        open.cast_at,
+                        *open.type_name,
+                        open.typmods_height,
+                        literal,
+                    )?,
+                    None => {
+                        self.finish_cast(casts, open.cast_at, *open.type_name, open.typmods_height)?
+                    }
+                }
                 continue;
             }
             match casts.func {
                 Some(FuncCast::Open { cast_at }) => {
-                    casts.func = Some(FuncCast::Operand {
-                        cast_at,
-                        start: self.pos,
-                    });
+                    casts.func = Some(FuncCast::Operand { cast_at });
                     return Ok(true);
                 }
                 Some(FuncCast::Operand { .. }) => return Err(self.cast_internal()),
-                Some(FuncCast::As { cast_at, start }) => {
-                    self.expect_cast_as(start)?;
+                Some(FuncCast::As { cast_at }) => {
+                    self.expect_cast_as()?;
                     casts.func = Some(FuncCast::Typename);
                     if self.read_type(casts, cast_at)? {
                         return Ok(true);
@@ -434,7 +813,7 @@ impl Parser<'_> {
                     cast_at,
                     type_name,
                     typmods_height: 0,
-                    item_start: self.pos,
+                    literal: None,
                 });
                 Ok(true)
             }
@@ -445,14 +824,14 @@ impl Parser<'_> {
         }
     }
 
-    /// The `AS` after the `a_expr` of a `CAST`, which started at token
-    /// `start`. In `CAST '(' a_expr AS`, only `AS` or a token that goes on
-    /// with the `a_expr` may follow it, so the oracle rejects `)`, `,`, `;`,
-    /// the end of input and what [`ends_expression`] names (`SELECT CAST(1)`,
+    /// The `AS` after the `a_expr` of a `CAST`. In `CAST '(' a_expr AS`,
+    /// only `AS` or a token that goes on with the `a_expr` may follow it, so
+    /// the oracle rejects `)`, `,`, `;`, the end of input and what
+    /// [`ends_expression`] names (`SELECT CAST(1)`,
     /// `SELECT CAST(1, 2 AS int)`, `SELECT CAST(1 x AS int)`,
     /// `SELECT CAST(1 'x' AS int)`). Anything else may go on with it (an
-    /// operator, a typed literal `CAST(a 'x' AS int)`), so it is Unsupported.
-    fn expect_cast_as(&mut self, start: usize) -> Result<()> {
+    /// operator), so it is Unsupported.
+    fn expect_cast_as(&mut self) -> Result<()> {
         match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
                 self.bump();
@@ -462,7 +841,7 @@ impl Parser<'_> {
                 if matches!(
                     t.kind,
                     TokenKind::RParen | TokenKind::Comma | TokenKind::Semicolon
-                ) || ends_expression(t, self.is_bare_name(start)) =>
+                ) || ends_expression(t) =>
             {
                 Err(self.syntax(Some(t)))
             }
@@ -515,10 +894,10 @@ impl Parser<'_> {
         } else if let Some(open) = casts.open.as_mut() {
             open.type_name.typmods.push(*item);
             open.typmods_height = open.typmods_height.max(self.height);
-        } else if let Some(FuncCast::Operand { cast_at, start }) = casts.func {
+        } else if let Some(FuncCast::Operand { cast_at }) = casts.func {
             casts.arg = Some(item);
             casts.height = self.height;
-            casts.func = Some(FuncCast::As { cast_at, start });
+            casts.func = Some(FuncCast::As { cast_at });
         }
     }
 
@@ -634,13 +1013,13 @@ impl Parser<'_> {
             }
             PgToken::Bit => {
                 self.bump();
-                return Ok(self.parse_bit(location));
+                return Ok(self.parse_bit(location, false));
             }
             PgToken::Character
             | PgToken::CharP
             | PgToken::Varchar
             | PgToken::National
-            | PgToken::Nchar => return Ok((self.parse_character(first, location)?, false)),
+            | PgToken::Nchar => return Ok((self.parse_character(first, location, false)?, false)),
             PgToken::Time | PgToken::Timestamp => {
                 self.bump();
                 let timestamp = token == PgToken::Timestamp;
@@ -700,20 +1079,16 @@ impl Parser<'_> {
     }
 
     /// The error for `token`, which is not `,` or `)`, after a type modifier
-    /// that started at token `start`. The oracle rejects `SELECT 1::a(1;`,
-    /// `SELECT 1::a(1`, `SELECT 1::a(1 2)` and `SELECT 1::a.b(c d)`. A
-    /// string or `$n` after one bare name is a typed literal
-    /// (`SELECT 1::a(b 'x')`), not built yet; so is an operator.
+    /// (or a typed literal's argument). The oracle rejects `SELECT 1::a(1;`,
+    /// `SELECT 1::a(1`, `SELECT 1::a(1 2)`, `SELECT 1::a.b(c d)` and
+    /// `SELECT a(1 'x'`. An operator may go on with the modifier, and
+    /// `ORDER BY` may follow a typed literal's (or a function call's)
+    /// arguments: not built yet.
     #[cold]
     #[inline(never)]
-    fn after_type_modifier(&self, token: Option<&Token>, start: usize) -> Error {
+    fn after_type_modifier(&self, token: Option<&Token>) -> Error {
         match token {
-            Some(t)
-                if t.kind == TokenKind::Semicolon
-                    || ends_expression(t, self.is_bare_name(start)) =>
-            {
-                self.syntax(Some(t))
-            }
+            Some(t) if t.kind == TokenKind::Semicolon || ends_expression(t) => self.syntax(Some(t)),
             Some(t) => self.unsupported(t, "token in type modifiers"),
             None => self.syntax(None),
         }
@@ -892,9 +1267,10 @@ impl Parser<'_> {
 
     /// `Bit` after `BIT` (at `location`): `BitWithLength` takes
     /// `(expr_list)`; `BitWithoutLength` is `bit(1)` (typmod 1 at location
-    /// -1) or `varbit` with no typmod.
+    /// -1) or `varbit` with no typmod. In a typed literal (`constant`,
+    /// `ConstBit`) it has no typmod either: `SELECT bit '1'` is `bit`.
     /// Also returns whether `(expr_list)` follows.
-    fn parse_bit(&mut self, location: i32) -> (Box<TypeName>, bool) {
+    fn parse_bit(&mut self, location: i32, constant: bool) -> (Box<TypeName>, bool) {
         let name = if self.parse_opt_varying() {
             "varbit"
         } else {
@@ -903,7 +1279,7 @@ impl Parser<'_> {
         if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
             return (system_type_name(name, Vec::new(), location), true);
         }
-        let typmods = if name == "bit" {
+        let typmods = if name == "bit" && !constant {
             vec![int_const(1, -1)]
         } else {
             Vec::new()
@@ -913,8 +1289,15 @@ impl Parser<'_> {
 
     /// `Character` at `first`, the cursor (at `location`): `character`
     /// then `'(' Iconst ')'` (typmod at the `Iconst`) or nothing (bpchar
-    /// gets typmod 1 at location -1; varchar none).
-    fn parse_character(&mut self, first: &Token, location: i32) -> Result<Box<TypeName>> {
+    /// gets typmod 1 at location -1; varchar none). In a typed literal
+    /// (`constant`, `ConstCharacter`) neither gets one: `SELECT char 'x'`
+    /// is `bpchar` with no length.
+    fn parse_character(
+        &mut self,
+        first: &Token,
+        location: i32,
+        constant: bool,
+    ) -> Result<Box<TypeName>> {
         self.bump();
         let varying = if is_keyword(first, PgToken::Varchar) {
             true
@@ -940,7 +1323,7 @@ impl Parser<'_> {
             let typmod = int_const(length, offset_i32(at)?);
             return Ok(system_type_name(name, vec![typmod], location));
         }
-        let typmods = if varying {
+        let typmods = if varying || constant {
             Vec::new()
         } else {
             vec![int_const(1, -1)]
@@ -1380,6 +1763,227 @@ pub(super) mod tests {
         }
     }
 
+    /// A typed literal's string or `$n` at its own token.
+    fn sval(sval: &str, location: i32) -> Node {
+        Node {
+            node: Some(node::Node::AConst(AConst {
+                isnull: false,
+                location,
+                val: Some(a_const::Val::Sval(PgString { sval: sval.into() })),
+            })),
+        }
+    }
+
+    /// `makeStringConstCast` / `makeParamRefCast`: a `TypeCast` at -1, the
+    /// type name at `at`.
+    fn literal(value: Node, names: &[&str], typmods: Vec<Node>, at: i32) -> Node {
+        cast(value, names, typmods, &[], [-1, at])
+    }
+
+    /// The trees `dump-ast` prints for these (pg_query 6.1.1). The oracle
+    /// side compares every form in corpus/sql/m2c/typed_literals.sql.
+    #[test]
+    fn typed_literal_trees_match_the_oracle_dump() {
+        let param = |number, location| Node {
+            node: Some(node::Node::ParamRef(crate::protobuf::ParamRef {
+                number,
+                location,
+            })),
+        };
+        for (sql, tree) in [
+            (
+                "SELECT text 'x'",
+                literal(sval("x", 12), &["text"], vec![], 7),
+            ),
+            (
+                "SELECT a.b $2",
+                literal(param(2, 11), &["a", "b"], vec![], 7),
+            ),
+            (
+                "SELECT a.b(1, $1) 'x'",
+                literal(
+                    sval("x", 18),
+                    &["a", "b"],
+                    vec![int_const(1, 11), param(1, 14)],
+                    7,
+                ),
+            ),
+            // ConstBit and ConstCharacter: no length, no typmods.
+            (
+                "SELECT bit 'x'",
+                literal(sval("x", 11), &["pg_catalog", "bit"], vec![], 7),
+            ),
+            (
+                "SELECT char 'x'",
+                literal(sval("x", 12), &["pg_catalog", "bpchar"], vec![], 7),
+            ),
+            (
+                "SELECT N'x'",
+                literal(sval("x", 8), &["pg_catalog", "bpchar"], vec![], 7),
+            ),
+            (
+                "SELECT char(3) 'x'",
+                literal(
+                    sval("x", 15),
+                    &["pg_catalog", "bpchar"],
+                    vec![int_const(3, 12)],
+                    7,
+                ),
+            ),
+            (
+                "SELECT numeric(10, 2) $1",
+                literal(
+                    param(1, 22),
+                    &["pg_catalog", "numeric"],
+                    vec![int_const(10, 15), int_const(2, 19)],
+                    7,
+                ),
+            ),
+            // ConstInterval: the fields after the value are its typmods.
+            (
+                "SELECT interval '1' day",
+                literal(
+                    sval("1", 16),
+                    &["pg_catalog", "interval"],
+                    vec![int_const(8, 20)],
+                    7,
+                ),
+            ),
+            (
+                "SELECT interval(2) '1'",
+                literal(
+                    sval("1", 19),
+                    &["pg_catalog", "interval"],
+                    vec![int_const(32767, -1), int_const(2, 16)],
+                    7,
+                ),
+            ),
+        ] {
+            assert_eq!(target_value(sql), Ok(tree), "{sql}");
+        }
+        // A cast after a typed literal wraps it.
+        let inner = literal(sval("x", 12), &["text"], vec![], 7);
+        assert_eq!(
+            target_value("SELECT text 'x'::int"),
+            Ok(cast(inner, &["pg_catalog", "int4"], vec![], &[], [15, 17]))
+        );
+    }
+
+    /// Each one is rejected by the oracle at the last `at` in it, or at the
+    /// end of input for `""` (corpus/negative/m2c/typed_*.sql).
+    #[test]
+    fn invalid_typed_literals_are_syntax_errors() {
+        for (sql, at) in [
+            ("SELECT INTERVAL '1' YEAR TO DAY", "DAY"),
+            ("SELECT INT(1) 'x'", "("),
+            ("SELECT N'x' 'y'", "'y'"),
+            ("SELECT a 'x' $1", "$1"),
+            ("SELECT text 'x'.a", "."),
+            ("SELECT text 'x'[1]", "["),
+            ("SELECT text 'x'(1)", "("),
+            ("SELECT interval 'x' day(1)", "("),
+            ("SELECT interval(3)", ""),
+            ("SELECT interval(3) 1", "1"),
+            ("SELECT numeric(1) 1", "1"),
+            ("SELECT char(3)", ""),
+            ("SELECT double precision(1) 'x'", "("),
+            ("SELECT a(1,) 'x'", ")"),
+            ("SELECT a(b => 1 2) 'x'", "2"),
+            ("SELECT coalesce 'x'", "'x'"),
+            ("SELECT national $1", "$1"),
+            ("SELECT (a 'x' 'y')", "'y'"),
+        ] {
+            let offset = if at.is_empty() {
+                sql.len()
+            } else {
+                sql.rfind(at).expect("the token is in the SQL")
+            };
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+        // gram.y's action rejects a named argument once the string is read,
+        // at the argument (`parser_errposition(arg->location)`).
+        for (sql, offset) in [
+            ("SELECT a(b => 1) 'x'", 9),
+            ("SELECT a(1, c := 2) $1", 12),
+            ("SELECT a(left => 1, b => 2) 'x' 'y'", 9),
+        ] {
+            assert_eq!(
+                parse(sql),
+                Err(Error::Syntax {
+                    message: "type modifier cannot have parameter name".into(),
+                    offset
+                }),
+                "{sql}"
+            );
+        }
+    }
+
+    /// A `func_name` and its arguments with no string or `$n` after the `)`
+    /// is a function call (M2e), Unsupported at the `(`, and so is what only
+    /// a function call takes.
+    #[test]
+    fn function_calls_are_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a(1)", 8),
+            ("SELECT a.b(1, b 'x')", 10),
+            ("SELECT a(b => 1)", 8),
+            ("SELECT a(1) + 1", 8),
+            ("SELECT a()", 8),
+            ("SELECT a() 'x'", 8),
+            ("SELECT a(*)", 9),
+            ("SELECT a(DISTINCT 1) 'x'", 9),
+            ("SELECT a(1 ORDER BY 1) 'x'", 11),
+            ("SELECT a(a(1)) 'x'", 10),
+            ("SELECT left(1)", 11),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+            );
+        }
+    }
+
+    /// Typed literals read each token once: input of about a MiB, deep or
+    /// long, parses (or fails) in well under the bound. A parser that read
+    /// an argument list again after its `)`, or a name chain again per
+    /// part, would be quadratic here.
+    #[test]
+    fn typed_literals_parse_in_linear_time() {
+        let n = 100_000;
+        let cases = [
+            format!("SELECT a({}1) 'x'", "1, ".repeat(n)),
+            format!("SELECT {}a 'x'", "a.".repeat(n)),
+            format!("SELECT {}a", "a.".repeat(n)),
+            format!("SELECT {}a(1)", "a.".repeat(n)),
+            format!("SELECT {}a 'x'", "a 'x', ".repeat(n)),
+            format!("SELECT a({}1)", "b 'x', ".repeat(n)),
+            format!("SELECT {}1{}", "a(".repeat(n), ") 'x'".repeat(n)),
+            format!("SELECT {}1{}", "numeric(".repeat(n), ") '1'".repeat(n)),
+        ];
+        for sql in &cases {
+            let started = std::time::Instant::now();
+            let result = parse(sql);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "{} bytes took {elapsed:?}: {:?}",
+                sql.len(),
+                result.map(|_| ())
+            );
+        }
+        assert!(parse(&cases[0]).is_ok());
+        assert!(parse(&cases[1]).is_ok());
+        assert!(matches!(
+            parse(&cases[6]),
+            Err(Error::RecursionLimit { limit: 256, .. })
+        ));
+    }
+
     /// Type syntax that is valid but not built yet, and what may follow a
     /// cast that is not built yet, is Unsupported at its first token. The
     /// oracle rejects the keyword after `interval(1)`, `month` and `time`
@@ -1391,7 +1995,6 @@ pub(super) mod tests {
             ("SELECT 1::interval(1) year", 22),
             ("SELECT 1::interval month to day", 25),
             ("SELECT 1::time with /*d*/ time zone", 15),
-            ("SELECT 1::a(b 'x')", 14),
             ("SELECT 1::int + 1", 14),
             ("SELECT 1::double precision precision", 27),
         ] {
@@ -1485,14 +2088,12 @@ pub(super) mod tests {
     }
 
     /// What may go on with a `CAST`'s `a_expr` is not built yet: a keyword,
-    /// an operator, a typed literal. Unsupported at that token.
+    /// an operator. Unsupported at that token.
     #[test]
     fn unbuilt_cast_operands_are_unsupported() {
         for (sql, offset) in [
             ("SELECT CAST(1 int)", 14),
             ("SELECT CAST(1 + 1 AS int)", 14),
-            ("SELECT CAST(a 'x' AS int)", 14),
-            ("SELECT CAST(1 AS a(b 'x'))", 21),
         ] {
             let result = parse(sql);
             assert!(
@@ -1544,7 +2145,20 @@ pub(super) mod tests {
     /// - `cast_expr_operand_typmods`: `CAST(1::a(CAST(1::a(1) AS a)) AS a)`:
     ///   the `CAST`'s operand is a cast whose modifier holds the next one;
     /// - `cast_expr_subscripts`: `a[CAST(a[CAST(1 AS a)]::a AS a)]::a`,
-    ///   two levels and four nodes per repeat.
+    ///   two levels and four nodes per repeat;
+    /// - `literals`: `a(a(1) 'x') 'x'`, typed literals (M2c-11) nested in
+    ///   their arguments, one level and one node per `(`;
+    /// - `const_literals`: `numeric(numeric(1) '1') '1'`, the same through a
+    ///   `ConstTypename`'s modifiers;
+    /// - `literal_parens`: `a((a((1)) 'x')) 'x'`, two levels per repeat;
+    /// - `literal_subscripts`: `a[b(a[b(1) 'x']) 'x']`, two levels and three
+    ///   nodes per repeat;
+    /// - `literal_typmods`: `1::t(a(1::t(a(1) 'x')) 'x')`, two levels and
+    ///   two nodes per repeat;
+    /// - `literal_cast_exprs`: `CAST(a(CAST(a(1) 'x' AS t)) 'x' AS t)`, two
+    ///   levels and two nodes per repeat;
+    /// - `literal_casts`: `a(a(1) 'x'::b) 'x'::b`, one level and two nodes
+    ///   per `(`.
     fn deep_sql(case: &str) -> String {
         let fields: Vec<&str> = case.split(' ').collect();
         let [shape, levels, casts] = fields.as_slice() else {
@@ -1578,6 +2192,13 @@ pub(super) mod tests {
             "cast_expr_parens" => nest("CAST((", ") AS a)", levels / 2),
             "cast_expr_operand_typmods" => nest("CAST(1::a(", ") AS a)", levels / 2),
             "cast_expr_subscripts" => nest("a[CAST(", " AS a)]::a", levels / 2),
+            "literals" => nest("a(", ") 'x'", levels),
+            "const_literals" => nest("numeric(", ") '1'", levels),
+            "literal_parens" => nest("a((", ")) 'x'", levels / 2),
+            "literal_subscripts" => nest("a[b(", ") 'x']", levels / 2),
+            "literal_typmods" => nest("1::t(a(", ") 'x')", levels / 2),
+            "literal_cast_exprs" => nest("CAST(a(", ") 'x' AS t)", levels / 2),
+            "literal_casts" => nest("a(", ") 'x'::b", levels),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}{}", "::a".repeat(casts))
@@ -1656,6 +2277,13 @@ pub(super) mod tests {
             ("cast_expr_parens", true),
             ("cast_expr_operand_typmods", true),
             ("cast_expr_subscripts", false),
+            ("literals", true),
+            ("const_literals", true),
+            ("literal_parens", true),
+            ("literal_subscripts", false),
+            ("literal_typmods", true),
+            ("literal_cast_exprs", true),
+            ("literal_casts", false),
         ] {
             for levels in [max, max + 2, 100_000] {
                 let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
@@ -1681,6 +2309,45 @@ pub(super) mod tests {
         assert_eq!(
             outcome_in_child("cast_expr_subscripts 130 0"),
             limit_at(7 + 2)
+        );
+    }
+
+    /// `max_depth` nested typed literals parse; one more is RecursionLimit
+    /// at its `(`. A typed literal is one node high, so a chain of `::`
+    /// casts after nested ones counts from there, and a typed literal over
+    /// modifiers `max_depth` high is RecursionLimit at its first token.
+    #[test]
+    fn nested_typed_literals_are_bounded_by_max_depth() {
+        let max = ParserOptions::default().max_depth;
+        assert_eq!(outcome_in_child(&format!("literals {max} 0")), "Ok");
+        // `SELECT ` is 7 bytes; the `(` of level 257 ends 256 `a(` and an `a`.
+        for levels in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("literals {levels} 0")),
+                limit_at(7 + 2 * max + 1)
+            );
+        }
+        // 200 nested literals are 200 high: 56 `::a` after them parse, and
+        // the 57th is RecursionLimit at its `::` (height 257).
+        let chain_start = 7 + 2 * 200 + 1 + 5 * 200;
+        assert_eq!(outcome_in_child("literals 200 56"), "Ok");
+        assert_eq!(
+            outcome_in_child("literals 200 100"),
+            limit_at(chain_start + 3 * 56)
+        );
+        // 128 levels of `a(...) 'x'::b` are 256 high. With 129, the
+        // outermost literal is 257 high: RecursionLimit at its first token.
+        assert_eq!(outcome_in_child("literal_casts 128 0"), "Ok");
+        assert_eq!(outcome_in_child("literal_casts 129 0"), limit_at(7));
+        let opts = |max_depth| ParserOptions { max_depth };
+        let deep = format!("SELECT a(1{}) 'x'", "::b".repeat(3));
+        assert!(parse_with_options(&deep, opts(4)).is_ok());
+        assert_eq!(
+            parse_with_options(&deep, opts(3)),
+            Err(Error::RecursionLimit {
+                limit: 3,
+                offset: 7
+            })
         );
     }
 
