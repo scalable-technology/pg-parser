@@ -102,7 +102,7 @@ crates/pg-parser/src/
 
 `pg-parser` parses untrusted SQL on servers, browsers (WASM), and mobile devices:
 1. **`#![forbid(unsafe_code)]`** at crate root.
-2. **Explicit recursion depth bound** (`ParserOptions::max_depth`, default `256`) enforced on every recursive entry point (`parse_statement`, `parse_expr`, `parse_select`, `parse_type_name`, PL/pgSQL blocks). Never stack-overflow on `((((...))))` or `SELECT 1 + 1 + ...`.
+2. **Explicit recursion depth bound** (`ParserOptions::max_depth`, default `256`) enforced on every recursive path (today `parse_expr` with parentheses, and `parse_typecasts` with type modifiers; later statement and PL/pgSQL nesting). Never stack-overflow on `((((...))))`, nested type modifiers or `SELECT 1 + 1 + ...`: every mix up to `max_depth` returns Ok or `RecursionLimit` on a 256 KiB thread in a debug build, tested in a child process.
 3. **Zero panics on malformed input:** Never `.unwrap()` or unchecked-slice on user input bytes/indices (always respect UTF-8 char boundaries).
 4. **Negative differential testing:** Every syntax error `libpg_query` rejects MUST also be rejected cleanly by `pg-parser` (no fail-open parsing of invalid security-sensitive SQL like malformed `CREATE POLICY`, `SET search_path`, or `GRANT`).
 
