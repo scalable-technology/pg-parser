@@ -4,9 +4,10 @@
 //! `pg_query.proto` tree, as `pg_query::parse` returns it. The grammar is being rebuilt on these types one
 //! slice at a time. Today (the seed grammar: M2a-8, M2a-9, M2b-13) it parses:
 //!
-//! - `SELECT [target [, target]*]`, where a target is an expression with an
-//!   optional `AS alias` (`ColLabel`: a name or any keyword) or bare
-//!   `alias` (`BareColLabel`: a name or a `BARE_LABEL` keyword);
+//! - `SELECT [target [, target]*]`, where a target is `*` (a `ColumnRef`
+//!   with one `A_Star`, M2c-9) or an expression with an optional
+//!   `AS alias` (`ColLabel`: a name or any keyword) or bare `alias`
+//!   (`BareColLabel`: a name or a `BARE_LABEL` keyword);
 //! - an expression is one of:
 //!   - a constant (an `AConst`): a number (`ival` if it fits `i32`, else
 //!     `fval` with the source text), a string (`sval`: `'...'`, `E'...'`,
@@ -20,6 +21,12 @@
 //!   - an expression in parentheses. Parentheses make no `Node`, as in
 //!     PostgreSQL: the value keeps its own location, the target the location
 //!     of its first token (the outermost `(`);
+//!   - a name, a `$n` or an expression in parentheses, then an
+//!     indirection list (M2c-9): `.name` (any keyword), `.*` (last only),
+//!     `[i]` and `[lower:upper]` with either bound left out. A name keeps
+//!     the `.name` parts before its first subscript as `ColumnRef` fields
+//!     (`a.b.c`, `a.*`); the rest, and any list after a `$n` or a `)`, is
+//!     an `A_Indirection` of `String`, `A_Star` and `A_Indices` nodes;
 //!   - any of these, then one or more casts `::type` (a `TypeCast`, M2c-6
 //!     and M2c-7): a generic type name (qualified, with type modifiers), the
 //!     SQL numeric, bit, character, date, time, interval and JSON types,
@@ -47,16 +54,19 @@
 //! [`Error::RecursionLimit`], never a stack overflow.
 
 mod expr;
+mod indirection;
 mod names;
 mod typename;
 
 use self::expr::ends_expression;
+use self::indirection::is_star;
 use self::names::{is_bare_col_label, is_col_label};
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize_with_comments, Token, TokenKind};
 use crate::lookahead;
 use crate::protobuf::{
-    self, node, LimitOption, Node, RawStmt, ResTarget, SelectStmt, SetOperation, Token as PgToken,
+    self, node, AStar, ColumnRef, LimitOption, Node, RawStmt, ResTarget, SelectStmt, SetOperation,
+    Token as PgToken,
 };
 use crate::values::{escapes, strings, unicode};
 use crate::PG_VERSION_NUM;
@@ -91,14 +101,17 @@ pub struct ParserOptions {
     /// with [`Error::RecursionLimit`] (default 256).
     ///
     /// The unit is one nesting level: today one `(` that opens a
-    /// parenthesized expression or a cast's type modifiers. An expression
+    /// parenthesized expression or a cast's type modifiers, or one `[` that
+    /// opens a subscript. An expression
     /// not inside parentheses is at level 0, so `SELECT` with exactly
     /// `max_depth` nested parentheses parses, and one more is
     /// `RecursionLimit` at the `(` past the bound. A level is released when
-    /// it closes, so siblings do not add up. The same bound holds the tree
-    /// a chain of casts builds (`a::b::c`, no brackets): `max_depth` casts
-    /// nested in one another parse, and one more is `RecursionLimit` at its
-    /// `::`. This
+    /// it closes, so siblings do not add up. The same bound holds the height
+    /// of the expression tree, which casts and indirection grow without a
+    /// bracket of their own (`a::b::c`; `a[a[1]]` is four nodes high in two
+    /// brackets): `max_depth` casts nested in one another parse, and one more
+    /// is `RecursionLimit` at its `::`; an `A_Indirection` higher than the
+    /// bound is `RecursionLimit` at its first `.` or `[`. This
     /// bound is on the parser's own recursion, not on PostgreSQL's tree depth
     /// (parentheses make no tree node), so input PostgreSQL accepts can be
     /// rejected here: always as a rejection, never a different tree.
@@ -280,7 +293,9 @@ struct Parser<'a> {
     /// The height of the expression [`Parser::parse_expr`] returned last:
     /// how many `Node`s nest below its top one (0 for a constant, a name or
     /// `$n`; a cast is one more than its operand or its deepest type
-    /// modifier). Parentheses add nothing.
+    /// modifier; an `A_Indirection` one more than its operand or its highest
+    /// `A_Indices`, which is one more than its highest bound). Parentheses,
+    /// a `ColumnRef`'s fields and `.name` / `.*` elements add nothing.
     height: usize,
 }
 
@@ -398,6 +413,10 @@ impl<'a> Parser<'a> {
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
+        if is_star(self.sql, token) {
+            self.bump();
+            return self.parse_star_target(location);
+        }
         let start = self.pos;
         let val = self.parse_expr()?;
         let bare_name = self.is_bare_name(start);
@@ -431,6 +450,48 @@ impl<'a> Parser<'a> {
                 node: Some(node::Node::ResTarget(Box::new(target))),
             },
             bare_name,
+        ))
+    }
+
+    /// `target_el: '*'`, after the `*` at `location`: a `ResTarget` over a `ColumnRef` whose
+    /// one field is an `A_Star`, both at the `*`.
+    ///
+    /// The `*` is a whole target: gram.y reduces it at once, so only what may
+    /// follow a target list can follow it, `,` or `;` or the end, a `)` that
+    /// closes a subquery, or a keyword that starts a clause (`FROM t`). The
+    /// oracle rejects every other token (`SELECT * a`, `* "a"`, `* 1`,
+    /// `* 'x'`, `* $1`, `* B'1'`, `* (`, `* )`, `* [`, `* .`, `* ::`,
+    /// `* *`, `* +`, `* -`, `* ]`) and `AS` (`SELECT * AS a`: no alias).
+    /// Other keywords are what [`Parser::after_target`] says.
+    fn parse_star_target(&mut self, location: i32) -> Result<(Node, bool)> {
+        match self.peek() {
+            None => {}
+            Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) => {}
+            Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
+            Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
+                return Err(self.after_target(t, false))
+            }
+            Some(t) => return Err(self.syntax(Some(t))),
+        }
+        let star = ColumnRef {
+            fields: vec![Node {
+                node: Some(node::Node::AStar(AStar {})),
+            }],
+            location,
+        };
+        let target = ResTarget {
+            name: String::new(),
+            indirection: Vec::new(),
+            val: Some(Box::new(Node {
+                node: Some(node::Node::ColumnRef(star)),
+            })),
+            location,
+        };
+        Ok((
+            Node {
+                node: Some(node::Node::ResTarget(Box::new(target))),
+            },
+            false,
         ))
     }
 
@@ -1096,15 +1157,16 @@ mod tests {
             ("( ;", 0),
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
-            ("SELECT *", 7),
+            ("SELECT * FROM t", 9),
             ("SELECT 1 + 2", 9),
-            ("SELECT a.b", 8),
+            ("SELECT a.b(1)", 10),
+            ("SELECT a.b 'x'", 11),
             ("SELECT a::int + 1", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
             ("SELECT 1 AS a AS b", 14),
             ("SELECT (1, 2)", 9),
-            ("SELECT (a).b", 10),
+            ("SELECT (a).b + 1", 13),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
             ("SELECT (SELECT 1)", 8),

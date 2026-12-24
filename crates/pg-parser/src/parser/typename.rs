@@ -39,6 +39,7 @@
 //! the oracle rejects `SELECT 1::nulls first` and `SELECT 1::a.with time`.
 
 use super::expr::ends_expression;
+use super::indirection::Indirection;
 use super::names::{is_col_label, is_type_function_name};
 use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
@@ -151,12 +152,18 @@ fn type_cast(arg: Box<Node>, type_name: TypeName, location: i32) -> Box<Node> {
 /// The casts [`Parser::parse_typecasts`] is building.
 struct Casts {
     /// The expression so far: the operand, then each whole cast over it.
-    /// `None` only while a cast is being built over it.
+    /// `None` only while an indirection list or a cast is being built over
+    /// it.
     arg: Option<Box<Node>>,
+    /// The operand's indirection list while it is being read.
+    list: Option<Box<Indirection>>,
     /// Its height (see [`Parser::height`]).
     height: usize,
     /// The cast whose type modifiers are being read, if any.
     open: Option<OpenCast>,
+    /// The error that ended the chain, if any ([`Parser::finish_casts`]
+    /// returns it).
+    error: Option<Error>,
 }
 
 /// A cast inside its `(expr_list)` of type modifiers.
@@ -172,8 +179,9 @@ struct OpenCast {
 }
 
 impl Parser<'_> {
-    /// Zero or more `:: Typename` after the operand `arg`, which
-    /// [`Parser::parse_expr`] just parsed: `a_expr TYPECAST Typename`, left
+    /// The operand `arg`, which [`Parser::parse_expr`] just parsed, with its
+    /// indirection list if any ([`Parser::at_indirection`], M2c-9), then
+    /// zero or more `:: Typename`: `a_expr TYPECAST Typename`, left
     /// associative, so `a::b::c` casts `a::b` to `c`. Each cast is a
     /// `TypeCast` at its `::` token.
     ///
@@ -186,42 +194,103 @@ impl Parser<'_> {
     /// cannot overflow the stack. Type modifiers recurse only inside their
     /// `(`, which opens a nesting level ([`Parser::enter`]).
     ///
-    /// **Stack.** A type modifier is the only recursion here, and it is made
-    /// from this frame: one modifier level is this frame and one
-    /// [`Parser::parse_expr`], as a parenthesis level is `parse_expr` and
-    /// [`Parser::parse_paren_expr`]. All other work is in
-    /// [`Parser::cast_step`], which has returned before the recursion
-    /// starts. So this frame holds only [`Casts`] and uses no `?`.
+    /// **Stack.** A type modifier and a subscript bound are the only
+    /// recursion here, and both are made from this frame: one modifier or
+    /// subscript level is this frame and one [`Parser::parse_expr`], as a
+    /// parenthesis level is `parse_expr` and [`Parser::parse_paren_expr`].
+    /// All other work is in [`Parser::cast_step`], [`Parser::push_item`] and
+    /// [`Parser::finish_casts`], which are never on the recursion. This
+    /// frame holds only a `Box` of the state ([`Casts`], on the heap only
+    /// when a `::`, `.` or `[` follows the operand) and one item, and an
+    /// error waits in the state: every `Result` here would cost stack per
+    /// level in a debug build.
     #[inline(never)]
-    #[allow(clippy::question_mark)] // `?` costs stack on the recursion
     pub(super) fn parse_typecasts(&mut self, arg: Box<Node>) -> Result<Box<Node>> {
-        let mut casts = Casts {
-            arg: Some(arg),
+        if !self.peek().is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Typecast | TokenKind::Dot | TokenKind::LBracket
+            )
+        }) {
+            return Ok(arg);
+        }
+        let mut casts = self.start_casts(arg);
+        while self.cast_step(&mut casts) {
+            let item = self.parse_expr();
+            self.push_item(&mut casts, item);
+        }
+        self.finish_casts(&mut casts)
+    }
+
+    /// The state for [`Parser::parse_typecasts`] over `arg`, with its
+    /// indirection list started if one follows.
+    #[inline(never)]
+    fn start_casts(&self, arg: Box<Node>) -> Box<Casts> {
+        let (arg, list) = if self.at_indirection() {
+            (None, Some(self.start_indirection(arg)))
+        } else {
+            (Some(arg), None)
+        };
+        Box::new(Casts {
+            arg,
+            list,
             height: self.height,
             open: None,
-        };
-        loop {
-            match self.cast_step(&mut casts) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => return Err(e),
-            }
-            match self.parse_expr() {
-                Ok(item) => self.push_type_modifier(&mut casts, item),
-                Err(e) => return Err(e),
+            error: None,
+        })
+    }
+
+    /// Read on up to the next subscript bound or type modifier (`true`: the
+    /// caller parses it), or to the end of the chain or an error (`false`;
+    /// the error waits in [`Casts::error`]).
+    #[inline(never)]
+    fn cast_step(&mut self, casts: &mut Casts) -> bool {
+        if casts.error.is_some() {
+            return false;
+        }
+        match self.read_casts(casts) {
+            Ok(more) => more,
+            Err(e) => {
+                casts.error = Some(e);
+                false
             }
         }
+    }
+
+    /// Add the item [`Parser::parse_expr`] returned, or keep its error.
+    #[inline(never)]
+    fn push_item(&self, casts: &mut Casts, item: Result<Box<Node>>) {
+        match item {
+            Ok(item) => self.push_type_modifier(casts, item),
+            Err(e) => casts.error = Some(e),
+        }
+    }
+
+    /// The whole chain, or the error that ended it.
+    #[inline(never)]
+    fn finish_casts(&mut self, casts: &mut Casts) -> Result<Box<Node>> {
+        if let Some(e) = casts.error.take() {
+            return Err(e);
+        }
         self.height = casts.height;
-        match casts.arg {
+        match casts.arg.take() {
             Some(arg) => Ok(arg),
             None => Err(self.cast_internal()),
         }
     }
 
-    /// Read on from the cursor up to the next type modifier (`Ok(true)`: the
-    /// caller parses it) or to the end of the cast chain (`Ok(false)`).
-    #[inline(never)]
-    fn cast_step(&mut self, casts: &mut Casts) -> Result<bool> {
+    /// [`Parser::cast_step`], with `?`: `Ok(true)` when the caller parses
+    /// the next item, `Ok(false)` at the end of the chain.
+    fn read_casts(&mut self, casts: &mut Casts) -> Result<bool> {
+        if let Some(list) = casts.list.as_mut() {
+            if self.indirection_step(list) {
+                return Ok(true);
+            }
+            if let Some(mut list) = casts.list.take() {
+                casts.arg = Some(self.finish_indirection(&mut list)?);
+                casts.height = self.height;
+            }
+        }
         loop {
             if let Some(open) = casts.open.as_mut() {
                 // After a type modifier: `,` and the next one, or `)`.
@@ -267,11 +336,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Add the type modifier `item` (just parsed, so [`Parser::height`] is
-    /// its height) to the open cast.
+    /// Add `item` (just parsed, so [`Parser::height`] is its height) to the
+    /// open subscript ([`Parser::push_bound`]) or as a type modifier to the
+    /// open cast.
     #[inline(never)]
     fn push_type_modifier(&self, casts: &mut Casts, item: Box<Node>) {
-        if let Some(open) = casts.open.as_mut() {
+        if let Some(list) = casts.list.as_mut() {
+            self.push_bound(list, item);
+        } else if let Some(open) = casts.open.as_mut() {
             open.type_name.typmods.push(*item);
             open.typmods_height = open.typmods_height.max(self.height);
         }
@@ -738,7 +810,7 @@ impl Parser<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::parser::{parse, parse_with_options, ParserOptions};
     use crate::protobuf::{ColumnRef, ResTarget, SelectStmt};
@@ -1180,7 +1252,18 @@ mod tests {
     ///   modifier list, so the tree is two casts high per level;
     /// - `datetime_paren`: `1::time(1) with time zone::interval day to
     ///   second(2)::setof a((...))`: the M2c-7 types chained before a
-    ///   modifier list holding a parenthesis, two levels per repeat.
+    ///   modifier list holding a parenthesis, two levels per repeat;
+    /// - `subscripts`: `a[a[1]]`, one level per `[` (M2c-9), and the tree
+    ///   two nodes high per level (`A_Indirection`, `A_Indices`);
+    /// - `slices`: `a[:a[:1]]`, the same through a slice's upper bound;
+    /// - `param_subscripts`: `$1[1:$1[1:1]]`, through a `$n`'s subscript;
+    /// - `paren_fields`: `((1).b).b`, one level per `(`, an
+    ///   `A_Indirection` over each parenthesis;
+    /// - `paren_subscripts`: `((1)[1])[1]`, the same with subscripts;
+    /// - `subscript_parens`: `a[(a[(1)])]`, two levels per repeat;
+    /// - `subscript_typmods`: `a[1::a(a[1::a(1)].b)].b`: a subscript
+    ///   holding a cast whose modifier holds the next one, two levels per
+    ///   repeat.
     fn deep_sql(case: &str) -> String {
         let fields: Vec<&str> = case.split(' ').collect();
         let [shape, levels, casts] = fields.as_slice() else {
@@ -1202,6 +1285,13 @@ mod tests {
                 "))",
                 levels / 2,
             ),
+            "subscripts" => nest("a[", "]", levels),
+            "slices" => nest("a[:", "]", levels),
+            "param_subscripts" => nest("$1[1:", "]", levels),
+            "paren_fields" => nest("(", ").b", levels),
+            "paren_subscripts" => nest("(", ")[1]", levels),
+            "subscript_parens" => nest("a[(", ")]", levels / 2),
+            "subscript_typmods" => nest("a[1::a(", ")].b", levels / 2),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}{}", "::a".repeat(casts))
@@ -1231,7 +1321,7 @@ mod tests {
     /// process (this test binary, running only [`stack_child`]), so a stack
     /// overflow, which aborts the process, fails the calling test instead
     /// of ending the test run. `"Ok"` or the error's `Debug` text.
-    fn outcome_in_child(case: &str) -> String {
+    pub(in crate::parser) fn outcome_in_child(case: &str) -> String {
         let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",

@@ -63,10 +63,12 @@ pub(super) fn class(token: &Token) -> Class {
 /// - a name: always inside parentheses (`SELECT (a "b")`,
 ///   `SELECT (abort b)`) and after an alias (`SELECT 1 "a" b`,
 ///   `SELECT 1 abort b`); right after a target it is the alias;
-/// - a string or `$n`: unless `bare_name`, i.e. the expression is exactly
-///   one name token (IDENT or a ColId keyword), not in parentheses. Then it
-///   may be a typed literal (`SELECT a 'x'`, `SELECT "a" $1`,
-///   `SELECT abort 'x'`), which is not built yet (M2c).
+/// - a string or `$n`: unless `bare_name`, i.e. the expression is one
+///   name (IDENT or a ColId keyword), maybe qualified with `.name` parts,
+///   not in parentheses and with no subscript or `*`
+///   ([`Parser::is_bare_name`]). Then it may be a typed literal
+///   (`SELECT a 'x'`, `SELECT "a" $1`, `SELECT abort 'x'`,
+///   `SELECT a.b 'x'`), which is not built yet (M2c).
 ///
 /// A keyword is [`Class::Other`], never rejected here: the alias rules in
 /// parser/mod.rs decide what a keyword after an expression is.
@@ -79,9 +81,10 @@ pub(super) fn ends_expression(token: &Token, bare_name: bool) -> bool {
 }
 
 impl Parser<'_> {
-    /// (constant | name | `$n` | '(' expr ')'), then any number of
-    /// `:: Typename` ([`Parser::parse_typecasts`]). Parentheses make no
-    /// `Node`. Sets [`Parser::height`].
+    /// (constant | name | `$n` | '(' expr ')'), then the indirection list
+    /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
+    /// `:: Typename` ([`Parser::parse_typecasts`] reads both). Parentheses
+    /// make no `Node`. Sets [`Parser::height`].
     ///
     /// The recursion (this, [`Parser::parse_paren_expr`] and the type
     /// modifiers of a cast) passes only a `Box`: a `Node` is 584 bytes, and a
@@ -226,8 +229,10 @@ impl Parser<'_> {
     /// [`ends_expression`] names (`SELECT (1 2)`, `SELECT (a b)`,
     /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`) and the
     /// end of input (`SELECT (1`). Anything else may be valid (`,` makes a
-    /// row, an operator, `.`, a typed literal `(a 'x')`, ...), so it is
-    /// Unsupported.
+    /// row, an operator, a typed literal `(a 'x')`, ...), so it is
+    /// Unsupported. (`.` and `[` never get here: the inner expression's
+    /// indirection list took them, or rejected them after a constant or a
+    /// cast.)
     #[inline(never)]
     fn close_paren(&mut self, inner: Box<Node>, start: usize) -> Result<Box<Node>> {
         match self.peek() {
