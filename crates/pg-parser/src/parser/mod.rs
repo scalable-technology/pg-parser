@@ -20,10 +20,10 @@
 //!   - an expression in parentheses. Parentheses make no `Node`, as in
 //!     PostgreSQL: the value keeps its own location, the target the location
 //!     of its first token (the outermost `(`);
-//!   - any of these, then one or more casts `::type` (a `TypeCast`, M2c-6):
-//!     a generic type name (qualified, with type modifiers), the SQL
-//!     numeric, bit and character types, and array bounds. Date, time,
-//!     interval, JSON and `SETOF` types are not built yet;
+//!   - any of these, then one or more casts `::type` (a `TypeCast`, M2c-6
+//!     and M2c-7): a generic type name (qualified, with type modifiers), the
+//!     SQL numeric, bit, character, date, time, interval and JSON types,
+//!     `SETOF`, and array bounds;
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
 //!   as PostgreSQL cuts it, or a keyword, whose value is its `kwlist.h`
