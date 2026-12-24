@@ -41,7 +41,7 @@
 //! the oracle rejects `SELECT 1::nulls first` and `SELECT 1::a.with time`.
 
 use super::expr::{class, ends_expression, Class};
-use super::indirection::Indirection;
+use super::indirection::{is_star, Indirection};
 use super::names::{is_col_label, is_type_function_name};
 use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
@@ -49,7 +49,6 @@ use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, Integer, Node, String as PgString, Token as PgToken, TypeCast, TypeName,
 };
-use crate::values::ident;
 use crate::values::numbers::{self, ConstValue};
 
 /// A `String` node.
@@ -558,7 +557,12 @@ impl Parser<'_> {
                 if literal.call.is_some() {
                     // `name()` is only a function call: the oracle rejects
                     // `SELECT a() 'x'`.
-                    if self.peek().is_some_and(|t| t.kind == TokenKind::RParen) {
+                    // `func_name '(' '*' ')'` too, before `parse_atom`
+                    // rejects a `*` that starts an expression.
+                    if self
+                        .peek()
+                        .is_some_and(|t| t.kind == TokenKind::RParen || is_star(self.sql, t))
+                    {
                         return Err(self.unsupported(open, "function call"));
                     }
                     self.named_argument(&mut literal);
@@ -1044,11 +1048,11 @@ impl Parser<'_> {
     /// `GenericType: type_function_name [attrs] opt_type_modifiers` up to
     /// its modifiers, at `first`, the cursor, which [`is_type_function_name`]
     /// accepts. Each later name is an `attr_name` (`ColLabel`: any keyword).
-    /// A keyword's value is its `kwlist.h` name, which is its text
-    /// downcased.
+    /// Each name's value is [`Parser::name_value`]'s (a keyword's is its
+    /// `kwlist.h` name).
     fn parse_generic_type(&mut self, first: &Token) -> Result<Box<TypeName>> {
         let location = offset_i32(first.span.start)?;
-        let mut names = vec![string_node(self.label_value(first)?)];
+        let mut names = vec![string_node(self.name_value(first)?)];
         self.bump();
         while let Some(dot) = self.peek() {
             if dot.kind != TokenKind::Dot {
@@ -1057,7 +1061,7 @@ impl Parser<'_> {
             self.bump();
             match self.peek() {
                 Some(attr) if is_col_label(&attr.kind) => {
-                    names.push(string_node(self.label_value(attr)?));
+                    names.push(string_node(self.name_value(attr)?));
                     self.bump();
                 }
                 // The oracle: `SELECT 1::a.`, `SELECT 1::a.*`,
@@ -1068,27 +1072,30 @@ impl Parser<'_> {
         Ok(type_name(names, Vec::new(), location))
     }
 
-    /// The value of a name token that [`is_col_label`] accepts.
-    fn label_value(&self, token: &Token) -> Result<String> {
-        match token.kind {
-            // Keywords are ASCII, shorter than 63 bytes: downcasing the text
-            // gives the kwlist.h name the scanner hands the grammar.
-            TokenKind::Keyword { .. } => Ok(ident::ident(token.text(self.sql))),
-            _ => self.name_value(token),
-        }
-    }
-
     /// The error for `token`, which is not `,` or `)`, after a type modifier
     /// (or a typed literal's argument). The oracle rejects `SELECT 1::a(1;`,
     /// `SELECT 1::a(1`, `SELECT 1::a(1 2)`, `SELECT 1::a.b(c d)` and
-    /// `SELECT a(1 'x'`. An operator may go on with the modifier, and
+    /// `SELECT a(1 'x'`. `=>` and `:=` too (`SELECT a(int => 1) 'x'`,
+    /// `SELECT 1::t(a => 1)`, `SELECT a(b.c => 1) 'x'`): gram.y has them only
+    /// after `param_name` (one `type_function_name` token) at the start of
+    /// a function argument (`func_arg_expr`; `plassign_equals` is only in
+    /// the PL/pgSQL assignment mode), and [`Parser::named_argument`] read
+    /// every such pair before the argument, so here one follows a whole
+    /// expression. An operator may go on with the modifier, and
     /// `ORDER BY` may follow a typed literal's (or a function call's)
     /// arguments: not built yet.
     #[cold]
     #[inline(never)]
     fn after_type_modifier(&self, token: Option<&Token>) -> Error {
         match token {
-            Some(t) if t.kind == TokenKind::Semicolon || ends_expression(t) => self.syntax(Some(t)),
+            Some(t)
+                if matches!(
+                    t.kind,
+                    TokenKind::Semicolon | TokenKind::EqualsGt | TokenKind::ColonEq
+                ) || ends_expression(t) =>
+            {
+                self.syntax(Some(t))
+            }
             Some(t) => self.unsupported(t, "token in type modifiers"),
             None => self.syntax(None),
         }
@@ -1934,7 +1941,7 @@ pub(super) mod tests {
             ("SELECT a(1) + 1", 8),
             ("SELECT a()", 8),
             ("SELECT a() 'x'", 8),
-            ("SELECT a(*)", 9),
+            ("SELECT a(*)", 8),
             ("SELECT a(DISTINCT 1) 'x'", 9),
             ("SELECT a(1 ORDER BY 1) 'x'", 11),
             ("SELECT a(a(1)) 'x'", 10),
@@ -1984,24 +1991,28 @@ pub(super) mod tests {
         ));
     }
 
-    /// Type syntax that is valid but not built yet, and what may follow a
-    /// cast that is not built yet, is Unsupported at its first token. The
-    /// oracle rejects the keyword after `interval(1)`, `month` and `time`
-    /// below too, but which keyword may follow an expression is the target
-    /// list's call (parser/mod.rs), not the type's.
+    /// What may follow a cast that is not built yet is Unsupported at its
+    /// first token. A keyword after a cast that no target takes is a syntax
+    /// error at it, as the oracle reports: which keyword may follow an
+    /// expression is the target list's call (parser/mod.rs,
+    /// `NEVER_AFTER_TARGET`), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
+        let result = parse("SELECT 1::int + 1");
+        assert!(
+            matches!(&result, Err(Error::Unsupported { offset: 14, .. })),
+            "{result:?}"
+        );
         for (sql, offset) in [
             ("SELECT 1::interval(1) year", 22),
             ("SELECT 1::interval month to day", 25),
             ("SELECT 1::time with /*d*/ time zone", 15),
-            ("SELECT 1::int + 1", 14),
             ("SELECT 1::double precision precision", 27),
         ] {
             let result = parse(sql);
             assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
             );
         }
     }
@@ -2166,9 +2177,10 @@ pub(super) mod tests {
         };
         let levels: usize = levels.parse().expect("levels");
         let casts: usize = casts.parse().expect("casts");
-        let nest = |open: &str, close: &str, repeats: usize| {
-            format!("{}1{}", open.repeat(repeats), close.repeat(repeats))
+        let nest_around = |open: &str, inner: &str, close: &str, repeats: usize| {
+            format!("{}{inner}{}", open.repeat(repeats), close.repeat(repeats))
         };
+        let nest = |open: &str, close: &str, repeats: usize| nest_around(open, "1", close, repeats);
         let body = match *shape {
             "parens" => nest("(", ")", levels),
             "typmods" => nest("1::a(", ")", levels),
@@ -2199,6 +2211,13 @@ pub(super) mod tests {
             "literal_typmods" => nest("1::t(a(", ") 'x')", levels / 2),
             "literal_cast_exprs" => nest("CAST(a(", ") 'x' AS t)", levels / 2),
             "literal_casts" => nest("a(", ") 'x'::b", levels),
+            // M2c-12: the innermost expression is a keyword rule's syntax
+            // error, raised at the deepest level of each recursion.
+            "parens_case" => nest_around("(", "case 'x'", ")", levels),
+            "literals_star" => nest_around("a(1, ", "*", ") 'x'", levels),
+            "typmods_type_func" => nest_around("1::a(", "left", ")", levels),
+            "subscripts_value_function" => nest_around("a[", "current_date.a", "]", levels),
+            "casts_never_starts" => nest_around("CAST(", "and", " AS a)", levels),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}{}", "::a".repeat(casts))
@@ -2295,6 +2314,25 @@ pub(super) mod tests {
                         "{shape} x{levels}: {outcome}"
                     );
                 }
+            }
+        }
+        // A keyword rule's error at the deepest level (M2c-12): a syntax
+        // error within the bound, RecursionLimit past it.
+        for shape in [
+            "parens_case",
+            "literals_star",
+            "typmods_type_func",
+            "subscripts_value_function",
+            "casts_never_starts",
+        ] {
+            for levels in [max, max + 2, 100_000] {
+                let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
+                let want = if levels == max {
+                    "Syntax {"
+                } else {
+                    "RecursionLimit { limit: 256,"
+                };
+                assert!(outcome.starts_with(want), "{shape} x{levels}: {outcome}");
             }
         }
         // Half as many levels keeps the cast_typmod tree at the bound.

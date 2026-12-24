@@ -3,11 +3,15 @@
 //!
 //! The test reads the 491 keywords of `third_party/libpg_query/kwlist.h` and
 //! checks that `pg_parser::keywords::KEYWORDS` holds the same names, with the
-//! same categories, in the same order. Then it writes each keyword, as
-//! kwlist.h spells it (lowercase), into each template below, and also its
-//! quoted form (`"kw"`) as a control. Both parsers parse each case, and
-//! [`pg_parser_oracle::classify`] (the same function `check --mode parse`
-//! uses) sorts it into a bucket. 491 keywords x 16 templates = 7856 cases.
+//! same categories, in the same order. Then it writes each keyword into each
+//! template below in four spellings: as kwlist.h spells it (lowercase), in
+//! upper case (`KW`, M2c-12: the same keyword, whose value must still be the
+//! lowercase kwlist.h name, so a value taken from the SQL text without
+//! downcasing shows here), and both quoted (`"kw"`, `"KW"`) as controls:
+//! a quoted name is an identifier, never a keyword, and `"KW"` keeps its
+//! case. Both parsers parse each case, and [`pg_parser_oracle::classify`]
+//! (the same function `check --mode parse` uses) sorts it into a bucket.
+//! 491 keywords x 8 templates x 4 spellings = 15712 cases.
 //!
 //! | Template id          | SQL                    | Grammar context (gram.y)        |
 //! | -------------------- | ---------------------- | ------------------------------- |
@@ -20,7 +24,8 @@
 //! | `typefunc-literal`   | `SELECT kw 'x'`        | `AexprConst: func_name Sconst` / `ConstTypename Sconst` |
 //! | `typefunc-castfn`    | `SELECT CAST(1 AS kw)` | `Typename`                      |
 //!
-//! Each id with `.quoted` is the same template with `"kw"`.
+//! Each id with `.quoted` is the same template with `"kw"`, `.upper` with
+//! `KW` and `.upper-quoted` with `"KW"`.
 //!
 //! # The gate
 //!
@@ -79,6 +84,9 @@
 //!   `BoolExpr`; `all 'x'` and `distinct 'x'` are the ALL and DISTINCT
 //!   clauses; `where`, `having`, `limit` and `offset` start a clause after
 //!   an empty target list (`SELECT WHERE 'x'`). None is a type context.
+//!
+//! The upper case spelling has the same off-context cases (the `.upper`
+//! ids); the quoted ones have none.
 //!
 //! How this is handled: the oracle's verdict is the truth either way, so
 //! every case is still classified. A second check reads each tree the oracle
@@ -180,7 +188,9 @@ const TEMPLATES: &[Template] = &[
 ];
 
 /// The cases the oracle accepts whose tree is not the template's context
-/// (`<template-id> <keyword>`), in keyword order. See the module doc.
+/// (`<template-id> <keyword>`), in keyword order, for the lowercase
+/// spelling; [`expected_other`] adds the same for upper case. See the
+/// module doc.
 const EXPECTED_OTHER: &[&str] = &[
     "colid-expr all",
     "typefunc-literal all",
@@ -228,28 +238,90 @@ fn category_label(kind: KeywordKind) -> &'static str {
     }
 }
 
-/// `(template index, quoted)` for every template id, in table order.
-fn cells() -> Vec<(usize, bool)> {
+/// How a case writes its keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spelling {
+    /// `kw`, as kwlist.h spells it.
+    Lower,
+    /// `"kw"`: an identifier.
+    Quoted,
+    /// `KW`: the same keyword.
+    Upper,
+    /// `"KW"`: an identifier that keeps its case.
+    UpperQuoted,
+}
+
+const SPELLINGS: [Spelling; 4] = [
+    Spelling::Lower,
+    Spelling::Quoted,
+    Spelling::Upper,
+    Spelling::UpperQuoted,
+];
+
+impl Spelling {
+    fn suffix(self) -> &'static str {
+        match self {
+            Spelling::Lower => "",
+            Spelling::Quoted => ".quoted",
+            Spelling::Upper => ".upper",
+            Spelling::UpperQuoted => ".upper-quoted",
+        }
+    }
+
+    /// The keyword as the SQL writes it.
+    fn write(self, kw: &str) -> String {
+        match self {
+            Spelling::Lower => kw.to_owned(),
+            Spelling::Quoted => format!("\"{kw}\""),
+            Spelling::Upper => kw.to_ascii_uppercase(),
+            Spelling::UpperQuoted => format!("\"{}\"", kw.to_ascii_uppercase()),
+        }
+    }
+
+    /// The name the oracle's tree holds: a keyword's is its lowercase
+    /// kwlist.h name whatever its case; a quoted name keeps its case.
+    fn value(self, kw: &str) -> String {
+        match self {
+            Spelling::UpperQuoted => kw.to_ascii_uppercase(),
+            _ => kw.to_owned(),
+        }
+    }
+
+    /// Whether the SQL holds the keyword itself (not an identifier).
+    fn is_keyword(self) -> bool {
+        matches!(self, Spelling::Lower | Spelling::Upper)
+    }
+}
+
+/// `(template index, spelling)` for every template id, in table order.
+fn cells() -> Vec<(usize, Spelling)> {
     (0..TEMPLATES.len())
-        .flat_map(|t| [(t, false), (t, true)])
+        .flat_map(|t| SPELLINGS.map(|sp| (t, sp)))
         .collect()
 }
 
-fn cell_id(t: usize, quoted: bool) -> String {
-    if quoted {
-        format!("{}.quoted", TEMPLATES[t].id)
-    } else {
-        TEMPLATES[t].id.to_owned()
-    }
+fn cell_id(t: usize, spelling: Spelling) -> String {
+    format!("{}{}", TEMPLATES[t].id, spelling.suffix())
 }
 
-fn case_sql(t: usize, quoted: bool, kw: &str) -> String {
+fn case_sql(t: usize, spelling: Spelling, kw: &str) -> String {
     let tpl = &TEMPLATES[t];
-    if quoted {
-        format!("{}\"{kw}\"{}", tpl.prefix, tpl.suffix)
-    } else {
-        format!("{}{kw}{}", tpl.prefix, tpl.suffix)
+    format!("{}{}{}", tpl.prefix, spelling.write(kw), tpl.suffix)
+}
+
+/// [`EXPECTED_OTHER`] for both keyword spellings, in the order
+/// [`run_sweep`] finds them (keyword, then cell).
+fn expected_other() -> Vec<String> {
+    let mut expected = Vec::new();
+    for entry in KEYWORDS {
+        for (t, sp) in cells() {
+            let lower = format!("{} {}", TEMPLATES[t].id, entry.name);
+            if sp.is_keyword() && EXPECTED_OTHER.contains(&lower.as_str()) {
+                expected.push(format!("{} {}", cell_id(t, sp), entry.name));
+            }
+        }
     }
+    expected
 }
 
 /// `(name, kind)` of every `PG_KEYWORD(...)` line of kwlist.h, in order.
@@ -354,15 +426,15 @@ impl Tally {
 }
 
 fn cell_id_of(cell: usize) -> String {
-    let (t, q) = cells()[cell];
-    cell_id(t, q)
+    let (t, sp) = cells()[cell];
+    cell_id(t, sp)
 }
 
 /// The baseline file: `<id> unsupported=<n>` per template id, then
 /// `total unsupported=<n>`. Blank lines and `#` comments are skipped. Every
 /// id must appear once, no other id may appear, and `total` must be the sum.
 fn parse_baseline(text: &str) -> Result<Vec<usize>, String> {
-    let ids: Vec<String> = cells().iter().map(|&(t, q)| cell_id(t, q)).collect();
+    let ids: Vec<String> = cells().iter().map(|&(t, sp)| cell_id(t, sp)).collect();
     let mut counts: Vec<Option<usize>> = vec![None; ids.len()];
     let mut total = None;
     for (no, raw) in text.lines().enumerate() {
@@ -470,7 +542,7 @@ fn is_const(node: Option<&pg_query::protobuf::Node>) -> bool {
     matches!(node.and_then(|n| n.node.as_ref()), Some(N::AConst(_)))
 }
 
-fn reach(context: Context, kw: &str, tree: &pg_query::protobuf::ParseResult) -> Reach {
+fn reach(context: Context, name: &str, tree: &pg_query::protobuf::ParseResult) -> Reach {
     let target = (|| {
         let [raw] = tree.stmts.as_slice() else {
             return None;
@@ -498,13 +570,13 @@ fn reach(context: Context, kw: &str, tree: &pg_query::protobuf::ParseResult) -> 
                 return Reach::Other;
             };
             let want: Vec<&str> = match context {
-                Context::ColumnRef => vec![kw],
-                Context::ColumnRefQualifier => vec![kw, "a"],
-                _ => vec!["a", kw],
+                Context::ColumnRef => vec![name],
+                Context::ColumnRefQualifier => vec![name, "a"],
+                _ => vec!["a", name],
             };
             named(rt.name.is_empty() && svals(&cr.fields) == Some(want))
         }
-        Context::TargetName => named(rt.name == kw && is_const(val)),
+        Context::TargetName => named(rt.name == name && is_const(val)),
         Context::TypeCast => {
             let Some(N::TypeCast(tc)) = val_node else {
                 return Reach::Other;
@@ -515,7 +587,7 @@ fn reach(context: Context, kw: &str, tree: &pg_query::protobuf::ParseResult) -> 
             if !is_const(tc.arg.as_deref()) {
                 return Reach::Other;
             }
-            if svals(&type_name.names) == Some(vec![kw]) {
+            if svals(&type_name.names) == Some(vec![name]) {
                 Reach::Named
             } else {
                 Reach::Special
@@ -529,17 +601,17 @@ fn run_sweep() -> (Tally, Vec<[usize; 3]>, Vec<String>) {
     let mut reaches = vec![[0usize; 3]; cells().len()];
     let mut other = Vec::new();
     for entry in KEYWORDS {
-        for (cell, &(t, quoted)) in cells().iter().enumerate() {
-            let sql = case_sql(t, quoted, entry.name);
+        for (cell, &(t, sp)) in cells().iter().enumerate() {
+            let sql = case_sql(t, sp, entry.name);
             let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
             let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
             let outcome = classify(&sql, &oracle, &pure);
             tally.record(cell, entry.kind, &sql, oracle.is_ok(), &outcome);
             if let Ok(tree) = &oracle {
-                let r = reach(TEMPLATES[t].context, entry.name, tree);
+                let r = reach(TEMPLATES[t].context, &sp.value(entry.name), tree);
                 reaches[cell][r as usize] += 1;
                 if r == Reach::Other {
-                    other.push(format!("{} {}", cell_id(t, quoted), entry.name));
+                    other.push(format!("{} {}", cell_id(t, sp), entry.name));
                 }
             }
         }
@@ -549,7 +621,7 @@ fn run_sweep() -> (Tally, Vec<[usize; 3]>, Vec<String>) {
 
 fn print_tables(tally: &Tally, reaches: &[[usize; 3]]) {
     println!(
-        "{:<26} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9} | {:>5} {:>7} {:>5}",
+        "{:<30} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9} | {:>5} {:>7} {:>5}",
         "template",
         "equal",
         "both-reject",
@@ -565,7 +637,7 @@ fn print_tables(tally: &Tally, reaches: &[[usize; 3]]) {
     for (cell, c) in tally.by_cell.iter().enumerate() {
         let [named, special, other] = reaches[cell];
         println!(
-            "{:<26} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9} | {:>5} {:>7} {:>5}",
+            "{:<30} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9} | {:>5} {:>7} {:>5}",
             cell_id_of(cell),
             c.equal,
             c.both_reject,
@@ -585,7 +657,7 @@ fn print_tables(tally: &Tally, reaches: &[[usize; 3]]) {
         sum.fail_open += c.fail_open;
     }
     println!(
-        "{:<26} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9}",
+        "{:<30} {:>6} {:>11} {:>11} {:>9} {:>8} {:>9}",
         "total",
         sum.equal,
         sum.both_reject,
@@ -596,13 +668,13 @@ fn print_tables(tally: &Tally, reaches: &[[usize; 3]]) {
     );
     println!();
     println!("per category x template: equal/both-reject/unsupported/mismatch/fail-open");
-    print!("{:<26}", "template");
+    print!("{:<30}", "template");
     for kind in CATEGORIES {
         print!(" {:>18}", category_label(kind));
     }
     println!();
     for (cell, row) in tally.by_category.iter().enumerate() {
-        print!("{:<26}", cell_id_of(cell));
+        print!("{:<30}", cell_id_of(cell));
         for c in row {
             print!(
                 " {:>18}",
@@ -663,7 +735,8 @@ fn every_keyword_in_every_context() {
         println!("  {case}");
     }
     assert_eq!(
-        other, EXPECTED_OTHER,
+        other,
+        expected_other(),
         "the oracle's off-context cases changed; update EXPECTED_OTHER and the module doc"
     );
 
@@ -680,7 +753,7 @@ fn every_keyword_in_every_context() {
 /// The baseline file itself is well formed and covers every template id.
 #[test]
 fn baseline_parser_is_strict() {
-    let ids: Vec<String> = cells().iter().map(|&(t, q)| cell_id(t, q)).collect();
+    let ids: Vec<String> = cells().iter().map(|&(t, sp)| cell_id(t, sp)).collect();
     let good: String = ids
         .iter()
         .map(|id| format!("{id} unsupported=1\n"))
