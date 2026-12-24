@@ -5,14 +5,17 @@
 //! slice at a time. Today (the seed grammar: M2a-8, M2a-9, M2b-13) it parses:
 //!
 //! - `SELECT [target [, target]*]`, where a target is an expression with an
-//!   optional `AS alias` or bare `alias`;
+//!   optional `AS alias` (`ColLabel`: a name or any keyword) or bare
+//!   `alias` (`BareColLabel`: a name or a `BARE_LABEL` keyword);
 //! - an expression is one of:
 //!   - a constant (an `AConst`): a number (`ival` if it fits `i32`, else
 //!     `fval` with the source text), a string (`sval`: `'...'`, `E'...'`,
 //!     `$$...$$`, or `U&'...'` with an optional `UESCAPE`), a bit string
 //!     (`bsval`: `B'...'`, `X'...'`), `TRUE` or `FALSE` (`boolval`), or
 //!     `NULL` (`isnull`);
-//!   - a name (a `ColumnRef` with one `String` field);
+//!   - a name (a `ColumnRef` with one `String` field): a `ColId`, so also
+//!     an unreserved or col_name keyword (M2c-8);
+//!   - `DEFAULT` (a `SetToDefault`);
 //!   - a parameter `$n` (a `ParamRef`);
 //!   - an expression in parentheses. Parentheses make no `Node`, as in
 //!     PostgreSQL: the value keeps its own location, the target the location
@@ -23,7 +26,9 @@
 //!     interval, JSON and `SETOF` types are not built yet;
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
-//!   as PostgreSQL cuts it. A keyword used as a name is not built yet;
+//!   as PostgreSQL cuts it, or a keyword, whose value is its `kwlist.h`
+//!   name (lowercase). Which keywords a name takes is decided only by
+//!   the predicates of `parser/names.rs`, so an `_LA` token is never a name;
 //! - any number of statements separated by `;`, with PostgreSQL's exact
 //!   `stmt_location` / `stmt_len`.
 //!
@@ -34,7 +39,8 @@
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
 //! [`Error::Unsupported`] at the first token that could not be handled: a
-//! typed literal (`text 'x'`, `a $1`), an operator, a keyword used as a name.
+//! typed literal (`text 'x'`, `a $1`), an operator, a keyword that starts
+//! another construct (`SELECT current_date`, `SELECT 1 isnull`).
 //!
 //! Every recursive descent goes through one depth guard, which bounds it by
 //! [`ParserOptions::max_depth`], so hostile nesting is
@@ -44,7 +50,8 @@ mod expr;
 mod names;
 mod typename;
 
-use self::expr::{class, ends_expression, Class};
+use self::expr::ends_expression;
+use self::names::{is_bare_col_label, is_col_label};
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize_with_comments, Token, TokenKind};
 use crate::lookahead;
@@ -381,6 +388,10 @@ impl<'a> Parser<'a> {
 
     /// `expr [[AS] alias]` as a `ResTarget`, and whether the target is one
     /// bare name with no alias (see [`ends_expression`]).
+    ///
+    /// `target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr`: after
+    /// `AS` any keyword is a label ([`is_col_label`]); without `AS` only a
+    /// `BARE_LABEL` keyword is ([`Parser::is_bare_label`]).
     fn parse_target(&mut self) -> Result<(Node, bool)> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
@@ -395,21 +406,17 @@ impl<'a> Parser<'a> {
             Some(t) if is_keyword(t, PgToken::As) => {
                 self.bump();
                 match self.peek() {
-                    Some(alias) if class(alias) == Class::Name => Some(self.take_name(alias)?),
-                    // PostgreSQL: `SELECT 1 AS ,`, `SELECT 1 AS;`, `SELECT 1 AS 2`,
-                    // `AS 1.5`, `AS 'x'`, `AS B'1'`, `AS $1`.
-                    Some(alias)
-                        if matches!(alias.kind, TokenKind::Comma | TokenKind::Semicolon)
-                            || ends_expression(alias, false) =>
-                    {
-                        return Err(self.syntax(Some(alias)));
-                    }
-                    Some(alias) => return Err(self.unsupported(alias, "alias after AS")),
-                    // PostgreSQL: `SELECT 1 AS` is a syntax error at end of input.
-                    None => return Err(self.syntax(None)),
+                    Some(alias) if is_col_label(&alias.kind) => Some(self.take_name(alias)?),
+                    // Every gram.y rule with `a_expr AS` or `b_expr AS` outside
+                    // parentheses is target_el's `AS ColLabel`, so anything
+                    // else is a syntax error. The oracle: `SELECT 1 AS ,`,
+                    // `AS;`, `AS 2`, `AS 'x'`, `AS $1`, `AS +`, `AS (`,
+                    // `AS nulls first` (`NULLS_LA`), and `SELECT 1 AS` at the
+                    // end of input.
+                    alias => return Err(self.syntax(alias)),
                 }
             }
-            Some(t) if class(t) == Class::Name => Some(self.take_name(t)?),
+            Some(t) if self.is_bare_label(t) => Some(self.take_name(t)?),
             _ => None,
         };
         let bare_name = bare_name && name.is_none();
@@ -427,18 +434,62 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// A token after a whole target that is not `,`, `;` or the end. The oracle
-    /// rejects `)` with no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`)
-    /// and what [`ends_expression`] names (`SELECT 1 1`, `SELECT 1 a b`,
-    /// `SELECT 'a' 'b'`, `SELECT 1 a 'x'`). Anything else may be valid (an
-    /// operator, `FROM`, `::`, a keyword label, a typed literal, ...), so it
-    /// is Unsupported.
-    fn after_target(&self, token: &Token, bare_name: bool) -> Error {
-        if token.kind == TokenKind::RParen || ends_expression(token, bare_name) {
-            self.syntax(Some(token))
-        } else {
-            self.unsupported(token, "token after a target")
+    /// Whether `token`, right after a target's expression, is its bare
+    /// alias (`a_expr BareColLabel`).
+    ///
+    /// A `BARE_LABEL` keyword that gram.y also lets follow an `a_expr`
+    /// inside it (`a_expr AND a_expr`, `OR`, `IS ...`, `AT TIME ZONE`,
+    /// `BETWEEN`, `COLLATE`, `IN`, `LIKE`, `ILIKE`, `SIMILAR TO`, and
+    /// `OPERATOR(...)` in `qual_Op` / `subquery_Op`) is the alias only when
+    /// the target ends right after it (`SELECT 1 and, 2`): none of those
+    /// rules ends at the keyword, so the parser reduces it to a label. With
+    /// anything else after it, it may continue the expression
+    /// (`SELECT 1 and b`, `SELECT 1 in (1)`), which is not built yet. The
+    /// other keywords that follow an expression in gram.y are not
+    /// `BARE_LABEL` (`ISNULL`, `NOTNULL`, `OVERLAPS`, `FROM`, ...) or come
+    /// only inside parentheses (`FROM`, `FOR`, `PLACING`, `USING`, ...).
+    fn is_bare_label(&self, token: &Token) -> bool {
+        if !is_bare_col_label(&token.kind) {
+            return false;
         }
+        if !continues_expression(token) {
+            return true;
+        }
+        self.tokens
+            .get(self.pos + 1)
+            .is_none_or(|next| matches!(next.kind, TokenKind::Comma | TokenKind::Semicolon))
+    }
+
+    /// A token after a whole target that is not `,`, `;` or the end. The oracle
+    /// rejects:
+    /// - `)` with no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`);
+    /// - what [`ends_expression`] names (`SELECT 1 1`, `SELECT 1 a b`,
+    ///   `SELECT 'a' 'b'`, `SELECT 1 a 'x'`, `SELECT 1 abort b`);
+    /// - `NULLS_LA` (`SELECT 1 nulls first`): gram.y has it only in
+    ///   `opt_nulls_order`, after a sort key, never after a target;
+    /// - `FROM` at the end of the statement (`SELECT 1 from`,
+    ///   `SELECT a from;`): after a target it starts `from_clause: FROM
+    ///   from_list`, and `from_list` is never empty. Every other `FROM` after
+    ///   an expression is inside parentheses (`EXTRACT(a FROM b)`) or after
+    ///   `IS DISTINCT`.
+    ///
+    /// Anything else may be valid (an operator, `FROM t`, `::`, a typed
+    /// literal, `ISNULL`, ...), so it is Unsupported.
+    fn after_target(&self, token: &Token, bare_name: bool) -> Error {
+        if token.kind == TokenKind::RParen
+            || ends_expression(token, bare_name)
+            || is_keyword(token, PgToken::NullsLa)
+        {
+            return self.syntax(Some(token));
+        }
+        if is_keyword(token, PgToken::From) {
+            match self.tokens.get(self.pos + 1) {
+                None => return self.syntax(None),
+                Some(next) if next.kind == TokenKind::Semicolon => return self.syntax(Some(next)),
+                Some(_) => {}
+            }
+        }
+        self.unsupported(token, "token after a target")
     }
 
     fn at_stmt_end(&self) -> bool {
@@ -473,6 +524,28 @@ impl<'a> Parser<'a> {
 /// A keyword is matched by its token id, never by its text.
 fn is_keyword(token: &Token, id: PgToken) -> bool {
     matches!(token.kind, TokenKind::Keyword { token, .. } if token == id)
+}
+
+/// The `BARE_LABEL` keywords that gram.y lets follow an `a_expr` inside a
+/// larger `a_expr` (see [`Parser::is_bare_label`]).
+fn continues_expression(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Keyword {
+            token: PgToken::And
+                | PgToken::Or
+                | PgToken::Is
+                | PgToken::At
+                | PgToken::Between
+                | PgToken::Collate
+                | PgToken::InP
+                | PgToken::Like
+                | PgToken::Ilike
+                | PgToken::Similar
+                | PgToken::Operator,
+            ..
+        }
+    )
 }
 
 #[cfg(test)]
@@ -876,8 +949,9 @@ mod tests {
     }
 
     /// The `UESCAPE` peek runs on the stream with comments, as in
-    /// libpg_query (patch 04): a comment before `UESCAPE` leaves it a label
-    /// (Unsupported here), and one after it is the base_yylex error.
+    /// libpg_query (patch 04): a comment before `UESCAPE` leaves it the bare
+    /// label "uescape", so a string after it is a syntax error at the
+    /// string; a comment after it is the base_yylex error.
     #[test]
     fn comments_block_the_uescape_clause() {
         let sql = "SELECT U&'x' UESCAPE /* c */ '!'";
@@ -888,18 +962,99 @@ mod tests {
                 offset: 21,
             })
         );
-        for sql in [
-            "SELECT U&'x' /* c */ UESCAPE '!'",
-            "SELECT U&'x' -- ccc\n UESCAPE '!'",
+        for (sql, offset) in [
+            ("SELECT U&'x' /* c */ UESCAPE '!'", 29),
+            ("SELECT U&'x' -- ccc\n UESCAPE '!'", 29),
         ] {
-            assert!(
-                matches!(parse(sql), Err(Error::Unsupported { offset: 21, .. })),
-                "{sql:?}: {:?}",
-                parse(sql)
+            assert_eq!(
+                parse(sql),
+                Err(Error::Syntax {
+                    message: "syntax error at or near \"'!'\"".into(),
+                    offset,
+                }),
+                "{sql:?}"
             );
         }
+        let sql = "SELECT U&'x' /* c */ UESCAPE";
+        assert_eq!(
+            tree(sql),
+            Ok(one_select(sql, &[(sval("x"), "uescape", "U&")]))
+        );
         let sql = "SELECT U&'!0041' UESCAPE '!' /* c */ a";
         assert_eq!(tree(sql), Ok(one_select(sql, &[(sval("A"), "a", "U&")])));
+    }
+
+    fn set_to_default(location: i32) -> Node {
+        Node {
+            node: Some(node::Node::SetToDefault(Box::new(
+                crate::protobuf::SetToDefault {
+                    location,
+                    ..Default::default()
+                },
+            ))),
+        }
+    }
+
+    /// Keywords as names, as the oracle prints them (`dump-ast`; the corpus
+    /// gate compares many more in corpus/sql/m2c/keyword_names.sql): a
+    /// ColId keyword is a column reference, any keyword is an `AS` label, a
+    /// `BARE_LABEL` keyword is a bare label (AND only when the target ends
+    /// right after it), each named by its lowercase kwlist.h name; `DEFAULT`
+    /// is a `SetToDefault`.
+    #[test]
+    fn keyword_names_match_the_oracle_dump() {
+        let sql = "SELECT ABORT, Int AS AS, 1 Between, DEFAULT, (default) x, 2 and";
+        let expected = protobuf::ParseResult {
+            version: 170004,
+            stmts: vec![select(
+                vec![
+                    target(col("abort", 7), "", 7),
+                    target(col("int", 14), "as", 14),
+                    target(int(1, 25), "between", 25),
+                    target(set_to_default(36), "", 36),
+                    target(set_to_default(46), "x", 45),
+                    target(int(2, 58), "and", 58),
+                ],
+                0,
+                0,
+            )],
+        };
+        assert_eq!(tree(sql), Ok(expected));
+    }
+
+    /// Keyword-name inputs the oracle rejects (corpus/negative/m2c), each a
+    /// syntax error at the token PostgreSQL names.
+    #[test]
+    fn keyword_name_negatives_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT nulls first", 7),
+            ("SELECT without time zone", 7),
+            ("SELECT format json", 7),
+            ("SELECT 1::a(format json)", 12),
+            ("SELECT (nulls first)", 8),
+            ("SELECT a, nulls first", 10),
+            ("SELECT 1 nulls first", 9),
+            ("SELECT 1 AS nulls first", 12),
+            ("SELECT 1 AS +", 12),
+            ("SELECT 1 AS (", 12),
+            ("SELECT 1 from", 13),
+            ("SELECT a from;", 13),
+            ("SELECT abort 1", 13),
+            ("SELECT 1 abort b", 15),
+            ("SELECT abort abort 1", 19),
+            ("SELECT 1 not b", 13),
+            ("SELECT 1 AS from 'x'", 17),
+            ("SELECT (abort b)", 14),
+            ("SELECT default 'x'", 15),
+            ("SELECT default $1", 15),
+            ("SELECT 1::a(abort b)", 18),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
     }
 
     /// Values PostgreSQL rejects, in a form the lexer accepts: the decoders
@@ -947,9 +1102,7 @@ mod tests {
             ("SELECT a::int + 1", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
-            ("SELECT 1 AS AS", 12),
             ("SELECT 1 AS a AS b", 14),
-            ("SELECT 1 from", 9),
             ("SELECT (1, 2)", 9),
             ("SELECT (a).b", 10),
             ("SELECT (1 AS a)", 10),
@@ -964,16 +1117,19 @@ mod tests {
             ("SELECT U&\"a\" $$x$$", 13),
             ("SELECT a $1", 9),
             ("SELECT (a 'x')", 10),
-            ("SELECT int 'x'", 7),
+            ("SELECT int 'x'", 11),
             ("SELECT N'x'", 7),
-            // A keyword used as a name or label is not built yet.
-            ("SELECT 1 TRUE", 9),
-            ("SELECT 1 AS TRUE", 12),
-            ("SELECT 1 uescape", 9),
-            ("SELECT name", 7),
-            // The comment blocks the UESCAPE clause, so UESCAPE is a label.
-            ("SELECT U&'x' /* c */ UESCAPE '!'", 21),
-            ("SELECT U&'x' /* c */ UESCAPE", 21),
+            // Keywords that start another construct, or may continue the
+            // expression, are not built yet.
+            ("SELECT current_date", 7),
+            ("SELECT left", 7),
+            ("SELECT 1 isnull", 9),
+            ("SELECT 1 and b", 9),
+            ("SELECT 1 in (1)", 9),
+            ("SELECT 1 is null", 9),
+            ("SELECT abort 'x'", 13),
+            ("SELECT (int 'x')", 12),
+            ("SELECT 1 abort from t", 15),
             ("SELECT 1; SELECT 'x'::int + 1; SELECT 1 1", 26),
         ] {
             for (name, result) in [

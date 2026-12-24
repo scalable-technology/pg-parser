@@ -1,12 +1,13 @@
 //! Expressions: atoms, constants, parentheses, and what may follow an
 //! expression.
 
+use super::names::is_col_id;
 use super::{offset_i32, sconst_value, Parser};
 use crate::error::Result;
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, BitString, Boolean, ColumnRef, Float, Integer, Node, ParamRef,
-    String as PgString, Token as PgToken,
+    SetToDefault, String as PgString, Token as PgToken,
 };
 use crate::values::numbers::{self, ConstValue};
 
@@ -32,7 +33,9 @@ pub(super) enum Class {
     String,
     /// `PARAM`: `$n`.
     Param,
-    /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`.
+    /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`. A
+    /// keyword is [`Class::Other`] even where it is a name: whether one may
+    /// follow an expression depends on the keyword (parser/mod.rs).
     Name,
     /// Anything else.
     Other,
@@ -54,13 +57,19 @@ pub(super) fn class(token: &Token) -> Class {
 
 /// Whether the oracle rejects `token` right after a complete expression
 /// (`SELECT e <token>`, `SELECT (e <token>)`) or after an alias. Proven for
-/// each class with `dump-ast` (corpus/negative/m2 and m2b):
-/// - a number or bit string: always (`SELECT 'a' 1`, `SELECT a B'1'`);
-/// - a name: always inside parentheses (`SELECT (a "b")`) and after an
-///   alias (`SELECT 1 "a" b`); right after a target it is the alias;
+/// each class with `dump-ast` (corpus/negative/m2, m2b and m2c):
+/// - a number or bit string: always (`SELECT 'a' 1`, `SELECT a B'1'`,
+///   `SELECT abort 1`);
+/// - a name: always inside parentheses (`SELECT (a "b")`,
+///   `SELECT (abort b)`) and after an alias (`SELECT 1 "a" b`,
+///   `SELECT 1 abort b`); right after a target it is the alias;
 /// - a string or `$n`: unless `bare_name`, i.e. the expression is exactly
-///   one name token, not in parentheses. Then it is a typed literal
-///   (`SELECT a 'x'`, `SELECT "a" $1`), which is not built yet (M2c).
+///   one name token (IDENT or a ColId keyword), not in parentheses. Then it
+///   may be a typed literal (`SELECT a 'x'`, `SELECT "a" $1`,
+///   `SELECT abort 'x'`), which is not built yet (M2c).
+///
+/// A keyword is [`Class::Other`], never rejected here: the alias rules in
+/// parser/mod.rs decide what a keyword after an expression is.
 pub(super) fn ends_expression(token: &Token, bare_name: bool) -> bool {
     match class(token) {
         Class::Number | Class::BitString | Class::Name => true,
@@ -96,9 +105,25 @@ impl Parser<'_> {
 
     /// An expression that is not parenthesized, at `token` (the cursor).
     ///
+    /// A name is `columnref: ColId` ([`is_col_id`]: IDENT, an unreserved or
+    /// a col_name keyword); `DEFAULT` is `a_expr: DEFAULT`, a
+    /// `SetToDefault`. Other keywords may start other constructs (a SQL
+    /// value function, `NOT`, a clause after an empty target list as in
+    /// `SELECT FROM t`), so they are Unsupported.
+    ///
     /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
     /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
-    /// `SELECT ()`) and the end of input (`SELECT 1,`, `SELECT (`).
+    /// `SELECT ()`), the end of input (`SELECT 1,`, `SELECT (`) and three
+    /// `_LA` tokens that gram.y has only after something else, so they start
+    /// no expression and no clause after `SELECT`: `NULLS_LA` in
+    /// `opt_nulls_order`, after a sort key (`SELECT nulls first`,
+    /// `SELECT (nulls first)`); `WITHOUT_LA` in `opt_timezone`, after `TIME`
+    /// or `TIMESTAMP` (`SELECT without time zone`); `FORMAT_LA` in
+    /// `json_format_clause`, after an expression, and in
+    /// `utility_option_name`, inside a utility statement's option list
+    /// (`SELECT format json`, `SELECT 1::a(format json)`). `NOT_LA` and
+    /// `WITH_LA` can start other constructs (`NOT_LA a_expr`, a `WITH`
+    /// clause), so they are Unsupported.
     #[inline(never)]
     fn parse_atom(&mut self, token: Option<&Token>) -> Result<Box<Node>> {
         let Some(token) = token else {
@@ -145,16 +170,25 @@ impl Parser<'_> {
                 location,
                 val: None,
             }),
-            TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent => {
-                node::Node::ColumnRef(ColumnRef {
-                    fields: vec![Node {
-                        node: Some(node::Node::String(PgString {
-                            sval: self.name_value(token)?,
-                        })),
-                    }],
-                    location,
-                })
-            }
+            TokenKind::Keyword {
+                token: PgToken::Default,
+                ..
+            } => node::Node::SetToDefault(Box::new(SetToDefault {
+                location,
+                ..SetToDefault::default()
+            })),
+            TokenKind::Keyword {
+                token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa,
+                ..
+            } => return Err(self.syntax(Some(token))),
+            _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {
+                fields: vec![Node {
+                    node: Some(node::Node::String(PgString {
+                        sval: self.name_value(token)?,
+                    })),
+                }],
+                location,
+            }),
             TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen => {
                 return Err(self.syntax(Some(token)));
             }

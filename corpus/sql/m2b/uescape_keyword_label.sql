@@ -1,4 +1,3 @@
--- The comment blocks the UESCAPE fusion: UESCAPE is the column label
--- "uescape". Unsupported until keyword labels exist; fused, it would be a
--- syntax error (a mismatch).
+-- The comment blocks the UESCAPE fusion (libpg_query patch 04): UESCAPE is
+-- the bare column label "uescape" (M2c-8). Fused, it would be a syntax error.
 SELECT U&'x' /* c */ UESCAPE;
