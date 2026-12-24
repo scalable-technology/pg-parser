@@ -309,6 +309,9 @@ impl Parser<'_> {
                 token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa | PgToken::As,
                 ..
             } => return Err(self.syntax(Some(token))),
+            _ if self.at_qual_op() => {
+                return Err(self.unsupported(token, "a qualified operator OPERATOR(...)"));
+            }
             _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {
                 fields: vec![Node {
                     node: Some(node::Node::String(PgString {
@@ -324,6 +327,31 @@ impl Parser<'_> {
         };
         self.bump();
         Ok(Box::new(Node { node: Some(node) }))
+    }
+
+    /// Whether `OPERATOR '('` is at the cursor, at the start of an
+    /// expression: gram.y's `qual_Op: OPERATOR '(' any_operator ')'` (a
+    /// prefix operator, `OPERATOR(pg_catalog.-) 1`), not built yet (M2d).
+    ///
+    /// It is never a `func_name` there, though OPERATOR is an unreserved
+    /// keyword (so a `type_function_name`): after `OPERATOR` with `(` next,
+    /// the parser could reduce it to a name or shift the `(` into qual_Op,
+    /// and gram.y declares `%left Op OPERATOR` below `%left '(' ')'`, so
+    /// the `(` binds tighter and is shifted. The oracle rejects
+    /// `SELECT operator(a) 'x'` and `SELECT operator(1) $1`, and makes
+    /// `SELECT operator(t.*) $1` an A_Expr. Every expression pg-parser reads
+    /// is an `a_expr`, where qual_Op may start one, so this holds at each
+    /// expression start. Elsewhere `OPERATOR '('` is a name: a type
+    /// (`1::operator(54)`, no qual_Op after `::`) or a part of one
+    /// (`a.operator(1) 'x'`, `operator.a(1) 'x'`), and `operator 'x'` is a
+    /// typed literal.
+    pub(super) fn at_qual_op(&self) -> bool {
+        self.peek()
+            .is_some_and(|t| is_keyword(t, PgToken::Operator))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
     }
 
     /// The error for `token`, at the cursor, which starts no expression

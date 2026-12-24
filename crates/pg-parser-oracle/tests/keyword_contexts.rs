@@ -11,7 +11,7 @@
 //! a quoted name is an identifier, never a keyword, and `"KW"` keeps its
 //! case. Both parsers parse each case, and [`pg_parser_oracle::classify`]
 //! (the same function `check --mode parse` uses) sorts it into a bucket.
-//! 491 keywords x 8 templates x 4 spellings = 15712 cases.
+//! 491 keywords x 10 templates x 4 spellings = 19640 cases.
 //!
 //! | Template id          | SQL                    | Grammar context (gram.y)        |
 //! | -------------------- | ---------------------- | ------------------------------- |
@@ -23,9 +23,19 @@
 //! | `typefunc-cast`      | `SELECT 'x'::kw`       | `Typename` (`GenericType: type_function_name`) |
 //! | `typefunc-literal`   | `SELECT kw 'x'`        | `AexprConst: func_name Sconst` / `ConstTypename Sconst` |
 //! | `typefunc-castfn`    | `SELECT CAST(1 AS kw)` | `Typename`                      |
+//! | `typefunc-call`      | `SELECT kw(1) 'x'`     | `AexprConst: func_name '(' func_arg_list opt_sort_clause ')' Sconst` |
+//! | `typefunc-call-param`| `SELECT kw(1) $1`      | the same with `PARAM` (libpg_query patch 01) |
 //!
 //! Each id with `.quoted` is the same template with `"kw"`, `.upper` with
 //! `KW` and `.upper-quoted` with `"KW"`.
+//!
+//! The two `typefunc-call` templates are completed: the typed literal is
+//! whole, so a keyword that pg-parser reads as a `func_name` but gram.y
+//! does not shows as a fail-open, not as an Unsupported prefix. They were
+//! added after the M2c review found `SELECT operator(1) 'x'` accepted: at
+//! an expression start gram.y shifts `OPERATOR '('` into `qual_Op`
+//! (`%left Op OPERATOR` is below `%left '(' ')'`), so it is never a
+//! `func_name` there.
 //!
 //! # The gate
 //!
@@ -125,7 +135,8 @@ enum Context {
     ColumnRefAttr,
     /// `ResTarget.name == kw` over the constant `1`.
     TargetName,
-    /// A `TypeCast` of a constant whose `TypeName.names` is `[kw]`.
+    /// A `TypeCast` of a constant (or a `$n`) whose `TypeName.names` is
+    /// `[kw]`.
     TypeCast,
 }
 
@@ -183,6 +194,18 @@ const TEMPLATES: &[Template] = &[
         id: "typefunc-castfn",
         prefix: "SELECT CAST(1 AS ",
         suffix: ")",
+        context: Context::TypeCast,
+    },
+    Template {
+        id: "typefunc-call",
+        prefix: "SELECT ",
+        suffix: "(1) 'x'",
+        context: Context::TypeCast,
+    },
+    Template {
+        id: "typefunc-call-param",
+        prefix: "SELECT ",
+        suffix: "(1) $1",
         context: Context::TypeCast,
     },
 ];
@@ -542,6 +565,11 @@ fn is_const(node: Option<&pg_query::protobuf::Node>) -> bool {
     matches!(node.and_then(|n| n.node.as_ref()), Some(N::AConst(_)))
 }
 
+/// A constant or a `$n`: the argument of a typed literal.
+fn is_literal_arg(node: Option<&pg_query::protobuf::Node>) -> bool {
+    is_const(node) || matches!(node.and_then(|n| n.node.as_ref()), Some(N::ParamRef(_)))
+}
+
 fn reach(context: Context, name: &str, tree: &pg_query::protobuf::ParseResult) -> Reach {
     let target = (|| {
         let [raw] = tree.stmts.as_slice() else {
@@ -584,7 +612,7 @@ fn reach(context: Context, name: &str, tree: &pg_query::protobuf::ParseResult) -
             let Some(type_name) = tc.type_name.as_ref() else {
                 return Reach::Other;
             };
-            if !is_const(tc.arg.as_deref()) {
+            if !is_literal_arg(tc.arg.as_deref()) {
                 return Reach::Other;
             }
             if svals(&type_name.names) == Some(vec![name]) {
