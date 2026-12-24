@@ -1,0 +1,1 @@
+SELECT INT(1) 'x'

@@ -35,6 +35,14 @@
 //!   - `CAST(expression AS type)` (a `TypeCast` at the `CAST` keyword,
 //!     M2c-10), then any number of `::type`. It takes no indirection
 //!     either: `(CAST(a AS t)).f`, not `CAST(a AS t).f`;
+//!   - a typed literal (M2c-11), a `TypeCast` at location -1 of a string
+//!     (or, with libpg_query's patch 01, a `$n`): a type name then the
+//!     value (`text 'x'`, `a.b $1`, `a.b(1, 'y') 'x'`, `int 'x'`,
+//!     `char(3) 'x'`, `timestamp with time zone 'x'`), `INTERVAL 'x'` with
+//!     its fields after the value (`INTERVAL '1' DAY TO SECOND(3)`) or
+//!     `INTERVAL(p) 'x'`, and `N'x'`; then any number of `::type`, and no
+//!     indirection. A name and `(arguments)` with no string or `$n` after
+//!     the `)` is a function call, which is not built yet;
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
 //!   as PostgreSQL cuts it, or a keyword, whose value is its `kwlist.h`
@@ -50,8 +58,8 @@
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
 //! [`Error::Unsupported`] at the first token that could not be handled: a
-//! typed literal (`text 'x'`, `a $1`), an operator, a keyword that starts
-//! another construct (`SELECT current_date`, `SELECT 1 isnull`).
+//! function call (`SELECT f(1)`, at its `(`), an operator, a keyword that
+//! starts another construct (`SELECT current_date`, `SELECT 1 isnull`).
 //!
 //! Every recursive descent goes through one depth guard, which bounds it by
 //! [`ParserOptions::max_depth`], so hostile nesting is
@@ -105,8 +113,8 @@ pub struct ParserOptions {
     /// with [`Error::RecursionLimit`] (default 256).
     ///
     /// The unit is one nesting level: today one `(` that opens a
-    /// parenthesized expression or a cast's type modifiers, or one `[` that
-    /// opens a subscript. An expression
+    /// parenthesized expression, a `CAST`, or the type modifiers of a cast
+    /// or a typed literal, or one `[` that opens a subscript. An expression
     /// not inside parentheses is at level 0, so `SELECT` with exactly
     /// `max_depth` nested parentheses parses, and one more is
     /// `RecursionLimit` at the `(` past the bound. A level is released when
@@ -159,6 +167,8 @@ impl Default for ParserOptions {
 /// assert_eq!(parse("SELECT 'x', $1, NULL").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
 /// assert_eq!(parse("SELECT 'x'::varchar(3)[]").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert_eq!(parse("SELECT text 'x', INTERVAL '1' DAY, a $1").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert!(matches!(parse("SELECT f(1)"), Err(Error::Unsupported { offset: 8, .. })));
 /// assert!(matches!(parse("SELECT a FROM t"), Err(Error::Unsupported { offset: 9, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
@@ -384,13 +394,13 @@ impl<'a> Parser<'a> {
         let mut target_list = Vec::new();
         if !self.at_stmt_end() {
             loop {
-                let (target, bare_name) = self.parse_target()?;
+                let target = self.parse_target()?;
                 target_list.push(target);
                 match self.peek() {
                     None => break,
                     Some(t) if t.kind == TokenKind::Semicolon => break,
                     Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) => return Err(self.after_target(t, bare_name)),
+                    Some(t) => return Err(self.after_target(t)),
                 }
             }
         }
@@ -405,13 +415,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `expr [[AS] alias]` as a `ResTarget`, and whether the target is one
-    /// bare name with no alias (see [`ends_expression`]).
+    /// `expr [[AS] alias]` as a `ResTarget`.
     ///
     /// `target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr`: after
     /// `AS` any keyword is a label ([`is_col_label`]); without `AS` only a
     /// `BARE_LABEL` keyword is ([`Parser::is_bare_label`]).
-    fn parse_target(&mut self) -> Result<(Node, bool)> {
+    fn parse_target(&mut self) -> Result<Node> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
             return Err(self.syntax(None));
@@ -421,9 +430,7 @@ impl<'a> Parser<'a> {
             self.bump();
             return self.parse_star_target(location);
         }
-        let start = self.pos;
         let val = self.parse_expr()?;
-        let bare_name = self.is_bare_name(start);
 
         let name = match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
@@ -442,19 +449,15 @@ impl<'a> Parser<'a> {
             Some(t) if self.is_bare_label(t) => Some(self.take_name(t)?),
             _ => None,
         };
-        let bare_name = bare_name && name.is_none();
         let target = ResTarget {
             name: name.unwrap_or_default(),
             indirection: Vec::new(),
             val: Some(val),
             location,
         };
-        Ok((
-            Node {
-                node: Some(node::Node::ResTarget(Box::new(target))),
-            },
-            bare_name,
-        ))
+        Ok(Node {
+            node: Some(node::Node::ResTarget(Box::new(target))),
+        })
     }
 
     /// `target_el: '*'`, after the `*` at `location`: a `ResTarget` over a `ColumnRef` whose
@@ -467,13 +470,13 @@ impl<'a> Parser<'a> {
     /// `* 'x'`, `* $1`, `* B'1'`, `* (`, `* )`, `* [`, `* .`, `* ::`,
     /// `* *`, `* +`, `* -`, `* ]`) and `AS` (`SELECT * AS a`: no alias).
     /// Other keywords are what [`Parser::after_target`] says.
-    fn parse_star_target(&mut self, location: i32) -> Result<(Node, bool)> {
+    fn parse_star_target(&mut self, location: i32) -> Result<Node> {
         match self.peek() {
             None => {}
             Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) => {}
             Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
             Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
-                return Err(self.after_target(t, false))
+                return Err(self.after_target(t))
             }
             Some(t) => return Err(self.syntax(Some(t))),
         }
@@ -491,12 +494,9 @@ impl<'a> Parser<'a> {
             })),
             location,
         };
-        Ok((
-            Node {
-                node: Some(node::Node::ResTarget(Box::new(target))),
-            },
-            false,
-        ))
+        Ok(Node {
+            node: Some(node::Node::ResTarget(Box::new(target))),
+        })
     }
 
     /// Whether `token`, right after a target's expression, is its bare
@@ -529,7 +529,8 @@ impl<'a> Parser<'a> {
     /// rejects:
     /// - `)` with no `(` open (`SELECT 1)`, `SELECT 1 a)`, `SELECT (1))`);
     /// - what [`ends_expression`] names (`SELECT 1 1`, `SELECT 1 a b`,
-    ///   `SELECT 'a' 'b'`, `SELECT 1 a 'x'`, `SELECT 1 abort b`);
+    ///   `SELECT 'a' 'b'`, `SELECT 1 a 'x'`, `SELECT 1 abort b`,
+    ///   `SELECT a 'x' 'y'`, `SELECT coalesce 'x'`);
     /// - `NULLS_LA` (`SELECT 1 nulls first`): gram.y has it only in
     ///   `opt_nulls_order`, after a sort key, never after a target;
     /// - `FROM` at the end of the statement (`SELECT 1 from`,
@@ -538,11 +539,11 @@ impl<'a> Parser<'a> {
     ///   an expression is inside parentheses (`EXTRACT(a FROM b)`) or after
     ///   `IS DISTINCT`.
     ///
-    /// Anything else may be valid (an operator, `FROM t`, `::`, a typed
-    /// literal, `ISNULL`, ...), so it is Unsupported.
-    fn after_target(&self, token: &Token, bare_name: bool) -> Error {
+    /// Anything else may be valid (an operator, `FROM t`, `ISNULL`, ...),
+    /// so it is Unsupported.
+    fn after_target(&self, token: &Token) -> Error {
         if token.kind == TokenKind::RParen
-            || ends_expression(token, bare_name)
+            || ends_expression(token)
             || is_keyword(token, PgToken::NullsLa)
         {
             return self.syntax(Some(token));
@@ -1164,7 +1165,6 @@ mod tests {
             ("SELECT * FROM t", 9),
             ("SELECT 1 + 2", 9),
             ("SELECT a.b(1)", 10),
-            ("SELECT a.b 'x'", 11),
             ("SELECT a::int + 1", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
@@ -1176,15 +1176,12 @@ mod tests {
             ("SELECT (SELECT 1)", 8),
             ("SELECT (1 + 2)", 10),
             ("SELECT -1", 7),
-            // A string or $n right after one bare name is a typed literal
-            // (M2c), in or out of parentheses.
-            ("SELECT a 'x'", 9),
-            ("SELECT \"a\" E'x'", 11),
-            ("SELECT U&\"a\" $$x$$", 13),
-            ("SELECT a $1", 9),
-            ("SELECT (a 'x')", 10),
-            ("SELECT int 'x'", 11),
-            ("SELECT N'x'", 7),
+            // A func_name and its arguments with no string or $n after the
+            // `)` is a function call (M2e), Unsupported at the `(`.
+            ("SELECT a(1)", 8),
+            ("SELECT a(b 'x')", 8),
+            ("SELECT a(b => 1) + 1", 8),
+            ("SELECT a()", 8),
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
@@ -1193,8 +1190,6 @@ mod tests {
             ("SELECT 1 and b", 9),
             ("SELECT 1 in (1)", 9),
             ("SELECT 1 is null", 9),
-            ("SELECT abort 'x'", 13),
-            ("SELECT (int 'x')", 12),
             ("SELECT 1 abort from t", 15),
             ("SELECT 1; SELECT 'x'::int + 1; SELECT 1 1", 26),
         ] {
