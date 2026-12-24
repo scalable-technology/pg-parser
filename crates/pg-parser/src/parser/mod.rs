@@ -30,7 +30,11 @@
 //!   - any of these, then one or more casts `::type` (a `TypeCast`, M2c-6
 //!     and M2c-7): a generic type name (qualified, with type modifiers), the
 //!     SQL numeric, bit, character, date, time, interval and JSON types,
-//!     `SETOF`, and array bounds;
+//!     `SETOF`, and array bounds. A cast takes no indirection after it
+//!     (`(a::t).f` does, in parentheses), and `a::int[]` is an array type;
+//!   - `CAST(expression AS type)` (a `TypeCast` at the `CAST` keyword,
+//!     M2c-10), then any number of `::type`. It takes no indirection
+//!     either: `(CAST(a AS t)).f`, not `CAST(a AS t).f`;
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
 //!   as PostgreSQL cuts it, or a keyword, whose value is its `kwlist.h`

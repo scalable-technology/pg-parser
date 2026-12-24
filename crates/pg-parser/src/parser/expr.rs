@@ -2,7 +2,7 @@
 //! expression.
 
 use super::names::is_col_id;
-use super::{offset_i32, sconst_value, Parser};
+use super::{is_keyword, offset_i32, sconst_value, Parser};
 use crate::error::Result;
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -83,11 +83,14 @@ pub(super) fn ends_expression(token: &Token, bare_name: bool) -> bool {
 impl Parser<'_> {
     /// (constant | name | `$n` | '(' expr ')'), then the indirection list
     /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
-    /// `:: Typename` ([`Parser::parse_typecasts`] reads both). Parentheses
-    /// make no `Node`. Sets [`Parser::height`].
+    /// `:: Typename` ([`Parser::parse_typecasts`] reads both); or
+    /// `CAST '(' expr AS Typename ')'` and any number of `:: Typename`
+    /// ([`Parser::parse_cast_expr`]). Parentheses make no `Node`. Sets
+    /// [`Parser::height`].
     ///
-    /// The recursion (this, [`Parser::parse_paren_expr`] and the type
-    /// modifiers of a cast) passes only a `Box`: a `Node` is 584 bytes, and a
+    /// The recursion (this, [`Parser::parse_paren_expr`],
+    /// [`Parser::parse_cast_expr`] and the type modifiers of a cast) passes
+    /// only a `Box`: a `Node` is 584 bytes, and a
     /// debug frame holding a few of them costs kilobytes of stack per level.
     /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
     /// returned, in frames that are never part of it.
@@ -95,6 +98,8 @@ impl Parser<'_> {
         let operand = match self.peek() {
             // The inner parse_expr sets the height.
             Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
+            // `CAST '(' a_expr AS Typename ')'` and the casts after it.
+            Some(cast) if is_keyword(cast, PgToken::Cast) => return self.parse_cast_expr(),
             token => {
                 self.height = 0;
                 self.parse_atom(token)
@@ -124,7 +129,9 @@ impl Parser<'_> {
     /// or `TIMESTAMP` (`SELECT without time zone`); `FORMAT_LA` in
     /// `json_format_clause`, after an expression, and in
     /// `utility_option_name`, inside a utility statement's option list
-    /// (`SELECT format json`, `SELECT 1::a(format json)`). `NOT_LA` and
+    /// (`SELECT format json`, `SELECT 1::a(format json)`). `AS` too: it is
+    /// reserved, and every gram.y rule has something before it (`SELECT as`,
+    /// `SELECT (as)`, `SELECT a[as]`, `SELECT CAST(AS int)`). `NOT_LA` and
     /// `WITH_LA` can start other constructs (`NOT_LA a_expr`, a `WITH`
     /// clause), so they are Unsupported.
     #[inline(never)]
@@ -181,7 +188,7 @@ impl Parser<'_> {
                 ..SetToDefault::default()
             })),
             TokenKind::Keyword {
-                token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa,
+                token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa | PgToken::As,
                 ..
             } => return Err(self.syntax(Some(token))),
             _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {

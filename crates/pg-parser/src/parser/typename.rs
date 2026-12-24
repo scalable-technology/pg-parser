@@ -161,9 +161,27 @@ struct Casts {
     height: usize,
     /// The cast whose type modifiers are being read, if any.
     open: Option<OpenCast>,
+    /// The `CAST '(' a_expr AS Typename ')'` the chain starts with, until
+    /// its `)` is read.
+    func: Option<FuncCast>,
     /// The error that ended the chain, if any ([`Parser::finish_casts`]
     /// returns it).
     error: Option<Error>,
+}
+
+/// Where [`Parser::parse_cast_expr`] is in `CAST '(' a_expr AS Typename ')'`.
+/// `cast_at` is the token index of the `CAST` keyword.
+#[derive(Clone, Copy)]
+enum FuncCast {
+    /// After the `(`: the `a_expr` is next.
+    Open { cast_at: usize },
+    /// The `a_expr`, which starts at token `start`, is being parsed: the
+    /// next item is it.
+    Operand { cast_at: usize, start: usize },
+    /// After the `a_expr`: `AS` is next.
+    As { cast_at: usize, start: usize },
+    /// After the `Typename`: the `)` is next.
+    Typename,
 }
 
 /// A cast inside its `(expr_list)` of type modifiers.
@@ -236,7 +254,62 @@ impl Parser<'_> {
             list,
             height: self.height,
             open: None,
+            func: None,
             error: None,
+        })
+    }
+
+    /// `CAST '(' a_expr AS Typename ')'` (`func_expr_common_subexpr`) at
+    /// the `CAST` keyword (the cursor), then zero or more `:: Typename`:
+    /// `makeTypeCast($3, $5, @1)`, a `TypeCast` at the `CAST` keyword.
+    ///
+    /// `CAST` is a reserved keyword, and in an expression gram.y uses it only
+    /// here, so anything but `(` after it is a syntax error (`SELECT cast`,
+    /// `SELECT cast 1`, `SELECT cast.a`). Its `(` opens a nesting level
+    /// ([`Parser::enter`]), and the `TypeCast` counts in [`Parser::height`]
+    /// as a `::` cast does.
+    ///
+    /// **Stack.** One `CAST` level is this frame and one
+    /// [`Parser::parse_expr`], as a type modifier level is in
+    /// [`Parser::parse_typecasts`], with the same loop: the `a_expr` is the
+    /// first item it parses, then each type modifier. All other work is in
+    /// [`Parser::open_cast_expr`] and the steps `parse_typecasts` uses,
+    /// which are never on the recursion. The state is on the heap, and an
+    /// error waits in it.
+    #[inline(never)]
+    pub(super) fn parse_cast_expr(&mut self) -> Result<Box<Node>> {
+        let mut casts = self.open_cast_expr();
+        while self.cast_step(&mut casts) {
+            let item = self.parse_expr();
+            self.push_item(&mut casts, item);
+        }
+        self.finish_casts(&mut casts)
+    }
+
+    /// `CAST '('` at the cursor: move past both, open the nesting level, and
+    /// make the state for [`Parser::parse_cast_expr`], or keep the error in
+    /// it.
+    #[inline(never)]
+    fn open_cast_expr(&mut self) -> Box<Casts> {
+        let cast_at = self.pos;
+        self.bump();
+        let error = match self.peek() {
+            Some(open) if open.kind == TokenKind::LParen => match self.enter(open) {
+                Ok(()) => {
+                    self.bump();
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            t => Some(self.syntax(t)),
+        };
+        Box::new(Casts {
+            arg: None,
+            list: None,
+            height: 0,
+            open: None,
+            func: Some(FuncCast::Open { cast_at }),
+            error,
         })
     }
 
@@ -312,33 +385,129 @@ impl Parser<'_> {
                 self.finish_cast(casts, open.cast_at, *open.type_name, open.typmods_height)?;
                 continue;
             }
+            match casts.func {
+                Some(FuncCast::Open { cast_at }) => {
+                    casts.func = Some(FuncCast::Operand {
+                        cast_at,
+                        start: self.pos,
+                    });
+                    return Ok(true);
+                }
+                Some(FuncCast::Operand { .. }) => return Err(self.cast_internal()),
+                Some(FuncCast::As { cast_at, start }) => {
+                    self.expect_cast_as(start)?;
+                    casts.func = Some(FuncCast::Typename);
+                    if self.read_type(casts, cast_at)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Some(FuncCast::Typename) => {
+                    self.close_cast_expr()?;
+                    casts.func = None;
+                    continue;
+                }
+                None => {}
+            }
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Typecast => {}
                 _ => return Ok(false),
             }
             let cast_at = self.pos;
             self.bump();
-            let (type_name, modifiers) = self.parse_type_name()?;
-            match self.peek() {
-                Some(open) if modifiers && open.kind == TokenKind::LParen => {
-                    self.enter(open)?;
-                    self.bump();
-                    casts.open = Some(OpenCast {
-                        cast_at,
-                        type_name,
-                        typmods_height: 0,
-                        item_start: self.pos,
-                    });
-                    return Ok(true);
-                }
-                _ => self.finish_cast(casts, cast_at, *type_name, 0)?,
+            if self.read_type(casts, cast_at)? {
+                return Ok(true);
             }
         }
     }
 
+    /// The `Typename` of the cast whose `::` or `CAST` keyword is token
+    /// `cast_at`, at the cursor. `true` when its type modifiers' `(` was
+    /// read (the caller parses the first one); else the cast is done.
+    fn read_type(&mut self, casts: &mut Casts, cast_at: usize) -> Result<bool> {
+        let (type_name, modifiers) = self.parse_type_name()?;
+        match self.peek() {
+            Some(open) if modifiers && open.kind == TokenKind::LParen => {
+                self.enter(open)?;
+                self.bump();
+                casts.open = Some(OpenCast {
+                    cast_at,
+                    type_name,
+                    typmods_height: 0,
+                    item_start: self.pos,
+                });
+                Ok(true)
+            }
+            _ => {
+                self.finish_cast(casts, cast_at, *type_name, 0)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The `AS` after the `a_expr` of a `CAST`, which started at token
+    /// `start`. In `CAST '(' a_expr AS`, only `AS` or a token that goes on
+    /// with the `a_expr` may follow it, so the oracle rejects `)`, `,`, `;`,
+    /// the end of input and what [`ends_expression`] names (`SELECT CAST(1)`,
+    /// `SELECT CAST(1, 2 AS int)`, `SELECT CAST(1 x AS int)`,
+    /// `SELECT CAST(1 'x' AS int)`). Anything else may go on with it (an
+    /// operator, a typed literal `CAST(a 'x' AS int)`), so it is Unsupported.
+    fn expect_cast_as(&mut self, start: usize) -> Result<()> {
+        match self.peek() {
+            Some(t) if is_keyword(t, PgToken::As) => {
+                self.bump();
+                Ok(())
+            }
+            Some(t)
+                if matches!(
+                    t.kind,
+                    TokenKind::RParen | TokenKind::Comma | TokenKind::Semicolon
+                ) || ends_expression(t, self.is_bare_name(start)) =>
+            {
+                Err(self.syntax(Some(t)))
+            }
+            Some(t) => Err(self.unsupported(t, "token in CAST")),
+            None => Err(self.syntax(None)),
+        }
+    }
+
+    /// The `)` after the `Typename` of a `CAST`, and the check of the token
+    /// after it.
+    ///
+    /// Every `Typename` form is built and read as far as it goes, so in
+    /// `AS Typename ')'` anything but `)` is a syntax error: the oracle
+    /// rejects `SELECT CAST(1 AS int::text)`, `CAST(1 AS int a)`,
+    /// `CAST(1 AS interval(1) year)`, `CAST(1 AS int` (corpus/negative/m2c).
+    ///
+    /// After the `)` the oracle rejects `.`, `[` and `(`
+    /// (`SELECT CAST(1 AS int).f`, `CAST(1 AS int)[1]`, `CAST(1 AS int)(1)`):
+    /// `func_expr` is a `c_expr` with no `opt_indirection`, and no gram.y
+    /// rule lets `(` follow an `a_expr`. In parentheses it takes indirection
+    /// (`(CAST(1 AS t)).f`).
+    fn close_cast_expr(&mut self) -> Result<()> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                self.leave();
+            }
+            t => return Err(self.syntax(t)),
+        }
+        match self.peek() {
+            Some(t)
+                if matches!(
+                    t.kind,
+                    TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
+                ) =>
+            {
+                Err(self.syntax(Some(t)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Add `item` (just parsed, so [`Parser::height`] is its height) to the
-    /// open subscript ([`Parser::push_bound`]) or as a type modifier to the
-    /// open cast.
+    /// open subscript ([`Parser::push_bound`]), as a type modifier to the
+    /// open cast, or as the operand of a `CAST`.
     #[inline(never)]
     fn push_type_modifier(&self, casts: &mut Casts, item: Box<Node>) {
         if let Some(list) = casts.list.as_mut() {
@@ -346,6 +515,10 @@ impl Parser<'_> {
         } else if let Some(open) = casts.open.as_mut() {
             open.type_name.typmods.push(*item);
             open.typmods_height = open.typmods_height.max(self.height);
+        } else if let Some(FuncCast::Operand { cast_at, start }) = casts.func {
+            casts.arg = Some(item);
+            casts.height = self.height;
+            casts.func = Some(FuncCast::As { cast_at, start });
         }
     }
 
@@ -1230,6 +1403,105 @@ pub(super) mod tests {
         }
     }
 
+    /// `CAST(x AS t)`: a `TypeCast` at the `CAST` keyword, as `dump-ast`
+    /// prints it (pg_query 6.1.1); `::` after it wraps it. The oracle side
+    /// compares every form in corpus/sql/m2c/typecast.sql.
+    #[test]
+    fn cast_expr_trees_match_the_oracle_dump() {
+        assert_eq!(
+            target_value("SELECT CAST(1 AS int)"),
+            Ok(cast(
+                int_const(1, 12),
+                &["pg_catalog", "int4"],
+                vec![],
+                &[],
+                [7, 17]
+            ))
+        );
+        let inner = cast(int_const(1, 17), &["a"], vec![], &[], [12, 22]);
+        let middle = cast(inner, &["b"], vec![], &[], [7, 28]);
+        assert_eq!(
+            target_value("SELECT CAST(CAST(1 AS a) AS b)::c"),
+            Ok(cast(middle, &["c"], vec![], &[], [30, 32]))
+        );
+        assert_eq!(
+            target_value("SELECT CAST(1 AS a(2)[])"),
+            Ok(cast(
+                int_const(1, 12),
+                &["a"],
+                vec![int_const(2, 19)],
+                &[-1],
+                [7, 17]
+            ))
+        );
+    }
+
+    /// Each one is rejected by the oracle at the last `at` in it, or at the
+    /// end of input for `""` (corpus/negative/m2c/castfn_*.sql).
+    #[test]
+    fn invalid_cast_exprs_are_syntax_errors() {
+        for (sql, at) in [
+            ("SELECT CAST(1 AS)", ")"),
+            ("SELECT CAST(1)", ")"),
+            ("SELECT CAST()", ")"),
+            ("SELECT CAST(", ""),
+            ("SELECT CAST(1 AS", ""),
+            ("SELECT CAST(1 AS int", ""),
+            ("SELECT CAST(1 AS int;", ";"),
+            ("SELECT CAST(AS int)", "AS"),
+            ("SELECT CAST(1 x AS int)", "x"),
+            ("SELECT CAST(1 'x' AS int)", "'x'"),
+            ("SELECT CAST(1, 2 AS int)", ","),
+            ("SELECT CAST(1 AS int, text)", ","),
+            ("SELECT CAST(1 AS int::text)", "::"),
+            ("SELECT CAST(1 AS int a)", "a"),
+            ("SELECT CAST(1 AS interval(1) year)", "year"),
+            ("SELECT CAST(1 AS time with /*d*/ time zone)", "with"),
+            ("SELECT CAST(1 AS int[1:2])", ":"),
+            ("SELECT CAST(1 AS a(1)", ""),
+            ("SELECT CAST(1 AS int).f", "."),
+            ("SELECT CAST(1 AS int)[1]", "["),
+            ("SELECT CAST(1 AS int)(1)", "(1"),
+            ("SELECT CAST(1 AS int)::int.f", "."),
+            ("SELECT 1::a(CAST(1 AS int).b)", "."),
+            ("SELECT a[CAST(1 AS int)[1]]", "[1]]"),
+            ("SELECT (CAST(1 AS int) a)", "a"),
+            ("SELECT cast", ""),
+            ("SELECT cast 1", "1"),
+            ("SELECT cast.a", "."),
+            ("SELECT cast(1)", ")"),
+        ] {
+            let offset = if at.is_empty() {
+                sql.len()
+            } else {
+                sql.rfind(at).expect("the token is in the SQL")
+            };
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
+    /// What may go on with a `CAST`'s `a_expr` is not built yet: a keyword,
+    /// an operator, a typed literal. Unsupported at that token.
+    #[test]
+    fn unbuilt_cast_operands_are_unsupported() {
+        for (sql, offset) in [
+            ("SELECT CAST(1 int)", 14),
+            ("SELECT CAST(1 + 1 AS int)", 14),
+            ("SELECT CAST(a 'x' AS int)", 14),
+            ("SELECT CAST(1 AS a(b 'x'))", 21),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+            );
+        }
+    }
+
     /// 256 KiB, the bound the parenthesis tests in parser/mod.rs hold. Any
     /// input up to `max_depth`, in any mix of parentheses, type modifiers and
     /// casts, must give `Ok` or `RecursionLimit` on a debug thread this
@@ -1263,7 +1535,16 @@ pub(super) mod tests {
     /// - `subscript_parens`: `a[(a[(1)])]`, two levels per repeat;
     /// - `subscript_typmods`: `a[1::a(a[1::a(1)].b)].b`: a subscript
     ///   holding a cast whose modifier holds the next one, two levels per
-    ///   repeat.
+    ///   repeat;
+    /// - `cast_exprs`: `CAST(CAST(1 AS a) AS a)`, one level per `CAST` (M2c-10);
+    /// - `cast_expr_typmods`: `CAST(1 AS a(CAST(1 AS a(1))))`: a `CAST`
+    ///   whose type modifier holds the next one, two levels per repeat;
+    /// - `cast_expr_parens`: `CAST((CAST((1) AS a)) AS a)`, two levels per
+    ///   repeat;
+    /// - `cast_expr_operand_typmods`: `CAST(1::a(CAST(1::a(1) AS a)) AS a)`:
+    ///   the `CAST`'s operand is a cast whose modifier holds the next one;
+    /// - `cast_expr_subscripts`: `a[CAST(a[CAST(1 AS a)]::a AS a)]::a`,
+    ///   two levels and four nodes per repeat.
     fn deep_sql(case: &str) -> String {
         let fields: Vec<&str> = case.split(' ').collect();
         let [shape, levels, casts] = fields.as_slice() else {
@@ -1292,6 +1573,11 @@ pub(super) mod tests {
             "paren_subscripts" => nest("(", ")[1]", levels),
             "subscript_parens" => nest("a[(", ")]", levels / 2),
             "subscript_typmods" => nest("a[1::a(", ")].b", levels / 2),
+            "cast_exprs" => nest("CAST(", " AS a)", levels),
+            "cast_expr_typmods" => nest("CAST(1 AS a(", "))", levels / 2),
+            "cast_expr_parens" => nest("CAST((", ") AS a)", levels / 2),
+            "cast_expr_operand_typmods" => nest("CAST(1::a(", ") AS a)", levels / 2),
+            "cast_expr_subscripts" => nest("a[CAST(", " AS a)]::a", levels / 2),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}{}", "::a".repeat(casts))
@@ -1365,6 +1651,11 @@ pub(super) mod tests {
             ("typmod_paren", true),
             ("cast_typmod", false),
             ("datetime_paren", true),
+            ("cast_exprs", true),
+            ("cast_expr_typmods", true),
+            ("cast_expr_parens", true),
+            ("cast_expr_operand_typmods", true),
+            ("cast_expr_subscripts", false),
         ] {
             for levels in [max, max + 2, 100_000] {
                 let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
@@ -1383,6 +1674,43 @@ pub(super) mod tests {
             outcome_in_child(&format!("cast_typmod {} 0", max / 2)),
             "Ok"
         );
+        // A cast_expr_subscripts repeat is 4 nodes (the `CAST`, the
+        // `A_Indices`, the `A_Indirection` and the `::`), so 64 repeats
+        // (128 levels) are 256 high; one more repeat is 257 at its `CAST`.
+        assert_eq!(outcome_in_child("cast_expr_subscripts 128 0"), "Ok");
+        assert_eq!(
+            outcome_in_child("cast_expr_subscripts 130 0"),
+            limit_at(7 + 2)
+        );
+    }
+
+    /// `max_depth` nested `CAST`s parse; one more is RecursionLimit at its
+    /// `(`, and 10^5 fail the same way.
+    #[test]
+    fn nested_cast_exprs_are_bounded_by_max_depth() {
+        let max = ParserOptions::default().max_depth;
+        assert_eq!(outcome_in_child(&format!("cast_exprs {max} 0")), "Ok");
+        // `SELECT ` is 7 bytes; the `(` of level 257 ends 256 `CAST(`.
+        for levels in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("cast_exprs {levels} 0")),
+                limit_at(7 + 5 * max + 4)
+            );
+        }
+    }
+
+    /// A `CAST` is one `TypeCast` high, so `::` casts after nested `CAST`s
+    /// count from there: 200 nested `CAST`s then 100 `::a` stop at the
+    /// 57th `::` (height 257), as after 200 nested type modifiers.
+    #[test]
+    fn casts_over_nested_cast_exprs_are_bounded() {
+        // 200 `CAST(`, the `1`, 200 ` AS a)`, then the chain.
+        let chain_start = 7 + 5 * 200 + 1 + 6 * 200;
+        assert_eq!(
+            outcome_in_child("cast_exprs 200 100"),
+            limit_at(chain_start + 3 * 56)
+        );
+        assert_eq!(outcome_in_child("cast_exprs 200 56"), "Ok");
     }
 
     /// `max_depth` chained casts parse; one more is RecursionLimit at its

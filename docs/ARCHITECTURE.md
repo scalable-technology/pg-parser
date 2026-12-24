@@ -68,7 +68,7 @@ crates/pg-parser/src/
 │   ├── mod.rs             # [M2] Cursor, recursion guard (ParserOptions::max_depth), error helpers, top-level stmt dispatch
 │   ├── names.rs           # [M2] name values, ColId, ColLabel, AttrName, qualified_name, any_name
 │   ├── indirection.rs     # [M2c] columnref / PARAM / '(' a_expr ')' indirection (`.name`, `.*`, `[i]`, `[a:b]`)
-│   ├── typename.rs        # [M2c] TypeName (GenericType, Numeric, Bit, Character, datetime, INTERVAL, JSON, SETOF, array bounds) and the postfix `::` cast
+│   ├── typename.rs        # [M2c] TypeName (GenericType, Numeric, Bit, Character, datetime, INTERVAL, JSON, SETOF, array bounds), the postfix `::` cast and `CAST(expr AS type)`
 │   ├── expr.rs            # [M2] Pratt expression parser (a_expr, b_expr, c_expr, func_expr, JSON exprs)
 │   ├── select.rs          # [M3] SELECT / VALUES / TABLE / set ops / WITH [RECURSIVE] / FROM / JOIN / LATERAL / GROUPING SETS / WINDOW / ORDER / LIMIT / FETCH / FOR UPDATE
 │   ├── dml.rs             # [M3] INSERT / ON CONFLICT / OVERRIDING / UPDATE / DELETE / MERGE / RETURNING
@@ -103,7 +103,7 @@ crates/pg-parser/src/
 
 `pg-parser` parses untrusted SQL on servers, browsers (WASM), and mobile devices:
 1. **`#![forbid(unsafe_code)]`** at crate root.
-2. **Explicit recursion depth bound** (`ParserOptions::max_depth`, default `256`) enforced on every recursive path (today `parse_expr` with parentheses, and `parse_typecasts` with type modifiers; later statement and PL/pgSQL nesting). Never stack-overflow on `((((...))))`, nested type modifiers or `SELECT 1 + 1 + ...`: every mix up to `max_depth` returns Ok or `RecursionLimit` on a 256 KiB thread in a debug build, tested in a child process.
+2. **Explicit recursion depth bound** (`ParserOptions::max_depth`, default `256`) enforced on every recursive path (today `parse_expr` with parentheses, `parse_typecasts` with type modifiers, and `parse_cast_expr` with `CAST(...)`; later statement and PL/pgSQL nesting). Never stack-overflow on `((((...))))`, nested type modifiers or `SELECT 1 + 1 + ...`: every mix up to `max_depth` returns Ok or `RecursionLimit` on a 256 KiB thread in a debug build, tested in a child process.
 3. **Zero panics on malformed input:** Never `.unwrap()` or unchecked-slice on user input bytes/indices (always respect UTF-8 char boundaries).
 4. **Negative differential testing:** Every syntax error `libpg_query` rejects MUST also be rejected cleanly by `pg-parser` (no fail-open parsing of invalid security-sensitive SQL like malformed `CREATE POLICY`, `SET search_path`, or `GRANT`).
 
