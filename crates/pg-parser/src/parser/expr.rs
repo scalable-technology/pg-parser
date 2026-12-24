@@ -1,0 +1,504 @@
+//! Expressions: atoms, constants, parentheses, and what may follow an
+//! expression.
+
+use super::indirection::is_star;
+use super::names::{is_col_id, is_type_func_name_keyword};
+use super::{is_keyword, offset_i32, sconst_value, Parser};
+use crate::error::{Error, Result};
+use crate::lexer::{Token, TokenKind};
+use crate::protobuf::{
+    a_const, node, AConst, BitString, Boolean, ColumnRef, Float, Integer, Node, ParamRef,
+    SetToDefault, String as PgString, Token as PgToken,
+};
+use crate::values::numbers::{self, ConstValue};
+
+/// The `AConst` value of a decoded number or bit string.
+fn const_val(value: ConstValue) -> a_const::Val {
+    match value {
+        ConstValue::Integer(ival) => a_const::Val::Ival(Integer { ival }),
+        ConstValue::Float(fval) => a_const::Val::Fval(Float { fval }),
+        ConstValue::BitString(bsval) => a_const::Val::Bsval(BitString { bsval }),
+    }
+}
+
+/// The gram.y token a lexer token is, for the checks of what may follow an
+/// expression. Lexer kinds that `base_yylex` hands the grammar as the same
+/// token are one class, so a rule proven for one holds for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Class {
+    /// `ICONST` or `FCONST`.
+    Number,
+    /// `BCONST` or `XCONST`.
+    BitString,
+    /// `SCONST`: `'...'`, `E'...'`, a dollar-quoted string, or `U&'...'`.
+    String,
+    /// `PARAM`: `$n`.
+    Param,
+    /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`. A
+    /// keyword is [`Class::Other`] even where it is a name: whether one may
+    /// follow an expression depends on the keyword (parser/mod.rs).
+    Name,
+    /// Anything else.
+    Other,
+}
+
+pub(super) fn class(token: &Token) -> Class {
+    match token.kind {
+        TokenKind::IntegerLiteral | TokenKind::FloatLiteral => Class::Number,
+        TokenKind::BitStringLiteral | TokenKind::HexStringLiteral => Class::BitString,
+        TokenKind::StringLiteral
+        | TokenKind::EscapeStringLiteral
+        | TokenKind::DollarQuotedString
+        | TokenKind::UnicodeStringLiteral => Class::String,
+        TokenKind::Param(_) => Class::Param,
+        TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent => Class::Name,
+        _ => Class::Other,
+    }
+}
+
+/// Whether the oracle rejects `token` right after a complete expression
+/// (`SELECT e <token>`, `SELECT (e <token>)`) or after an alias. Proven for
+/// each class with `dump-ast` (corpus/negative/m2, m2b and m2c):
+/// - a number or bit string: always (`SELECT 'a' 1`, `SELECT a B'1'`,
+///   `SELECT abort 1`);
+/// - a name: always inside parentheses (`SELECT (a "b")`,
+///   `SELECT (abort b)`) and after an alias (`SELECT 1 "a" b`,
+///   `SELECT 1 abort b`); right after a target it is the alias;
+/// - a string or `$n`: always. After a `func_name` it is a typed literal,
+///   which [`Parser::parse_expr`] reads before the expression ends
+///   (parser/typename.rs, M2c-11). So one that is left after an expression
+///   follows something that is no `func_name`: a constant, a cast, a
+///   subscript or `*`, a col_name keyword alone (`SELECT 'a' 'b'`,
+///   `SELECT a::t 'x'`, `SELECT a[1] 'x'`, `SELECT a.* $1`,
+///   `SELECT coalesce 'x'`), or a typed literal (`SELECT a 'x' 'y'`).
+///
+/// A keyword is [`Class::Other`], never rejected here: the alias rules in
+/// parser/mod.rs decide what a keyword after an expression is.
+///
+/// `DOT_DOT` (`..`) too: gram.y declares it and uses it in no rule ("DOT_DOT
+/// is unused in the core SQL grammar, and so will always provoke parse
+/// errors"), so it is a syntax error wherever it is (`SELECT a..b`,
+/// `SELECT 1..2`, `SELECT (a..b)`).
+pub(super) fn ends_expression(token: &Token) -> bool {
+    match class(token) {
+        Class::Number | Class::BitString | Class::Name | Class::String | Class::Param => true,
+        Class::Other => token.kind == TokenKind::DotDot,
+    }
+}
+
+// Keywords at the start of an expression (M2c-12).
+//
+// **How each rule below is proven.** gram.y is LALR(1) with `%expect 0`, and
+// a Bison LR parser has the *correct prefix property*: it never shifts a
+// token that no valid input could have there (default reductions may delay
+// the error, never move it past a token). So when the oracle reports
+// "syntax error at or near" token X, no valid input starts with the tokens
+// up to and including X, whatever follows. One oracle case per keyword and
+// context therefore proves the verdict for every follow token; the follow
+// sweep (`crates/pg-parser-oracle/tests/keyword_follow.rs`) confirms each
+// rule over every keyword, every context below and about 30 follow tokens.
+//
+// The contexts where `parse_atom` reads the first token of an expression
+// are: a target after `SELECT` or after `,`; after `(`; a subscript's bound
+// after `[` or `:`; `CAST(`; a type modifier after `(` or `,`; and a typed
+// literal's (or a function call's) argument after `(`, `,`, `=>` or `:=`.
+// A rule here holds in all of them. (A later slice that reads an operand
+// after an operator must read `ANY`, `SOME` and `ALL` before it calls
+// `parse_expr`: `a = ANY (...)` is `sub_type`, not an `a_expr`.)
+
+/// Reserved keywords that start nothing in any context `parse_atom` is
+/// called in: none is in FIRST(`a_expr`), none starts a clause after
+/// `SELECT`, a subquery after `(` or an argument form (`ALL`, `DISTINCT`,
+/// `VARIADIC`), and none is a name there (reserved keywords are only
+/// `ColLabel`s, which follow `AS` or `.`). The oracle reports each at the
+/// keyword in every context (`SELECT and`, `SELECT 1, check`,
+/// `SELECT (end`, `SELECT f(in`, `SELECT a[1:then`, `SELECT CAST(using`,
+/// `SELECT 1::t(only`, `SELECT f(a => some`). `AS` is in the list of
+/// `parse_atom` itself.
+const NEVER_STARTS: [PgToken; 37] = [
+    PgToken::Analyse,
+    PgToken::Analyze,
+    PgToken::And,
+    PgToken::Any,
+    PgToken::Asc,
+    PgToken::Asymmetric,
+    PgToken::Both,
+    PgToken::Check,
+    PgToken::Collate,
+    PgToken::Column,
+    PgToken::Constraint,
+    PgToken::Create,
+    PgToken::Deferrable,
+    PgToken::Desc,
+    PgToken::Do,
+    PgToken::Else,
+    PgToken::EndP,
+    PgToken::Foreign,
+    PgToken::Grant,
+    PgToken::InP,
+    PgToken::Initially,
+    PgToken::LateralP,
+    PgToken::Leading,
+    PgToken::On,
+    PgToken::Only,
+    PgToken::Or,
+    PgToken::Placing,
+    PgToken::Primary,
+    PgToken::References,
+    PgToken::Returning,
+    PgToken::Some,
+    PgToken::Symmetric,
+    PgToken::Then,
+    PgToken::To,
+    PgToken::Trailing,
+    PgToken::Using,
+    PgToken::When,
+];
+
+/// The SQL value functions of `func_expr_common_subexpr`: a whole
+/// `func_expr` alone (`CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME` and
+/// `LOCALTIMESTAMP` also with `'(' Iconst ')'`). Not built yet (M2e).
+const SQL_VALUE_FUNCTIONS: [PgToken; 12] = [
+    PgToken::CurrentCatalog,
+    PgToken::CurrentDate,
+    PgToken::CurrentRole,
+    PgToken::CurrentSchema,
+    PgToken::CurrentTime,
+    PgToken::CurrentTimestamp,
+    PgToken::CurrentUser,
+    PgToken::Localtime,
+    PgToken::Localtimestamp,
+    PgToken::SessionUser,
+    PgToken::SystemUser,
+    PgToken::User,
+];
+
+/// Tokens that start no `a_expr` and are no `WHEN`: the end of input, `;`,
+/// `,`, `)`, `]`, `.` and `::`. FIRST(`a_expr`) holds names, keywords,
+/// constants, `PARAM`, `(` and prefix operators only; each of these tokens
+/// closes or continues something, and none opens an expression.
+fn starts_no_expression(token: Option<&Token>) -> bool {
+    token.is_none_or(|t| {
+        matches!(
+            t.kind,
+            TokenKind::Semicolon
+                | TokenKind::Comma
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Dot
+                | TokenKind::Typecast
+        )
+    })
+}
+
+impl Parser<'_> {
+    /// (constant | name | `$n` | '(' expr ')'), then the indirection list
+    /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
+    /// `:: Typename` ([`Parser::parse_typecasts`] reads both); or
+    /// `CAST '(' expr AS Typename ')'` and any number of `:: Typename`
+    /// ([`Parser::parse_cast_expr`]); or a typed literal and any number of
+    /// `:: Typename` ([`Parser::parse_typed_literal`]). Parentheses make no
+    /// `Node`. Sets [`Parser::height`].
+    ///
+    /// The recursion (this, [`Parser::parse_paren_expr`],
+    /// [`Parser::parse_cast_expr`], [`Parser::parse_typed_literal`] and the
+    /// type modifiers of a cast or a typed literal) passes
+    /// only a `Box`: a `Node` is 584 bytes, and a
+    /// debug frame holding a few of them costs kilobytes of stack per level.
+    /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
+    /// returned, in frames that are never part of it.
+    pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
+        let operand = match self.peek() {
+            // The inner parse_expr sets the height.
+            Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
+            // `CAST '(' a_expr AS Typename ')'` and the casts after it.
+            Some(cast) if is_keyword(cast, PgToken::Cast) => return self.parse_cast_expr(),
+            // `text 'x'`, `a.b(1) $1`, `INTERVAL '1' DAY`, `N'x'`, ..., and
+            // the casts after it (parser/typename.rs).
+            _ if self.at_typed_literal() => return self.parse_typed_literal(),
+            token => {
+                self.height = 0;
+                self.parse_atom(token)
+            }
+        };
+        match operand {
+            Ok(operand) => self.parse_typecasts(operand),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An expression that is not parenthesized, at `token` (the cursor).
+    ///
+    /// A name is `columnref: ColId` ([`is_col_id`]: IDENT, an unreserved or
+    /// a col_name keyword); `DEFAULT` is `a_expr: DEFAULT`, a
+    /// `SetToDefault`. Any other token is
+    /// [`Parser::expression_start_error`]'s: a syntax error where gram.y
+    /// proves one (M2c-12), else Unsupported, since it may start another
+    /// construct (a SQL value function, `NOT`, a clause after an empty
+    /// target list as in `SELECT FROM t`).
+    ///
+    /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
+    /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
+    /// `SELECT ()`), the end of input (`SELECT 1,`, `SELECT (`) and three
+    /// `_LA` tokens that gram.y has only after something else, so they start
+    /// no expression and no clause after `SELECT`: `NULLS_LA` in
+    /// `opt_nulls_order`, after a sort key (`SELECT nulls first`,
+    /// `SELECT (nulls first)`); `WITHOUT_LA` in `opt_timezone`, after `TIME`
+    /// or `TIMESTAMP` (`SELECT without time zone`); `FORMAT_LA` in
+    /// `json_format_clause`, after an expression, and in
+    /// `utility_option_name`, inside a utility statement's option list
+    /// (`SELECT format json`, `SELECT 1::a(format json)`). `AS` too: it is
+    /// reserved, and every gram.y rule has something before it (`SELECT as`,
+    /// `SELECT (as)`, `SELECT a[as]`, `SELECT CAST(AS int)`). `NOT_LA` and
+    /// `WITH_LA` can start other constructs (`NOT_LA a_expr`, a `WITH`
+    /// clause), so they are Unsupported.
+    #[inline(never)]
+    pub(super) fn parse_atom(&mut self, token: Option<&Token>) -> Result<Box<Node>> {
+        let Some(token) = token else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(token.span.start)?;
+        let text = token.text(self.sql);
+        let constant = |val| {
+            node::Node::AConst(AConst {
+                isnull: false,
+                location,
+                val: Some(val),
+            })
+        };
+        let string = |sval| constant(a_const::Val::Sval(PgString { sval }));
+        let boolean = |boolval| constant(a_const::Val::Boolval(Boolean { boolval }));
+        let node = match token.kind {
+            // process_integer_literal: ival if it fits int32, else fval.
+            TokenKind::IntegerLiteral => constant(const_val(numbers::number(text))),
+            // scan.l {numeric} and {real}: always fval, the text verbatim.
+            TokenKind::FloatLiteral => constant(const_val(ConstValue::Float(text.to_owned()))),
+            TokenKind::BitStringLiteral | TokenKind::HexStringLiteral => {
+                constant(const_val(numbers::bit_string(text, token.span.start)?))
+            }
+            TokenKind::StringLiteral
+            | TokenKind::EscapeStringLiteral
+            | TokenKind::DollarQuotedString => string(sconst_value(self.sql, token)?),
+            TokenKind::UnicodeStringLiteral => string(self.unicode_value(token)?),
+            // gram.y `PARAM`: the number scan.l computed, unchecked.
+            TokenKind::Param(number) => node::Node::ParamRef(ParamRef { number, location }),
+            TokenKind::Keyword {
+                token: PgToken::TrueP,
+                ..
+            } => boolean(true),
+            TokenKind::Keyword {
+                token: PgToken::FalseP,
+                ..
+            } => boolean(false),
+            TokenKind::Keyword {
+                token: PgToken::NullP,
+                ..
+            } => node::Node::AConst(AConst {
+                isnull: true,
+                location,
+                val: None,
+            }),
+            TokenKind::Keyword {
+                token: PgToken::Default,
+                ..
+            } => node::Node::SetToDefault(Box::new(SetToDefault {
+                location,
+                ..SetToDefault::default()
+            })),
+            TokenKind::Keyword {
+                token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa | PgToken::As,
+                ..
+            } => return Err(self.syntax(Some(token))),
+            _ if self.at_qual_op() => {
+                return Err(self.unsupported(token, "a qualified operator OPERATOR(...)"));
+            }
+            _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {
+                fields: vec![Node {
+                    node: Some(node::Node::String(PgString {
+                        sval: self.name_value(token)?,
+                    })),
+                }],
+                location,
+            }),
+            TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen | TokenKind::DotDot => {
+                return Err(self.syntax(Some(token)));
+            }
+            _ => return Err(self.expression_start_error(token)),
+        };
+        self.bump();
+        Ok(Box::new(Node { node: Some(node) }))
+    }
+
+    /// Whether `OPERATOR '('` is at the cursor, at the start of an
+    /// expression: gram.y's `qual_Op: OPERATOR '(' any_operator ')'` (a
+    /// prefix operator, `OPERATOR(pg_catalog.-) 1`), not built yet (M2d).
+    ///
+    /// It is never a `func_name` there, though OPERATOR is an unreserved
+    /// keyword (so a `type_function_name`): after `OPERATOR` with `(` next,
+    /// the parser could reduce it to a name or shift the `(` into qual_Op,
+    /// and gram.y declares `%left Op OPERATOR` below `%left '(' ')'`, so
+    /// the `(` binds tighter and is shifted. The oracle rejects
+    /// `SELECT operator(a) 'x'` and `SELECT operator(1) $1`, and makes
+    /// `SELECT operator(t.*) $1` an A_Expr. Every expression pg-parser reads
+    /// is an `a_expr`, where qual_Op may start one, so this holds at each
+    /// expression start. Elsewhere `OPERATOR '('` is a name: a type
+    /// (`1::operator(54)`, no qual_Op after `::`) or a part of one
+    /// (`a.operator(1) 'x'`, `operator.a(1) 'x'`), and `operator 'x'` is a
+    /// typed literal.
+    pub(super) fn at_qual_op(&self) -> bool {
+        self.peek()
+            .is_some_and(|t| is_keyword(t, PgToken::Operator))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    /// The error for `token`, at the cursor, which starts no expression
+    /// `parse_atom` builds. Each rule is proven in every context
+    /// `parse_atom` is called in (see the comment above [`NEVER_STARTS`]):
+    ///
+    /// - [`NEVER_STARTS`]: a syntax error at the keyword.
+    /// - `*`: in FIRST(`a_expr`) no rule has `*`; it is `target_el`'s `*`
+    ///   (read before `parse_expr`), `.*` (indirection), and
+    ///   `func_name '(' '*' ')'`, whose `*` the typed literal reads before
+    ///   its first argument. The oracle: `SELECT (*)`, `SELECT a[*]`,
+    ///   `SELECT CAST(* AS int)`, `SELECT 1::t(*)`, `SELECT f(1, *)`.
+    /// - A `type_func_name_keyword` (`left`, `is`, `join`, ...; not
+    ///   `CURRENT_SCHEMA`, a SQL value function too): no `ColId`, so it can
+    ///   only begin `func_name` (`type_function_name`), which only
+    ///   `func_application` (`'('`) and `AexprConst` (`Sconst`, `'('`, and
+    ///   patch 01's `PARAM`) start with, and `param_name` (`=>`, `:=`) in a
+    ///   function argument. Any other token after it is a syntax error at
+    ///   that token (`SELECT left`, `SELECT left.a`, `SELECT (is 1)`).
+    ///   `COLLATION` also takes `FOR` (`COLLATION FOR '(' a_expr ')'`).
+    /// - `ARRAY`: `ARRAY select_with_parens | ARRAY array_expr` (`'['`), so
+    ///   anything but `(` or `[` after it (`SELECT array`, `array 'x'`).
+    /// - `UNIQUE`: `UNIQUE opt_unique_null_treatment select_with_parens`,
+    ///   so anything but `(` or `NULLS` after it (`SELECT unique 'x'`).
+    /// - `CASE` and `NOT` (not `NOT_LA`): `CASE` takes `WHEN` or an
+    ///   `a_expr`, `NOT` an `a_expr`, so a token in
+    ///   [`starts_no_expression`] after either (`SELECT case`,
+    ///   `SELECT not.a`, `SELECT (not)`). And `CASE` then one constant,
+    ///   `$n` or name (a whole `case_arg` so far, which `WHEN`, an operator
+    ///   or more of its own may continue) then the end, `;`, `,` or `)`: a
+    ///   `case_expr` ends only at `END`, and none of these continues the
+    ///   `case_arg` (`SELECT case 'x'`, `SELECT (case a)`), a syntax error
+    ///   at that token.
+    /// - A SQL value function ([`SQL_VALUE_FUNCTIONS`]): a whole `func_expr`
+    ///   (or `'(' Iconst ')'` first), and `func_expr` takes no indirection,
+    ///   so `.` and `[` after it, and a constant or `$n` after it, as after
+    ///   any whole expression ([`ends_expression`]): `SELECT current_date.a`,
+    ///   `SELECT user[1]`, `SELECT localtime 'x'`.
+    ///
+    /// Anything else is Unsupported at `token`.
+    #[cold]
+    #[inline(never)]
+    fn expression_start_error(&self, token: &Token) -> Error {
+        let next = self.tokens.get(self.pos + 1);
+        if is_star(self.sql, token) {
+            return self.syntax(Some(token));
+        }
+        let TokenKind::Keyword { token: id, .. } = token.kind else {
+            return self.unsupported(token, "expression");
+        };
+        if NEVER_STARTS.contains(&id) {
+            return self.syntax(Some(token));
+        }
+        let follows = |ok: &dyn Fn(&Token) -> bool| next.is_some_and(ok);
+        let next_is_bad = if SQL_VALUE_FUNCTIONS.contains(&id) {
+            next.is_some_and(|t| {
+                matches!(t.kind, TokenKind::Dot | TokenKind::LBracket)
+                    || matches!(class(t), Class::Number | Class::BitString)
+                    // `current_schema 'x'` is a typed literal (it is a
+                    // `type_function_name`), read before `parse_atom`.
+                    || (id != PgToken::CurrentSchema
+                        && matches!(class(t), Class::String | Class::Param))
+            })
+        } else if is_type_func_name_keyword(&token.kind) {
+            !follows(&|t| {
+                matches!(class(t), Class::String | Class::Param)
+                    || matches!(
+                        t.kind,
+                        TokenKind::LParen | TokenKind::EqualsGt | TokenKind::ColonEq
+                    )
+                    || (id == PgToken::Collation && is_keyword(t, PgToken::For))
+            })
+        } else {
+            match id {
+                PgToken::Array => {
+                    !follows(&|t| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket))
+                }
+                PgToken::Unique => {
+                    !follows(&|t| t.kind == TokenKind::LParen || is_keyword(t, PgToken::NullsP))
+                }
+                PgToken::Case | PgToken::Not => starts_no_expression(next),
+                _ => false,
+            }
+        };
+        if next_is_bad {
+            return self.syntax(next);
+        }
+        if id == PgToken::Case && next.is_some_and(|t| class(t) != Class::Other) {
+            let after = self.tokens.get(self.pos + 2);
+            if after.is_none_or(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Semicolon | TokenKind::Comma | TokenKind::RParen
+                )
+            }) {
+                return self.syntax(after);
+            }
+        }
+        self.unsupported(token, "expression")
+    }
+
+    /// `'(' expr ')'`, at the `(` token `open`, one nesting level deeper.
+    ///
+    /// This frame is on the recursion, so it holds as little as it can (no
+    /// `?`, whose temporaries cost stack in a debug build); the checks after
+    /// the inner expression are in [`Parser::close_paren`].
+    // `?` here makes this debug frame 400 bytes, not 288 (measured, M2a-9).
+    #[allow(clippy::question_mark)]
+    fn parse_paren_expr(&mut self, open: &Token) -> Result<Box<Node>> {
+        if let Err(e) = self.enter(open) {
+            return Err(e);
+        }
+        self.bump();
+        let inner = self.parse_expr();
+        self.leave();
+        match inner {
+            Ok(inner) => self.close_paren(inner),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The `)` after the `inner` expression of [`Parser::parse_paren_expr`].
+    ///
+    /// After the inner expression the oracle rejects what
+    /// [`ends_expression`] names (`SELECT (1 2)`, `SELECT (a b)`,
+    /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`), the
+    /// end of input (`SELECT (1`) and `]` (`SELECT (a]`): a `]` closes only
+    /// a `[` opened after this `(`, and the inner expression closed all of
+    /// its own. Anything else may be valid (`,` makes a
+    /// row, an operator, ...), so it is Unsupported. (`.` and `[` never get
+    /// here: the inner expression's indirection list took them, or rejected
+    /// them after a constant, a cast or a typed literal.)
+    #[inline(never)]
+    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                Ok(inner)
+            }
+            Some(t)
+                if matches!(t.kind, TokenKind::Semicolon | TokenKind::RBracket)
+                    || ends_expression(t) =>
+            {
+                Err(self.syntax(Some(t)))
+            }
+            Some(t) => Err(self.unsupported(t, "token inside parentheses")),
+            None => Err(self.syntax(None)),
+        }
+    }
+}

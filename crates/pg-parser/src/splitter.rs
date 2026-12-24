@@ -8,12 +8,14 @@ use crate::lexer::{tokenize, TokenKind};
 /// Returned slices keep leading whitespace and comments and omit the separating
 /// semicolon. A statement with no keyword, such as `SELEC 2`, is dropped.
 /// This scanner miscuts `BEGIN ATOMIC` bodies and stops splitting after an
-/// unmatched `)`. Scan errors return an error.
+/// unmatched `)`. Scan errors return an error, and so does input longer than
+/// PostgreSQL 17 scans (`0x3ffffffd` bytes), as a Syntax error.
 ///
 /// Never use this function to decide whether SQL is valid or what it does.
 /// `split_with_parser` (planned for a later milestone) is the checked splitter.
 pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
     crate::input::reject_nul(sql)?;
+    crate::input::reject_oversized(sql)?;
     let tokens = tokenize(sql)?;
     let mut statements = Vec::new();
     let mut stmt_start = 0;

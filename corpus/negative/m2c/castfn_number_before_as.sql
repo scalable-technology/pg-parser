@@ -1,0 +1,1 @@
+SELECT CAST(a 1 AS int)

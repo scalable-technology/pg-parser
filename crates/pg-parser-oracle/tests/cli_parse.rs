@@ -23,7 +23,7 @@ fn corpus(name: &str) -> PathBuf {
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "SELECT 'a'::text;\n-- c\nSELECT 'b'::text;\n",
+        "SELECT 'a' || 'b';\n-- c\nSELECT 'b' || 'c';\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");

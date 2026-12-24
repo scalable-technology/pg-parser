@@ -1,0 +1,1 @@
+SELECT numeric() 'x'

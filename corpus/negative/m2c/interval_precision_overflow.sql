@@ -1,0 +1,1 @@
+SELECT 1::interval(2147483648)
