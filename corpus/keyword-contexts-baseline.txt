@@ -4,12 +4,12 @@
 # slice that makes the cases parse.
 colid-expr unsupported=97
 colid-expr.quoted unsupported=0
-colid-qualifier unsupported=491
-colid-qualifier.quoted unsupported=491
+colid-qualifier unsupported=97
+colid-qualifier.quoted unsupported=0
 collabel-as unsupported=0
 collabel-as.quoted unsupported=0
-collabel-attr unsupported=491
-collabel-attr.quoted unsupported=491
+collabel-attr unsupported=0
+collabel-attr.quoted unsupported=0
 barecollabel unsupported=37
 barecollabel.quoted unsupported=0
 typefunc-cast unsupported=0
@@ -18,4 +18,4 @@ typefunc-literal unsupported=487
 typefunc-literal.quoted unsupported=491
 typefunc-castfn unsupported=491
 typefunc-castfn.quoted unsupported=491
-total unsupported=4058
+total unsupported=2191
