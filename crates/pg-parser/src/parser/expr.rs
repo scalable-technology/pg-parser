@@ -70,16 +70,27 @@ pub(super) fn ends_expression(token: &Token, bare_name: bool) -> bool {
 }
 
 impl Parser<'_> {
-    /// constant | name | `$n` | '(' expr ')'. Parentheses make no `Node`.
+    /// (constant | name | `$n` | '(' expr ')'), then any number of
+    /// `:: Typename` ([`Parser::parse_typecasts`]). Parentheses make no
+    /// `Node`. Sets [`Parser::height`].
     ///
-    /// The recursion (this and [`Parser::parse_paren_expr`]) passes only a
-    /// `Box`: a `Node` is 584 bytes, and a debug frame holding a few of them
-    /// costs kilobytes of stack per level. The `Node` is built in
-    /// [`Parser::parse_atom`], a frame that is never part of the recursion.
+    /// The recursion (this, [`Parser::parse_paren_expr`] and the type
+    /// modifiers of a cast) passes only a `Box`: a `Node` is 584 bytes, and a
+    /// debug frame holding a few of them costs kilobytes of stack per level.
+    /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
+    /// returned, in frames that are never part of it.
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
-        match self.peek() {
+        let operand = match self.peek() {
+            // The inner parse_expr sets the height.
             Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
-            token => self.parse_atom(token),
+            token => {
+                self.height = 0;
+                self.parse_atom(token)
+            }
+        };
+        match operand {
+            Ok(operand) => self.parse_typecasts(operand),
+            Err(e) => Err(e),
         }
     }
 
