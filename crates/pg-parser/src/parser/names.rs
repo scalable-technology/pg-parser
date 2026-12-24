@@ -54,7 +54,8 @@ impl Parser<'_> {
     ///   what `scan.l` hands the grammar (`GetScanKeyword`) and what the
     ///   keyword-list rules copy (`pstrdup($1)`). It is lowercase ASCII,
     ///   whatever the case in the SQL (`ABORT` is `abort`). An `_LA` token
-    ///   has no `kwlist.h` entry, and no name rule accepts one.
+    ///   has no `kwlist.h` entry, and no name rule accepts one;
+    /// - the `N` of `N'...'`: the keyword NCHAR ([`name_token`]), `nchar`.
     pub(super) fn name_value(&self, token: &Token) -> Result<String> {
         let (text, start) = (token.text(self.sql), token.span.start);
         match token.kind {
@@ -64,6 +65,9 @@ impl Parser<'_> {
             TokenKind::Keyword { token: id, .. } => keyword_entry(id)
                 .map(|entry| entry.name.to_owned())
                 .ok_or_else(|| internal(start, "a name value of an _LA token")),
+            TokenKind::NationalChar => keyword_entry(PgToken::Nchar)
+                .map(|entry| entry.name.to_owned())
+                .ok_or_else(|| internal(start, "no kwlist.h entry for NCHAR")),
             _ => Err(internal(
                 start,
                 "a name value of a token that is not a name",
@@ -125,6 +129,11 @@ enum NameToken {
     Other,
 }
 
+/// What `kind` is to the name rules. The lexer's `NationalChar` (the `N`
+/// of `N'...'`) is the keyword NCHAR: scan.l returns `N'x'` as `NCHAR` and
+/// a string (`xnstart`), so gram.y reads `a.N'x'` as `a.nchar 'x'` and
+/// `SELECT 1 N'x'` as `SELECT 1 nchar 'x'`. NCHAR is a col_name keyword, so
+/// a ColId and a ColLabel; its name value is `nchar` ([`Parser::name_value`]).
 fn name_token(kind: &TokenKind) -> NameToken {
     match kind {
         TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent => {
@@ -132,6 +141,9 @@ fn name_token(kind: &TokenKind) -> NameToken {
         }
         TokenKind::Keyword { token, .. } => {
             keyword_entry(*token).map_or(NameToken::Other, NameToken::Keyword)
+        }
+        TokenKind::NationalChar => {
+            keyword_entry(PgToken::Nchar).map_or(NameToken::Other, NameToken::Keyword)
         }
         _ => NameToken::Other,
     }
@@ -511,6 +523,23 @@ mod tests {
                 assert!(!predicate(&kind), "{nonterminal} rejects {kind:?}");
             }
         }
+    }
+
+    /// The `N` of `N'...'` is the keyword NCHAR to every name rule, as
+    /// scan.l makes it: the same verdict as the NCHAR keyword token.
+    #[test]
+    fn national_char_is_the_nchar_keyword() {
+        let nchar = keyword_entry(PgToken::Nchar).expect("NCHAR is a keyword");
+        assert_eq!(nchar.name, "nchar");
+        for (nonterminal, predicate) in NONTERMINALS {
+            assert_eq!(
+                predicate(&TokenKind::NationalChar),
+                predicate(&keyword_token(nchar)),
+                "{nonterminal}"
+            );
+        }
+        assert!(is_col_label(&TokenKind::NationalChar));
+        assert!(!is_type_function_name(&TokenKind::NationalChar));
     }
 
     /// An `_LA` token keeps its base keyword's category, but `gram.y`'s lists

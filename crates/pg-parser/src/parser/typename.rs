@@ -429,6 +429,11 @@ impl Parser<'_> {
             }
             _ => {}
         }
+        // `OPERATOR '('` is qual_Op, never a one-token func_name
+        // ([`Parser::at_qual_op`]).
+        if self.at_qual_op() {
+            return None;
+        }
         let end = self.func_name_end()?;
         let after = self.tokens.get(end)?;
         (is_literal_value(after) || after.kind == TokenKind::LParen)
@@ -1952,6 +1957,48 @@ pub(super) mod tests {
                 matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
                 "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
             );
+        }
+    }
+
+    /// `OPERATOR '('` at an expression start is qual_Op (M2d), never a
+    /// typed literal or a call: Unsupported at OPERATOR, wherever the
+    /// expression is. As a name or a type it stays one.
+    #[test]
+    fn operator_paren_is_unsupported_qual_op() {
+        for (sql, offset) in [
+            ("SELECT operator(a) 'x'", 7),
+            ("SELECT OPERATOR(a) 'x'", 7),
+            ("SELECT operator(54) 'x'", 7),
+            ("SELECT operator(1) $1", 7),
+            ("SELECT operator(1, 2) $1", 7),
+            ("SELECT operator(t.*) $1", 7),
+            ("SELECT OPERATOR(pg_catalog.-) 1", 7),
+            ("SELECT operator(+) 'x'", 7),
+            ("SELECT operator(a)", 7),
+            ("SELECT operator (1) 'x'", 7),
+            ("SELECT (operator(1) 'x')", 8),
+            ("SELECT a[operator(1) 'x']", 9),
+            ("SELECT CAST(operator(1) 'x' AS int)", 12),
+            ("SELECT 1::t(operator(1) 'x')", 12),
+            ("SELECT f(operator(1) 'x') 'y'", 9),
+            ("SELECT 1, operator(1) $1", 10),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+            );
+        }
+        for sql in [
+            "SELECT operator 'x'",
+            "SELECT operator $1",
+            "SELECT operator",
+            "SELECT operator.a(1) 'x'",
+            "SELECT a.operator(1) 'x'",
+            "SELECT 1::operator(54)",
+            "SELECT CAST(1 AS operator(54))",
+        ] {
+            assert!(parse(sql).is_ok(), "parse({sql:?}) must be Ok");
         }
     }
 

@@ -95,3 +95,14 @@ SELECT a(1) 'x' b, interval(2) '1' AS c, a $1 b, numeric(1) '1' AS d;
 
 -- Many in one statement.
 SELECT a 'x', b 'y', c(1) 'z', int 'w', interval 'v' day, N'u', d $1;
+
+-- M2c review: OPERATOR is a func_name everywhere but `OPERATOR '('` at an
+-- expression start (that is qual_Op, corpus/sql/m2d/): alone before a
+-- string or `$n`, as a part of a qualified name, and as a type.
+SELECT operator 'x', OPERATOR 'x', operator $1, operator.a(1) 'x', a.operator(1) 'x';
+SELECT 1::operator(54), CAST(1 AS operator(54)), 1::t(operator 'x'), a.b.operator 'x';
+
+-- M2c review: scan.l makes `N'x'` the keyword NCHAR and a string, and
+-- NCHAR is a ColLabel, so after a `.` it is an attr_name: `a.N'x'` is the
+-- typed literal `a.nchar 'x'`.
+SELECT a.N'x', a.b.N'x', a.N'x'::int, f(a.N'x') 'y', a.n'x', a.N'x' AS b;
