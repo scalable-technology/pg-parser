@@ -12,9 +12,12 @@ pub struct PlPgSqlFunction {
 /// Parse a PL/pgSQL `CREATE FUNCTION` or `DO` statement.
 ///
 /// Full implementation arrives in Milestone 3 (differentially verified against
-/// `pg_query::parse_plpgsql`).
+/// `pg_query::parse_plpgsql`). Input longer than PostgreSQL 17 scans
+/// (`0x3ffffffd` bytes) is a Syntax error, as for `parse()`: the oracle rejects
+/// it in the SQL scanner, before any PL/pgSQL work.
 pub fn parse_plpgsql(sql: &str) -> Result<PlPgSqlFunction> {
     crate::input::reject_nul(sql)?;
+    crate::input::reject_oversized(sql)?;
     if sql.trim().is_empty() {
         return Err(Error::PlPgSql {
             message: "empty PL/pgSQL input".into(),
