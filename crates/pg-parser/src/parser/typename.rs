@@ -1,0 +1,997 @@
+//! Type names (`gram.y`'s `Typename`) and the postfix cast
+//! `a_expr TYPECAST Typename`.
+//!
+//! Built here (vendored `third_party/postgresql/gram.y`, REL_17_4; the
+//! libpg_query patches do not touch these rules):
+//!
+//! - `GenericType`: `type_function_name [attrs] [opt_type_modifiers]`, a
+//!   qualified name with `(expr_list)` modifiers (`a.b(1, $1)`);
+//! - `Numeric`: `INT`, `INTEGER`, `SMALLINT`, `BIGINT`, `REAL`,
+//!   `FLOAT [(p)]`, `DOUBLE PRECISION`, `DECIMAL`, `DEC`, `NUMERIC` (each of
+//!   the last three with `opt_type_modifiers`), `BOOLEAN`;
+//! - `Bit`: `BIT [VARYING] [(expr_list)]`;
+//! - `Character`: `CHARACTER`, `CHAR`, `NATIONAL CHARACTER`,
+//!   `NATIONAL CHAR` and `NCHAR`, each `[VARYING]`, and `VARCHAR`, each
+//!   `[(Iconst)]`;
+//! - `opt_array_bounds` (`[]`, `[n]`, repeated), `ARRAY` and `ARRAY[n]`.
+//!
+//! Not built yet, so Unsupported at their first token: `ConstDatetime`
+//! (`TIME`, `TIMESTAMP`), `ConstInterval` (`INTERVAL`), `JsonType` (`JSON`)
+//! and `SETOF`.
+//!
+//! **Which keywords start a type.** Every token that can start a `Typename`
+//! is IDENT, an `unreserved_keyword` or a `type_func_name_keyword`
+//! (`GenericType`), or one of the col_name keywords that the rules above,
+//! `ConstDatetime`, `ConstInterval`, `JsonType` and `SETOF` name. Any other
+//! token is a syntax error at that token. The keyword sweep
+//! (`crates/pg-parser-oracle/tests/keyword_contexts.rs`, `SELECT 'x'::kw`)
+//! checks this for all 491 keywords against the oracle. An `_LA` token is
+//! never a name ([`is_type_function_name`] and [`is_col_label`] reject it):
+//! the oracle rejects `SELECT 1::nulls first` and `SELECT 1::a.with time`.
+
+use super::expr::ends_expression;
+use super::names::{is_col_label, is_type_function_name};
+use super::{internal, is_keyword, offset_i32, Parser};
+use crate::error::{Error, Result};
+use crate::lexer::{Token, TokenKind};
+use crate::protobuf::{
+    a_const, node, AConst, Integer, Node, String as PgString, Token as PgToken, TypeCast, TypeName,
+};
+use crate::values::ident;
+use crate::values::numbers::{self, ConstValue};
+
+/// A `String` node.
+fn string_node(sval: String) -> Node {
+    Node {
+        node: Some(node::Node::String(PgString { sval })),
+    }
+}
+
+/// `makeIntConst(ival, location)`: an integer `AConst`.
+fn int_const(ival: i32, location: i32) -> Node {
+    Node {
+        node: Some(node::Node::AConst(AConst {
+            isnull: false,
+            location,
+            val: Some(a_const::Val::Ival(Integer { ival })),
+        })),
+    }
+}
+
+/// `makeTypeNameFromNameList(names)` with `typmods` and `location`.
+/// (`makeTypeName` is the one-name case; both set `typemod` to -1.)
+fn type_name(names: Vec<Node>, typmods: Vec<Node>, location: i32) -> Box<TypeName> {
+    Box::new(TypeName {
+        names,
+        typmods,
+        typemod: -1,
+        location,
+        ..TypeName::default()
+    })
+}
+
+/// `SystemTypeName(name)`: the name qualified by `pg_catalog`.
+fn system_type_name(name: &str, typmods: Vec<Node>, location: i32) -> Box<TypeName> {
+    type_name(
+        vec![string_node("pg_catalog".into()), string_node(name.into())],
+        typmods,
+        location,
+    )
+}
+
+/// `makeTypeCast(arg, type_name, location)`. Never inlined: the `Node` it
+/// builds is 584 bytes, and this frame must not sit on the recursion.
+#[inline(never)]
+fn type_cast(arg: Box<Node>, type_name: TypeName, location: i32) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::TypeCast(Box::new(TypeCast {
+            arg: Some(arg),
+            type_name: Some(type_name),
+            location,
+        }))),
+    })
+}
+
+/// The casts [`Parser::parse_typecasts`] is building.
+struct Casts {
+    /// The expression so far: the operand, then each whole cast over it.
+    /// `None` only while a cast is being built over it.
+    arg: Option<Box<Node>>,
+    /// Its height (see [`Parser::height`]).
+    height: usize,
+    /// The cast whose type modifiers are being read, if any.
+    open: Option<OpenCast>,
+}
+
+/// A cast inside its `(expr_list)` of type modifiers.
+struct OpenCast {
+    /// The index of its `::` token.
+    cast_at: usize,
+    /// Its type name; the modifiers read so far are in `typmods`.
+    type_name: Box<TypeName>,
+    /// The height of its deepest modifier so far.
+    typmods_height: usize,
+    /// The index of the token the current modifier starts at.
+    item_start: usize,
+}
+
+impl Parser<'_> {
+    /// Zero or more `:: Typename` after the operand `arg`, which
+    /// [`Parser::parse_expr`] just parsed: `a_expr TYPECAST Typename`, left
+    /// associative, so `a::b::c` casts `a::b` to `c`. Each cast is a
+    /// `TypeCast` at its `::` token.
+    ///
+    /// **Depth.** The chain nests one `Node` per cast with no bracket, and a
+    /// later cast wraps everything built before it, type modifiers included.
+    /// So [`Parser::height`] tracks the height of the tree built so far, and
+    /// a cast that would make it more than `max_depth` is
+    /// [`Error::RecursionLimit`] at its `::`. The tree stays as shallow as
+    /// the bound however long the chain is, so dropping or walking it
+    /// cannot overflow the stack. Type modifiers recurse only inside their
+    /// `(`, which opens a nesting level ([`Parser::enter`]).
+    ///
+    /// **Stack.** A type modifier is the only recursion here, and it is made
+    /// from this frame: one modifier level is this frame and one
+    /// [`Parser::parse_expr`], as a parenthesis level is `parse_expr` and
+    /// [`Parser::parse_paren_expr`]. All other work is in
+    /// [`Parser::cast_step`], which has returned before the recursion
+    /// starts. So this frame holds only [`Casts`] and uses no `?`.
+    #[inline(never)]
+    #[allow(clippy::question_mark)] // `?` costs stack on the recursion
+    pub(super) fn parse_typecasts(&mut self, arg: Box<Node>) -> Result<Box<Node>> {
+        let mut casts = Casts {
+            arg: Some(arg),
+            height: self.height,
+            open: None,
+        };
+        loop {
+            match self.cast_step(&mut casts) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(e),
+            }
+            match self.parse_expr() {
+                Ok(item) => self.push_type_modifier(&mut casts, item),
+                Err(e) => return Err(e),
+            }
+        }
+        self.height = casts.height;
+        match casts.arg {
+            Some(arg) => Ok(arg),
+            None => Err(self.cast_internal()),
+        }
+    }
+
+    /// Read on from the cursor up to the next type modifier (`Ok(true)`: the
+    /// caller parses it) or to the end of the cast chain (`Ok(false)`).
+    #[inline(never)]
+    fn cast_step(&mut self, casts: &mut Casts) -> Result<bool> {
+        loop {
+            if let Some(open) = casts.open.as_mut() {
+                // After a type modifier: `,` and the next one, or `)`.
+                match self.peek() {
+                    Some(t) if t.kind == TokenKind::Comma => {
+                        self.bump();
+                        open.item_start = self.pos;
+                        return Ok(true);
+                    }
+                    Some(t) if t.kind == TokenKind::RParen => {
+                        self.bump();
+                        self.leave();
+                    }
+                    t => return Err(self.after_type_modifier(t, open.item_start)),
+                }
+                let Some(open) = casts.open.take() else {
+                    return Err(self.cast_internal());
+                };
+                self.finish_cast(casts, open.cast_at, *open.type_name, open.typmods_height)?;
+                continue;
+            }
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Typecast => {}
+                _ => return Ok(false),
+            }
+            let cast_at = self.pos;
+            self.bump();
+            let (type_name, modifiers) = self.parse_simple_type_name()?;
+            match self.peek() {
+                Some(open) if modifiers && open.kind == TokenKind::LParen => {
+                    self.enter(open)?;
+                    self.bump();
+                    casts.open = Some(OpenCast {
+                        cast_at,
+                        type_name,
+                        typmods_height: 0,
+                        item_start: self.pos,
+                    });
+                    return Ok(true);
+                }
+                _ => self.finish_cast(casts, cast_at, *type_name, 0)?,
+            }
+        }
+    }
+
+    /// Add the type modifier `item` (just parsed, so [`Parser::height`] is
+    /// its height) to the open cast.
+    #[inline(never)]
+    fn push_type_modifier(&self, casts: &mut Casts, item: Box<Node>) {
+        if let Some(open) = casts.open.as_mut() {
+            open.type_name.typmods.push(*item);
+            open.typmods_height = open.typmods_height.max(self.height);
+        }
+    }
+
+    /// The cast at token `cast_at` to `type_name`, whose modifiers (if any)
+    /// are read: its array bounds, the height bound, the `TypeCast` over
+    /// the expression so far, and the check of the token after it.
+    ///
+    /// After a whole cast the oracle rejects `(`, `[`, `.`, `ARRAY` and
+    /// `VARYING` (`SELECT 1::int(1)`, `SELECT 1::int ARRAY[3][4]`,
+    /// `SELECT 1::int.x`, `SELECT 1::int[3] ARRAY`,
+    /// `SELECT 1::bit varying varying`; also inside parentheses and type
+    /// modifiers: corpus/negative/m2c). In `gram.y` none of them can follow
+    /// an `a_expr`: indirection applies only to a `c_expr`, `opt_array_bounds`
+    /// and `ARRAY` follow only a `SimpleTypename` with no bounds, and
+    /// `VARYING` is used only by `opt_varying` and is no `BareColLabel`.
+    fn finish_cast(
+        &mut self,
+        casts: &mut Casts,
+        cast_at: usize,
+        mut type_name: TypeName,
+        typmods_height: usize,
+    ) -> Result<()> {
+        type_name.array_bounds = self.parse_array_bounds()?;
+        let Some(cast) = self.tokens.get(cast_at) else {
+            return Err(self.cast_internal());
+        };
+        let height = casts.height.max(typmods_height) + 1;
+        if height > self.max_depth {
+            return Err(self.recursion_limit(cast));
+        }
+        let location = offset_i32(cast.span.start)?;
+        if let Some(next) = self.peek() {
+            if matches!(
+                next.kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
+            ) || is_keyword(next, PgToken::Array)
+                || is_keyword(next, PgToken::Varying)
+            {
+                return Err(self.syntax(Some(next)));
+            }
+        }
+        let Some(arg) = casts.arg.take() else {
+            return Err(self.cast_internal());
+        };
+        casts.arg = Some(type_cast(arg, type_name, location));
+        casts.height = height;
+        Ok(())
+    }
+
+    #[cold]
+    fn cast_internal(&self) -> Error {
+        internal(
+            self.peek().map_or(self.sql.len(), |t| t.span.start),
+            "a cast chain lost its operand",
+        )
+    }
+
+    /// `SimpleTypename` at the cursor (see the module docs), up to its
+    /// `opt_type_modifiers`, and whether it takes them: `GenericType`,
+    /// `DECIMAL`, `DEC`, `NUMERIC`, and `BIT [VARYING]` before a `(`.
+    #[inline(never)]
+    fn parse_simple_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(first.span.start)?;
+        let token = match first.kind {
+            TokenKind::Keyword { token, .. } => token,
+            _ if is_type_function_name(&first.kind) => {
+                return Ok((self.parse_generic_type(first)?, true))
+            }
+            _ => return Err(self.syntax(Some(first))),
+        };
+        let system = |name: &str| system_type_name(name, Vec::new(), location);
+        let simple = match token {
+            PgToken::IntP | PgToken::Integer => system("int4"),
+            PgToken::Smallint => system("int2"),
+            PgToken::Bigint => system("int8"),
+            PgToken::Real => system("float4"),
+            PgToken::BooleanP => system("bool"),
+            PgToken::FloatP => {
+                self.bump();
+                return Ok((self.parse_opt_float(location)?, false));
+            }
+            // `DOUBLE PRECISION`; `DOUBLE` alone is an unreserved keyword,
+            // so a GenericType (`SELECT 1::double(3)` is `[double]`).
+            PgToken::DoubleP
+                if self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| is_keyword(t, PgToken::Precision)) =>
+            {
+                self.bump();
+                system("float8")
+            }
+            PgToken::DecimalP | PgToken::Dec | PgToken::Numeric => {
+                self.bump();
+                return Ok((system("numeric"), true));
+            }
+            PgToken::Bit => {
+                self.bump();
+                return Ok(self.parse_bit(location));
+            }
+            PgToken::Character
+            | PgToken::CharP
+            | PgToken::Varchar
+            | PgToken::National
+            | PgToken::Nchar => return Ok((self.parse_character(first, location)?, false)),
+            PgToken::Time
+            | PgToken::Timestamp
+            | PgToken::Interval
+            | PgToken::Json
+            | PgToken::Setof => return Err(self.unsupported(first, "type name")),
+            _ if is_type_function_name(&first.kind) => {
+                return Ok((self.parse_generic_type(first)?, true))
+            }
+            _ => return Err(self.syntax(Some(first))),
+        };
+        self.bump();
+        Ok((simple, false))
+    }
+
+    /// `GenericType: type_function_name [attrs] opt_type_modifiers` up to
+    /// its modifiers, at `first`, the cursor, which [`is_type_function_name`]
+    /// accepts. Each later name is an `attr_name` (`ColLabel`: any keyword).
+    /// A keyword's value is its `kwlist.h` name, which is its text
+    /// downcased.
+    fn parse_generic_type(&mut self, first: &Token) -> Result<Box<TypeName>> {
+        let location = offset_i32(first.span.start)?;
+        let mut names = vec![string_node(self.label_value(first)?)];
+        self.bump();
+        while let Some(dot) = self.peek() {
+            if dot.kind != TokenKind::Dot {
+                break;
+            }
+            self.bump();
+            match self.peek() {
+                Some(attr) if is_col_label(&attr.kind) => {
+                    names.push(string_node(self.label_value(attr)?));
+                    self.bump();
+                }
+                // The oracle: `SELECT 1::a.`, `SELECT 1::a.*`,
+                // `SELECT 1::a.with time` (`WITH_LA`).
+                attr => return Err(self.syntax(attr)),
+            }
+        }
+        Ok(type_name(names, Vec::new(), location))
+    }
+
+    /// The value of a name token that [`is_col_label`] accepts.
+    fn label_value(&self, token: &Token) -> Result<String> {
+        match token.kind {
+            // Keywords are ASCII, shorter than 63 bytes: downcasing the text
+            // gives the kwlist.h name the scanner hands the grammar.
+            TokenKind::Keyword { .. } => Ok(ident::ident(token.text(self.sql))),
+            _ => self.name_value(token),
+        }
+    }
+
+    /// The error for `token`, which is not `,` or `)`, after a type modifier
+    /// that started at token `start`. The oracle rejects `SELECT 1::a(1;`,
+    /// `SELECT 1::a(1`, `SELECT 1::a(1 2)` and `SELECT 1::a.b(c d)`. A
+    /// string or `$n` after one bare name is a typed literal
+    /// (`SELECT 1::a(b 'x')`), not built yet; so is an operator.
+    #[cold]
+    #[inline(never)]
+    fn after_type_modifier(&self, token: Option<&Token>, start: usize) -> Error {
+        match token {
+            Some(t)
+                if t.kind == TokenKind::Semicolon
+                    || ends_expression(t, self.is_bare_name(start)) =>
+            {
+                self.syntax(Some(t))
+            }
+            Some(t) => self.unsupported(t, "token in type modifiers"),
+            None => self.syntax(None),
+        }
+    }
+
+    /// `Iconst` at the cursor: an integer literal whose value fits `i32`
+    /// (`ICONST`; a larger one is `FCONST`). Anything else is a syntax
+    /// error there: the oracle rejects `char(x)`, `char($1)`, `char('1')`,
+    /// `char(-1)`, `char(1.5)`, `char(2147483648)`, `int[$1]`.
+    /// Also returns the token's byte offset.
+    fn parse_iconst(&mut self) -> Result<(i32, usize)> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::IntegerLiteral => {
+                match numbers::number(t.text(self.sql)) {
+                    ConstValue::Integer(value) => {
+                        self.bump();
+                        Ok((value, t.span.start))
+                    }
+                    _ => Err(self.syntax(Some(t))),
+                }
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// One token of kind `kind` at the cursor, else a syntax error there.
+    fn expect(&mut self, kind: TokenKind) -> Result<()> {
+        match self.peek() {
+            Some(t) if t.kind == kind => {
+                self.bump();
+                Ok(())
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `opt_float` after `FLOAT` (at `location`): float8 with no precision;
+    /// with `(p)`, float4 for 1..=24 and float8 for 25..=53. The action
+    /// runs once the `)` is read, so `float(0` is a syntax error at the end
+    /// and `float(0)` the precision error (both checked with the oracle).
+    fn parse_opt_float(&mut self, location: i32) -> Result<Box<TypeName>> {
+        if !self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            return Ok(system_type_name("float8", Vec::new(), location));
+        }
+        self.bump();
+        let (precision, at) = self.parse_iconst()?;
+        self.expect(TokenKind::RParen)?;
+        let message = match precision {
+            1..=24 => return Ok(system_type_name("float4", Vec::new(), location)),
+            25..=53 => return Ok(system_type_name("float8", Vec::new(), location)),
+            ..=0 => "precision for type float must be at least 1 bit",
+            _ => "precision for type float must be less than 54 bits",
+        };
+        Err(Error::Syntax {
+            message: message.into(),
+            offset: at,
+        })
+    }
+
+    /// `opt_varying` at the cursor.
+    fn parse_opt_varying(&mut self) -> bool {
+        let varying = self.peek().is_some_and(|t| is_keyword(t, PgToken::Varying));
+        if varying {
+            self.bump();
+        }
+        varying
+    }
+
+    /// `Bit` after `BIT` (at `location`): `BitWithLength` takes
+    /// `(expr_list)`; `BitWithoutLength` is `bit(1)` (typmod 1 at location
+    /// -1) or `varbit` with no typmod.
+    /// Also returns whether `(expr_list)` follows.
+    fn parse_bit(&mut self, location: i32) -> (Box<TypeName>, bool) {
+        let name = if self.parse_opt_varying() {
+            "varbit"
+        } else {
+            "bit"
+        };
+        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            return (system_type_name(name, Vec::new(), location), true);
+        }
+        let typmods = if name == "bit" {
+            vec![int_const(1, -1)]
+        } else {
+            Vec::new()
+        };
+        (system_type_name(name, typmods, location), false)
+    }
+
+    /// `Character` at `first`, the cursor (at `location`): `character`
+    /// then `'(' Iconst ')'` (typmod at the `Iconst`) or nothing (bpchar
+    /// gets typmod 1 at location -1; varchar none).
+    fn parse_character(&mut self, first: &Token, location: i32) -> Result<Box<TypeName>> {
+        self.bump();
+        let varying = if is_keyword(first, PgToken::Varchar) {
+            true
+        } else {
+            if is_keyword(first, PgToken::National) {
+                // The oracle: `SELECT 1::national`, `SELECT 1::national varchar`.
+                match self.peek() {
+                    Some(t)
+                        if is_keyword(t, PgToken::Character) || is_keyword(t, PgToken::CharP) =>
+                    {
+                        self.bump();
+                    }
+                    t => return Err(self.syntax(t)),
+                }
+            }
+            self.parse_opt_varying()
+        };
+        let name = if varying { "varchar" } else { "bpchar" };
+        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            self.bump();
+            let (length, at) = self.parse_iconst()?;
+            self.expect(TokenKind::RParen)?;
+            let typmod = int_const(length, offset_i32(at)?);
+            return Ok(system_type_name(name, vec![typmod], location));
+        }
+        let typmods = if varying {
+            Vec::new()
+        } else {
+            vec![int_const(1, -1)]
+        };
+        Ok(system_type_name(name, typmods, location))
+    }
+
+    /// `opt_array_bounds` (`[]` is -1, `[n]` is n, any number of them), or
+    /// with none of them `ARRAY` (-1) or `ARRAY '[' Iconst ']'`, at the
+    /// cursor.
+    fn parse_array_bounds(&mut self) -> Result<Vec<Node>> {
+        let bound = |ival| Node {
+            node: Some(node::Node::Integer(Integer { ival })),
+        };
+        let mut bounds = Vec::new();
+        while self.peek().is_some_and(|t| t.kind == TokenKind::LBracket) {
+            self.bump();
+            if self.peek().is_some_and(|t| t.kind == TokenKind::RBracket) {
+                self.bump();
+                bounds.push(bound(-1));
+            } else {
+                let (n, _) = self.parse_iconst()?;
+                self.expect(TokenKind::RBracket)?;
+                bounds.push(bound(n));
+            }
+        }
+        if bounds.is_empty() && self.peek().is_some_and(|t| is_keyword(t, PgToken::Array)) {
+            self.bump();
+            if self.peek().is_some_and(|t| t.kind == TokenKind::LBracket) {
+                self.bump();
+                let (n, _) = self.parse_iconst()?;
+                self.expect(TokenKind::RBracket)?;
+                bounds.push(bound(n));
+            } else {
+                bounds.push(bound(-1));
+            }
+        }
+        Ok(bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{parse, parse_with_options, ParserOptions};
+    use crate::protobuf::{ColumnRef, ResTarget, SelectStmt};
+
+    /// The value of the one target of the one `SELECT` in `sql`.
+    fn target_value(sql: &str) -> Result<Node> {
+        let tree = parse(sql)?.protobuf;
+        let [raw] = tree.stmts.as_slice() else {
+            panic!("{sql:?}: one statement");
+        };
+        let Some(node::Node::SelectStmt(select)) = raw.stmt.as_ref().and_then(|n| n.node.as_ref())
+        else {
+            panic!("{sql:?}: a SelectStmt");
+        };
+        let SelectStmt { target_list, .. } = select.as_ref();
+        let [Node {
+            node: Some(node::Node::ResTarget(target)),
+        }] = target_list.as_slice()
+        else {
+            panic!("{sql:?}: one target");
+        };
+        let ResTarget { val, .. } = target.as_ref();
+        Ok(*val.clone().expect("a target value"))
+    }
+
+    fn cast(arg: Node, names: &[&str], typmods: Vec<Node>, bounds: &[i32], at: [i32; 2]) -> Node {
+        let mut type_name = type_name(
+            names.iter().map(|n| string_node((*n).into())).collect(),
+            typmods,
+            at[1],
+        );
+        type_name.array_bounds = bounds
+            .iter()
+            .map(|&ival| Node {
+                node: Some(node::Node::Integer(Integer { ival })),
+            })
+            .collect();
+        *type_cast(Box::new(arg), *type_name, at[0])
+    }
+
+    /// The trees `dump-ast` prints for these (pg_query 6.1.1). The oracle
+    /// side compares every spelling in corpus/sql/m2c/typename.sql.
+    #[test]
+    fn cast_trees_match_the_oracle_dump() {
+        // CHARACTER without a length: bpchar with typmod 1 at location -1.
+        assert_eq!(
+            target_value("SELECT 1::char"),
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", "bpchar"],
+                vec![int_const(1, -1)],
+                &[],
+                [8, 10]
+            ))
+        );
+        let column = Node {
+            node: Some(node::Node::ColumnRef(ColumnRef {
+                fields: vec![string_node("a".into())],
+                location: 7,
+            })),
+        };
+        assert_eq!(
+            target_value("SELECT a::b.c(1)[]"),
+            Ok(cast(
+                column,
+                &["b", "c"],
+                vec![int_const(1, 14)],
+                &[-1],
+                [8, 10]
+            ))
+        );
+        let inner = cast(
+            int_const(1, 7),
+            &["pg_catalog", "int4"],
+            vec![],
+            &[],
+            [8, 10],
+        );
+        assert_eq!(
+            target_value("SELECT 1::int::text"),
+            Ok(cast(inner, &["text"], vec![], &[], [13, 15]))
+        );
+        // VARCHAR has no default length; CHAR(n) has its typmod at `n`.
+        assert_eq!(
+            target_value("SELECT 1::varchar"),
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", "varchar"],
+                vec![],
+                &[],
+                [8, 10]
+            ))
+        );
+        assert_eq!(
+            target_value("SELECT 1::national char varying(3) ARRAY[2]"),
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", "varchar"],
+                vec![int_const(3, 32)],
+                &[2],
+                [8, 10]
+            ))
+        );
+        assert_eq!(
+            target_value("SELECT 1::bit"),
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", "bit"],
+                vec![int_const(1, -1)],
+                &[],
+                [8, 10]
+            ))
+        );
+        assert_eq!(
+            target_value("SELECT 1::bit varying"),
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", "varbit"],
+                vec![],
+                &[],
+                [8, 10]
+            ))
+        );
+    }
+
+    /// FLOAT(p): float4 for p in 1..=24, float8 for 25..=53 and with no p;
+    /// 0 and 54 are the two precision errors of opt_float.
+    #[test]
+    fn float_precision_bounds() {
+        let float = |name: &str| {
+            Ok(cast(
+                int_const(1, 7),
+                &["pg_catalog", name],
+                vec![],
+                &[],
+                [8, 10],
+            ))
+        };
+        for (sql, name) in [
+            ("SELECT 1::float", "float8"),
+            ("SELECT 1::float(1)", "float4"),
+            ("SELECT 1::float(24)", "float4"),
+            ("SELECT 1::float(25)", "float8"),
+            ("SELECT 1::float(53)", "float8"),
+            ("SELECT 1::real", "float4"),
+            ("SELECT 1::double precision", "float8"),
+        ] {
+            assert_eq!(target_value(sql), float(name), "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT 1::float(0)",
+                "precision for type float must be at least 1 bit",
+            ),
+            (
+                "SELECT 1::float(54)",
+                "precision for type float must be less than 54 bits",
+            ),
+        ] {
+            assert_eq!(
+                parse(sql),
+                Err(Error::Syntax {
+                    message: message.into(),
+                    offset: 16
+                }),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Each one is rejected by the oracle at that byte (corpus/negative/m2c).
+    #[test]
+    fn invalid_types_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT 1::", 10),
+            ("SELECT 1::;", 10),
+            ("SELECT 1::1", 10),
+            ("SELECT 1::(int)", 10),
+            ("SELECT 1::select", 10),
+            ("SELECT 1::coalesce", 10),
+            ("SELECT 1::national", 18),
+            ("SELECT 1::national varchar", 19),
+            ("SELECT 1::int(", 13),
+            ("SELECT 1::float(0", 17),
+            ("SELECT 1::float(1.5)", 16),
+            ("SELECT 1::char(2147483648)", 15),
+            ("SELECT 1::bit varying varying", 22),
+            ("SELECT 1::int varying", 14),
+            ("SELECT 1::int[1:2]", 15),
+            ("SELECT 1::int ARRAY[]", 20),
+            ("SELECT 1::int ARRAY[3][4]", 22),
+            ("SELECT 1::int[3] ARRAY", 17),
+            ("SELECT 1::a()", 12),
+            ("SELECT 1::a(1 2)", 14),
+            ("SELECT 1::a.", 12),
+            ("SELECT 1::a.*", 12),
+            ("SELECT 1::int.x", 13),
+            ("SELECT 1::int 2", 14),
+            ("SELECT (1::int a)", 15),
+            ("SELECT 1::a(1::int(2))", 18),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
+    /// The lookahead's `_LA` tokens are no type name and no attribute name,
+    /// though they keep their keyword's category: the oracle rejects these
+    /// at the keyword, and accepts the same keyword when it is not rewritten.
+    #[test]
+    fn la_tokens_are_no_type_name() {
+        for (sql, offset) in [
+            ("SELECT 1::nulls first", 10),
+            ("SELECT 1::format json", 10),
+            ("SELECT 1::without time", 10),
+            ("SELECT 1::a.with time", 12),
+            ("SELECT 1::a.nulls first", 12),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+        assert_eq!(
+            target_value("SELECT 1::nulls"),
+            Ok(cast(int_const(1, 7), &["nulls"], vec![], &[], [8, 10]))
+        );
+    }
+
+    /// Type syntax that is valid but not built yet, and what may follow a
+    /// cast that is not built yet, is Unsupported at its first token.
+    #[test]
+    fn unbuilt_types_are_unsupported() {
+        for (sql, offset) in [
+            ("SELECT 1::time", 10),
+            ("SELECT 1::timestamp(3)", 10),
+            ("SELECT 1::interval", 10),
+            ("SELECT 1::json", 10),
+            ("SELECT 1::setof int", 10),
+            ("SELECT 1::a(b 'x')", 14),
+            ("SELECT 1::int + 1", 14),
+            ("SELECT 1::double precision precision", 27),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+            );
+        }
+    }
+
+    /// 256 KiB, the bound the parenthesis tests in parser/mod.rs hold. Any
+    /// input up to `max_depth`, in any mix of parentheses, type modifiers and
+    /// casts, must give `Ok` or `RecursionLimit` on a debug thread this
+    /// small, never a stack overflow.
+    const SMALL_STACK: usize = 256 * 1024;
+
+    /// The variable that makes [`stack_child`] parse one [`deep_sql`] case.
+    const STACK_CASE: &str = "PG_PARSER_TYPENAME_STACK_CASE";
+
+    /// The SQL of a deep case `"<shape> <levels> <casts>"`: `levels` bracket
+    /// levels of the shape, then `casts` chained `::a`.
+    ///
+    /// - `parens`: `((1))`, one level per `(`;
+    /// - `typmods`: `1::a(1::a(1))`, one level per modifier list;
+    /// - `paren_typmod`: `(1::a((1::a(1))))`, a parenthesis around each
+    ///   cast whose modifier holds the next one: two levels per repeat;
+    /// - `typmod_paren`: `1::a((1::a((1))))`: a modifier holding a
+    ///   parenthesized cast, two levels per repeat;
+    /// - `cast_typmod`: `1::b::a(1::b::a(1))`: a chained cast before each
+    ///   modifier list, so the tree is two casts high per level.
+    fn deep_sql(case: &str) -> String {
+        let fields: Vec<&str> = case.split(' ').collect();
+        let [shape, levels, casts] = fields.as_slice() else {
+            panic!("case {case:?}");
+        };
+        let levels: usize = levels.parse().expect("levels");
+        let casts: usize = casts.parse().expect("casts");
+        let nest = |open: &str, close: &str, repeats: usize| {
+            format!("{}1{}", open.repeat(repeats), close.repeat(repeats))
+        };
+        let body = match *shape {
+            "parens" => nest("(", ")", levels),
+            "typmods" => nest("1::a(", ")", levels),
+            "paren_typmod" => nest("(1::a(", "))", levels / 2),
+            "typmod_paren" => nest("1::a((", "))", levels / 2),
+            "cast_typmod" => nest("1::b::a(", ")", levels),
+            _ => panic!("shape {shape:?}"),
+        };
+        format!("SELECT {body}{}", "::a".repeat(casts))
+    }
+
+    /// The child side of [`outcome_in_child`]: with [`STACK_CASE`] set, parse
+    /// that case on a [`SMALL_STACK`] thread and print the outcome. Without
+    /// it (a normal test run) it does nothing.
+    #[test]
+    fn stack_child() {
+        let Ok(case) = std::env::var(STACK_CASE) else {
+            return;
+        };
+        let outcome = std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(move || match parse(&deep_sql(&case)) {
+                Ok(_) => "Ok".to_owned(),
+                Err(e) => format!("{e:?}"),
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked");
+        println!("OUTCOME {outcome}");
+    }
+
+    /// Parse `case` ([`deep_sql`]) on a [`SMALL_STACK`] thread in a child
+    /// process (this test binary, running only [`stack_child`]), so a stack
+    /// overflow, which aborts the process, fails the calling test instead
+    /// of ending the test run. `"Ok"` or the error's `Debug` text.
+    fn outcome_in_child(case: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "parser::typename::tests::stack_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STACK_CASE, case)
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "case {case:?} on a {SMALL_STACK}-byte stack: the child died ({}), so the \
+             parser overflowed its stack: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|line| line.split_once("OUTCOME ").map(|(_, outcome)| outcome))
+            .unwrap_or_else(|| panic!("case {case:?}: no outcome in {stdout}"))
+            .to_owned()
+    }
+
+    fn limit_at(offset: usize) -> String {
+        format!("{:?}", Error::RecursionLimit { limit: 256, offset })
+    }
+
+    /// Every shape at `max_depth` levels gives `Ok` (or, for `cast_typmod`,
+    /// whose tree is twice as high, the height bound), and past it
+    /// `RecursionLimit`, on a [`SMALL_STACK`] debug thread: the deepest
+    /// recursion each shape reaches, with no stack overflow.
+    #[test]
+    fn deep_mixes_fail_closed_on_a_small_stack() {
+        let max = ParserOptions::default().max_depth;
+        for (shape, at_max) in [
+            ("parens", true),
+            ("typmods", true),
+            ("paren_typmod", true),
+            ("typmod_paren", true),
+            ("cast_typmod", false),
+        ] {
+            for levels in [max, max + 2, 100_000] {
+                let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
+                if levels == max && at_max {
+                    assert_eq!(outcome, "Ok", "{shape} x{levels}");
+                } else {
+                    assert!(
+                        outcome.starts_with("RecursionLimit { limit: 256,"),
+                        "{shape} x{levels}: {outcome}"
+                    );
+                }
+            }
+        }
+        // Half as many levels keeps the cast_typmod tree at the bound.
+        assert_eq!(
+            outcome_in_child(&format!("cast_typmod {} 0", max / 2)),
+            "Ok"
+        );
+    }
+
+    /// `max_depth` chained casts parse; one more is RecursionLimit at its
+    /// `::`. 10^5 of them fail the same way on a small stack: the tree never
+    /// grows past the bound, so dropping it cannot overflow the stack.
+    #[test]
+    fn chained_casts_are_bounded_by_max_depth() {
+        let max = ParserOptions::default().max_depth;
+        // `SELECT ` is 7 bytes, `1` the 8th; each cast is 3.
+        assert_eq!(outcome_in_child(&format!("parens 0 {max}")), "Ok");
+        for casts in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("parens 0 {casts}")),
+                limit_at(8 + 3 * max)
+            );
+        }
+        let chained = |casts: usize| format!("SELECT 1{}", "::a".repeat(casts));
+        for max_depth in [0, 1, 3] {
+            let opts = ParserOptions { max_depth };
+            assert!(parse_with_options(&chained(max_depth), opts).is_ok());
+            assert!(matches!(
+                parse_with_options(&chained(max_depth + 1), opts),
+                Err(Error::RecursionLimit { .. })
+            ));
+        }
+    }
+
+    /// Type modifiers open a nesting level at their `(`: `max_depth` levels
+    /// parse, one more is RecursionLimit at its `(`, and 10^5 fail the same
+    /// way.
+    #[test]
+    fn nested_type_modifiers_are_bounded_by_max_depth() {
+        let max = ParserOptions::default().max_depth;
+        assert_eq!(outcome_in_child(&format!("typmods {max} 0")), "Ok");
+        // The `(` of level 257: 7 bytes, then 256 repeats of `1::a(`, then `1::a`.
+        for levels in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("typmods {levels} 0")),
+                limit_at(7 + 5 * max + 4)
+            );
+        }
+    }
+
+    /// A later cast wraps the type modifiers of an earlier one, so the tree
+    /// can be higher than any bracket nesting: 200 nested modifier lists
+    /// (200 casts high) then 100 chained casts is 300 casts high, with
+    /// brackets only 200 deep. The height bound stops it at the 57th
+    /// chained `::` (height 257), which the bracket bound alone would not;
+    /// without it such input builds trees whose height grows with the square
+    /// of `max_depth`.
+    #[test]
+    fn casts_over_deep_type_modifiers_are_bounded() {
+        let chain_start = 7 + 5 * 200 + 1 + 200;
+        assert_eq!(
+            outcome_in_child("typmods 200 100"),
+            limit_at(chain_start + 3 * 56)
+        );
+        assert_eq!(outcome_in_child("typmods 200 56"), "Ok");
+    }
+}

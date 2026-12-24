@@ -78,8 +78,8 @@ impl Parser<'_> {
 // filter changes, never by the category the token carries; an `_LA` id is in
 // no `kwlist.h` entry and is rejected.
 //
-// Not called by the grammar yet: M2c-8 wires them in. Until then only the
-// tests use them.
+// Type names (parser/typename.rs, M2c-6) call `is_type_function_name` and
+// `is_col_label`; M2c-8 wires in the others. Until then only the tests use them.
 
 /// What a token is to `gram.y`'s name rules.
 enum NameToken {
@@ -155,7 +155,6 @@ pub(super) fn is_col_id(kind: &TokenKind) -> bool {
 }
 
 /// `type_function_name: IDENT | unreserved_keyword | type_func_name_keyword`.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar from M2c-8
 pub(super) fn is_type_function_name(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(
@@ -181,7 +180,6 @@ pub(super) fn is_non_reserved_word(kind: &TokenKind) -> bool {
 
 /// `ColLabel: IDENT | unreserved_keyword | col_name_keyword |
 /// type_func_name_keyword | reserved_keyword`: every keyword.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar from M2c-8
 pub(super) fn is_col_label(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(

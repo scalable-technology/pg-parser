@@ -949,16 +949,16 @@ mod tests {
 
     /// A statement the oracle accepts but the seed grammar does not cover is
     /// rejected as Unsupported at the first token it cannot handle (here the
-    /// `::` cast), and diff_parse reports that as a mismatch.
+    /// `||` operator), and diff_parse reports that as a mismatch.
     /// deparse is Unsupported until M6, so diff_deparse fails on every input.
     #[test]
     fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
-        let sql = "SELECT 1 AS one, 'hi'::text, true, NULL, $1";
+        let sql = "SELECT 1 AS one, 'hi' || 'x', true, NULL, $1";
         let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 21, .. })),
+            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 22, .. })),
             "{pure:?}"
         );
         let d = diff_parse(sql);
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            check_parse_block("SELECT 'a'::text; -- c\nSELECT 'b'::text;"),
+            check_parse_block("SELECT 'a' || 'b'; -- c\nSELECT 'b' || 'c';"),
             vec![Outcome::Unsupported, Outcome::Unsupported]
         );
         assert_eq!(

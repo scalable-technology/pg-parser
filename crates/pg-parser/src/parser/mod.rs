@@ -17,6 +17,10 @@
 //!   - an expression in parentheses. Parentheses make no `Node`, as in
 //!     PostgreSQL: the value keeps its own location, the target the location
 //!     of its first token (the outermost `(`);
+//!   - any of these, then one or more casts `::type` (a `TypeCast`, M2c-6):
+//!     a generic type name (qualified, with type modifiers), the SQL
+//!     numeric, bit and character types, and array bounds. Date, time,
+//!     interval, JSON and `SETOF` types are not built yet;
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
 //!   as PostgreSQL cuts it. A keyword used as a name is not built yet;
@@ -38,6 +42,7 @@
 
 mod expr;
 mod names;
+mod typename;
 
 use self::expr::{class, ends_expression, Class};
 use crate::error::{Error, Result};
@@ -79,10 +84,14 @@ pub struct ParserOptions {
     /// with [`Error::RecursionLimit`] (default 256).
     ///
     /// The unit is one nesting level: today one `(` that opens a
-    /// parenthesized expression. An expression not inside parentheses is at
-    /// level 0, so `SELECT` with exactly `max_depth` nested parentheses
-    /// parses, and one more is `RecursionLimit` at the `(` past the bound.
-    /// A level is released when it closes, so siblings do not add up. This
+    /// parenthesized expression or a cast's type modifiers. An expression
+    /// not inside parentheses is at level 0, so `SELECT` with exactly
+    /// `max_depth` nested parentheses parses, and one more is
+    /// `RecursionLimit` at the `(` past the bound. A level is released when
+    /// it closes, so siblings do not add up. The same bound holds the tree
+    /// a chain of casts builds (`a::b::c`, no brackets): `max_depth` casts
+    /// nested in one another parse, and one more is `RecursionLimit` at its
+    /// `::`. This
     /// bound is on the parser's own recursion, not on PostgreSQL's tree depth
     /// (parentheses make no tree node), so input PostgreSQL accepts can be
     /// rejected here: always as a rejection, never a different tree.
@@ -125,7 +134,8 @@ impl Default for ParserOptions {
 /// assert_eq!(parse("SELECT 1, a AS b").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert_eq!(parse("SELECT 'x', $1, NULL").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
-/// assert!(matches!(parse("SELECT 'x'::text"), Err(Error::Unsupported { offset: 10, .. })));
+/// assert_eq!(parse("SELECT 'x'::varchar(3)[]").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert!(matches!(parse("SELECT a FROM t"), Err(Error::Unsupported { offset: 9, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
 /// assert!(matches!(parse(&deep), Err(Error::RecursionLimit { limit: 256, .. })));
@@ -146,6 +156,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         pos: 0,
         depth: 0,
         max_depth: opts.max_depth,
+        height: 0,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -259,6 +270,11 @@ struct Parser<'a> {
     depth: usize,
     /// [`ParserOptions::max_depth`].
     max_depth: usize,
+    /// The height of the expression [`Parser::parse_expr`] returned last:
+    /// how many `Node`s nest below its top one (0 for a constant, a name or
+    /// `$n`; a cast is one more than its operand or its deepest type
+    /// modifier). Parentheses add nothing.
+    height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -928,8 +944,8 @@ mod tests {
             ("SELECT *", 7),
             ("SELECT 1 + 2", 9),
             ("SELECT a.b", 8),
-            ("SELECT a::int", 8),
-            ("SELECT 'x'::text", 10),
+            ("SELECT a::int + 1", 14),
+            ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
             ("SELECT 1 AS AS", 12),
             ("SELECT 1 AS a AS b", 14),
@@ -958,7 +974,7 @@ mod tests {
             // The comment blocks the UESCAPE clause, so UESCAPE is a label.
             ("SELECT U&'x' /* c */ UESCAPE '!'", 21),
             ("SELECT U&'x' /* c */ UESCAPE", 21),
-            ("SELECT 1; SELECT 'x'::int; SELECT 1 1", 20),
+            ("SELECT 1; SELECT 'x'::int + 1; SELECT 1 1", 26),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
