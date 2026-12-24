@@ -31,7 +31,7 @@
 
 use super::expr::ends_expression;
 use super::names::{is_col_label, is_type_function_name};
-use super::{is_keyword, offset_i32, Parser};
+use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -92,11 +92,27 @@ fn type_cast(arg: Box<Node>, type_name: TypeName, location: i32) -> Box<Node> {
     })
 }
 
-/// Move a boxed `Node` into a list, in a frame of its own (see
-/// [`type_cast`]).
-#[inline(never)]
-fn push_node(list: &mut Vec<Node>, item: Box<Node>) {
-    list.push(*item);
+/// The casts [`Parser::parse_typecasts`] is building.
+struct Casts {
+    /// The expression so far: the operand, then each whole cast over it.
+    /// `None` only while a cast is being built over it.
+    arg: Option<Box<Node>>,
+    /// Its height (see [`Parser::height`]).
+    height: usize,
+    /// The cast whose type modifiers are being read, if any.
+    open: Option<OpenCast>,
+}
+
+/// A cast inside its `(expr_list)` of type modifiers.
+struct OpenCast {
+    /// The index of its `::` token.
+    cast_at: usize,
+    /// Its type name; the modifiers read so far are in `typmods`.
+    type_name: Box<TypeName>,
+    /// The height of its deepest modifier so far.
+    typmods_height: usize,
+    /// The index of the token the current modifier starts at.
+    item_start: usize,
 }
 
 impl Parser<'_> {
@@ -114,6 +130,101 @@ impl Parser<'_> {
     /// cannot overflow the stack. Type modifiers recurse only inside their
     /// `(`, which opens a nesting level ([`Parser::enter`]).
     ///
+    /// **Stack.** A type modifier is the only recursion here, and it is made
+    /// from this frame: one modifier level is this frame and one
+    /// [`Parser::parse_expr`], as a parenthesis level is `parse_expr` and
+    /// [`Parser::parse_paren_expr`]. All other work is in
+    /// [`Parser::cast_step`], which has returned before the recursion
+    /// starts. So this frame holds only [`Casts`] and uses no `?`.
+    #[inline(never)]
+    #[allow(clippy::question_mark)] // `?` costs stack on the recursion
+    pub(super) fn parse_typecasts(&mut self, arg: Box<Node>) -> Result<Box<Node>> {
+        let mut casts = Casts {
+            arg: Some(arg),
+            height: self.height,
+            open: None,
+        };
+        loop {
+            match self.cast_step(&mut casts) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(e),
+            }
+            match self.parse_expr() {
+                Ok(item) => self.push_type_modifier(&mut casts, item),
+                Err(e) => return Err(e),
+            }
+        }
+        self.height = casts.height;
+        match casts.arg {
+            Some(arg) => Ok(arg),
+            None => Err(self.cast_internal()),
+        }
+    }
+
+    /// Read on from the cursor up to the next type modifier (`Ok(true)`: the
+    /// caller parses it) or to the end of the cast chain (`Ok(false)`).
+    #[inline(never)]
+    fn cast_step(&mut self, casts: &mut Casts) -> Result<bool> {
+        loop {
+            if let Some(open) = casts.open.as_mut() {
+                // After a type modifier: `,` and the next one, or `)`.
+                match self.peek() {
+                    Some(t) if t.kind == TokenKind::Comma => {
+                        self.bump();
+                        open.item_start = self.pos;
+                        return Ok(true);
+                    }
+                    Some(t) if t.kind == TokenKind::RParen => {
+                        self.bump();
+                        self.leave();
+                    }
+                    t => return Err(self.after_type_modifier(t, open.item_start)),
+                }
+                let Some(open) = casts.open.take() else {
+                    return Err(self.cast_internal());
+                };
+                self.finish_cast(casts, open.cast_at, *open.type_name, open.typmods_height)?;
+                continue;
+            }
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Typecast => {}
+                _ => return Ok(false),
+            }
+            let cast_at = self.pos;
+            self.bump();
+            let (type_name, modifiers) = self.parse_simple_type_name()?;
+            match self.peek() {
+                Some(open) if modifiers && open.kind == TokenKind::LParen => {
+                    self.enter(open)?;
+                    self.bump();
+                    casts.open = Some(OpenCast {
+                        cast_at,
+                        type_name,
+                        typmods_height: 0,
+                        item_start: self.pos,
+                    });
+                    return Ok(true);
+                }
+                _ => self.finish_cast(casts, cast_at, *type_name, 0)?,
+            }
+        }
+    }
+
+    /// Add the type modifier `item` (just parsed, so [`Parser::height`] is
+    /// its height) to the open cast.
+    #[inline(never)]
+    fn push_type_modifier(&self, casts: &mut Casts, item: Box<Node>) {
+        if let Some(open) = casts.open.as_mut() {
+            open.type_name.typmods.push(*item);
+            open.typmods_height = open.typmods_height.max(self.height);
+        }
+    }
+
+    /// The cast at token `cast_at` to `type_name`, whose modifiers (if any)
+    /// are read: its array bounds, the height bound, the `TypeCast` over
+    /// the expression so far, and the check of the token after it.
+    ///
     /// After a whole cast the oracle rejects `(`, `[`, `.`, `ARRAY` and
     /// `VARYING` (`SELECT 1::int(1)`, `SELECT 1::int ARRAY[3][4]`,
     /// `SELECT 1::int.x`, `SELECT 1::int[3] ARRAY`,
@@ -122,106 +233,46 @@ impl Parser<'_> {
     /// an `a_expr`: indirection applies only to a `c_expr`, `opt_array_bounds`
     /// and `ARRAY` follow only a `SimpleTypename` with no bounds, and
     /// `VARYING` is used only by `opt_varying` and is no `BareColLabel`.
-    ///
-    /// This frame is on the recursion (through the type modifiers), so it
-    /// holds as little as it can and uses no `?`, like
-    /// [`Parser::parse_paren_expr`]; each cast is finished in
-    /// [`Parser::finish_cast`].
-    #[inline(never)]
-    #[allow(clippy::question_mark)] // see above: no `?` on the recursion
-    pub(super) fn parse_typecasts(&mut self, mut arg: Box<Node>) -> Result<Box<Node>> {
-        let mut height = self.height;
-        loop {
-            let cast = match self.peek() {
-                Some(cast) if cast.kind == TokenKind::Typecast => cast,
-                _ => break,
-            };
-            self.bump();
-            match self.parse_type_name() {
-                Ok((type_name, typmods_height)) => {
-                    height = height.max(typmods_height) + 1;
-                    match self.finish_cast(arg, type_name, cast, height) {
-                        Ok(cast) => arg = cast,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        self.height = height;
-        Ok(arg)
-    }
-
-    /// The `TypeCast` of `arg` to `type_name` at the `::` token `cast`, whose
-    /// tree is `height` high, and the check of the token after it.
-    /// `type_name` stays boxed until here, so the frame that called
-    /// [`Parser::parse_type_name`] never holds a `TypeName`.
-    #[inline(never)]
-    #[allow(clippy::boxed_local)]
     fn finish_cast(
-        &self,
-        arg: Box<Node>,
-        type_name: Box<TypeName>,
-        cast: &Token,
-        height: usize,
-    ) -> Result<Box<Node>> {
+        &mut self,
+        casts: &mut Casts,
+        cast_at: usize,
+        mut type_name: TypeName,
+        typmods_height: usize,
+    ) -> Result<()> {
+        type_name.array_bounds = self.parse_array_bounds()?;
+        let Some(cast) = self.tokens.get(cast_at) else {
+            return Err(self.cast_internal());
+        };
+        let height = casts.height.max(typmods_height) + 1;
         if height > self.max_depth {
             return Err(self.recursion_limit(cast));
         }
         let location = offset_i32(cast.span.start)?;
-        match self.peek() {
-            Some(next)
-                if matches!(
-                    next.kind,
-                    TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
-                ) || is_keyword(next, PgToken::Array)
-                    || is_keyword(next, PgToken::Varying) =>
+        if let Some(next) = self.peek() {
+            if matches!(
+                next.kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
+            ) || is_keyword(next, PgToken::Array)
+                || is_keyword(next, PgToken::Varying)
             {
-                Err(self.syntax(Some(next)))
+                return Err(self.syntax(Some(next)));
             }
-            _ => Ok(type_cast(arg, *type_name, location)),
         }
-    }
-
-    /// `Typename` without `SETOF`: `SimpleTypename opt_array_bounds`,
-    /// `SimpleTypename ARRAY` or `SimpleTypename ARRAY '[' Iconst ']'`, at
-    /// the cursor. Also returns the height of its deepest type modifier
-    /// (0 if it has none; see [`Parser::height`]).
-    ///
-    /// This frame, [`Parser::parse_typecasts`] and
-    /// [`Parser::parse_opt_type_modifiers`] are the only ones of this module
-    /// on the recursion, so they use no `?`, and the rest of a type name is
-    /// parsed in frames that are not live while it recurses.
-    #[inline(never)]
-    #[allow(clippy::question_mark)] // no `?` on the recursion
-    fn parse_type_name(&mut self) -> Result<(Box<TypeName>, usize)> {
-        let (type_name, modifiers) = match self.parse_simple_type_name() {
-            Ok(head) => head,
-            Err(e) => return Err(e),
+        let Some(arg) = casts.arg.take() else {
+            return Err(self.cast_internal());
         };
-        if !modifiers {
-            return self.finish_type_name(type_name, None, 0);
-        }
-        match self.parse_opt_type_modifiers() {
-            Ok((typmods, height)) => self.finish_type_name(type_name, Some(typmods), height),
-            Err(e) => Err(e),
-        }
+        casts.arg = Some(type_cast(arg, type_name, location));
+        casts.height = height;
+        Ok(())
     }
 
-    /// `type_name` with its modifiers (`None` keeps the ones it has) and
-    /// its array bounds.
-    #[inline(never)]
-    fn finish_type_name(
-        &mut self,
-        mut type_name: Box<TypeName>,
-        typmods: Option<Vec<Node>>,
-        height: usize,
-    ) -> Result<(Box<TypeName>, usize)> {
-        if let Some(typmods) = typmods {
-            type_name.typmods = typmods;
-        }
-        type_name.array_bounds = self.parse_array_bounds()?;
-        Ok((type_name, height))
+    #[cold]
+    fn cast_internal(&self) -> Error {
+        internal(
+            self.peek().map_or(self.sql.len(), |t| t.span.start),
+            "a cast chain lost its operand",
+        )
     }
 
     /// `SimpleTypename` at the cursor (see the module docs), up to its
@@ -324,45 +375,6 @@ impl Parser<'_> {
             TokenKind::Keyword { .. } => Ok(ident::ident(token.text(self.sql))),
             _ => self.name_value(token),
         }
-    }
-
-    /// `opt_type_modifiers: '(' expr_list ')' | EMPTY`, at the cursor, and
-    /// the height of the deepest modifier (see [`Parser::height`]). The `(`
-    /// opens one nesting level: each modifier is an expression, which may
-    /// hold casts with modifiers of their own.
-    #[inline(never)]
-    #[allow(clippy::question_mark)] // no `?` on the recursion
-    fn parse_opt_type_modifiers(&mut self) -> Result<(Vec<Node>, usize)> {
-        let open = match self.peek() {
-            Some(open) if open.kind == TokenKind::LParen => open,
-            _ => return Ok((Vec::new(), 0)),
-        };
-        if let Err(e) = self.enter(open) {
-            return Err(e);
-        }
-        self.bump();
-        let mut typmods = Vec::new();
-        let mut height = 0;
-        loop {
-            let start = self.pos;
-            match self.parse_expr() {
-                Ok(item) => {
-                    height = height.max(self.height);
-                    push_node(&mut typmods, item);
-                }
-                Err(e) => return Err(e),
-            }
-            match self.peek() {
-                Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                Some(t) if t.kind == TokenKind::RParen => {
-                    self.bump();
-                    break;
-                }
-                t => return Err(self.after_type_modifier(t, start)),
-            }
-        }
-        self.leave();
-        Ok((typmods, height))
     }
 
     /// The error for `token`, which is not `,` or `)`, after a type modifier
@@ -797,31 +809,132 @@ mod tests {
         }
     }
 
-    /// 1 MiB. Measured (M2c-6, debug build, aarch64 macOS): one level of
-    /// type modifiers is four frames (`parse_opt_type_modifiers`,
-    /// `parse_expr`, `parse_typecasts`, `parse_type_name`), about 1.6 KiB,
-    /// so [`nested_typmods`] at `max_depth` (256) needs between 384 and
-    /// 512 KiB; this is about twice the need. A spawned thread's default
-    /// stack is 2 MiB.
-    const SMALL_STACK: usize = 1024 * 1024;
+    /// 256 KiB, the bound the parenthesis tests in parser/mod.rs hold. Any
+    /// input up to `max_depth`, in any mix of parentheses, type modifiers and
+    /// casts, must give `Ok` or `RecursionLimit` on a debug thread this
+    /// small, never a stack overflow.
+    const SMALL_STACK: usize = 256 * 1024;
 
-    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        std::thread::Builder::new()
+    /// The variable that makes [`stack_child`] parse one [`deep_sql`] case.
+    const STACK_CASE: &str = "PG_PARSER_TYPENAME_STACK_CASE";
+
+    /// The SQL of a deep case `"<shape> <levels> <casts>"`: `levels` bracket
+    /// levels of the shape, then `casts` chained `::a`.
+    ///
+    /// - `parens`: `((1))`, one level per `(`;
+    /// - `typmods`: `1::a(1::a(1))`, one level per modifier list;
+    /// - `paren_typmod`: `(1::a((1::a(1))))`, a parenthesis around each
+    ///   cast whose modifier holds the next one: two levels per repeat;
+    /// - `typmod_paren`: `1::a((1::a((1))))`: a modifier holding a
+    ///   parenthesized cast, two levels per repeat;
+    /// - `cast_typmod`: `1::b::a(1::b::a(1))`: a chained cast before each
+    ///   modifier list, so the tree is two casts high per level.
+    fn deep_sql(case: &str) -> String {
+        let fields: Vec<&str> = case.split(' ').collect();
+        let [shape, levels, casts] = fields.as_slice() else {
+            panic!("case {case:?}");
+        };
+        let levels: usize = levels.parse().expect("levels");
+        let casts: usize = casts.parse().expect("casts");
+        let nest = |open: &str, close: &str, repeats: usize| {
+            format!("{}1{}", open.repeat(repeats), close.repeat(repeats))
+        };
+        let body = match *shape {
+            "parens" => nest("(", ")", levels),
+            "typmods" => nest("1::a(", ")", levels),
+            "paren_typmod" => nest("(1::a(", "))", levels / 2),
+            "typmod_paren" => nest("1::a((", "))", levels / 2),
+            "cast_typmod" => nest("1::b::a(", ")", levels),
+            _ => panic!("shape {shape:?}"),
+        };
+        format!("SELECT {body}{}", "::a".repeat(casts))
+    }
+
+    /// The child side of [`outcome_in_child`]: with [`STACK_CASE`] set, parse
+    /// that case on a [`SMALL_STACK`] thread and print the outcome. Without
+    /// it (a normal test run) it does nothing.
+    #[test]
+    fn stack_child() {
+        let Ok(case) = std::env::var(STACK_CASE) else {
+            return;
+        };
+        let outcome = std::thread::Builder::new()
             .stack_size(SMALL_STACK)
-            .spawn(f)
+            .spawn(move || match parse(&deep_sql(&case)) {
+                Ok(_) => "Ok".to_owned(),
+                Err(e) => format!("{e:?}"),
+            })
             .expect("spawn small-stack thread")
             .join()
-            .expect("small-stack thread panicked")
+            .expect("small-stack thread panicked");
+        println!("OUTCOME {outcome}");
     }
 
-    /// `SELECT 1` and then `casts` chained `::a`.
-    fn chained_casts(casts: usize) -> String {
-        format!("SELECT 1{}", "::a".repeat(casts))
+    /// Parse `case` ([`deep_sql`]) on a [`SMALL_STACK`] thread in a child
+    /// process (this test binary, running only [`stack_child`]), so a stack
+    /// overflow, which aborts the process, fails the calling test instead
+    /// of ending the test run. `"Ok"` or the error's `Debug` text.
+    fn outcome_in_child(case: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "parser::typename::tests::stack_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STACK_CASE, case)
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "case {case:?} on a {SMALL_STACK}-byte stack: the child died ({}), so the \
+             parser overflowed its stack: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|line| line.split_once("OUTCOME ").map(|(_, outcome)| outcome))
+            .unwrap_or_else(|| panic!("case {case:?}: no outcome in {stdout}"))
+            .to_owned()
     }
 
-    /// `SELECT 1::a(1::a(...))`, `levels` type modifier lists deep.
-    fn nested_typmods(levels: usize) -> String {
-        format!("SELECT {}1{}", "1::a(".repeat(levels), ")".repeat(levels))
+    fn limit_at(offset: usize) -> String {
+        format!("{:?}", Error::RecursionLimit { limit: 256, offset })
+    }
+
+    /// Every shape at `max_depth` levels gives `Ok` (or, for `cast_typmod`,
+    /// whose tree is twice as high, the height bound), and past it
+    /// `RecursionLimit`, on a [`SMALL_STACK`] debug thread: the deepest
+    /// recursion each shape reaches, with no stack overflow.
+    #[test]
+    fn deep_mixes_fail_closed_on_a_small_stack() {
+        let max = ParserOptions::default().max_depth;
+        for (shape, at_max) in [
+            ("parens", true),
+            ("typmods", true),
+            ("paren_typmod", true),
+            ("typmod_paren", true),
+            ("cast_typmod", false),
+        ] {
+            for levels in [max, max + 2, 100_000] {
+                let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
+                if levels == max && at_max {
+                    assert_eq!(outcome, "Ok", "{shape} x{levels}");
+                } else {
+                    assert!(
+                        outcome.starts_with("RecursionLimit { limit: 256,"),
+                        "{shape} x{levels}: {outcome}"
+                    );
+                }
+            }
+        }
+        // Half as many levels keeps the cast_typmod tree at the bound.
+        assert_eq!(
+            outcome_in_child(&format!("cast_typmod {} 0", max / 2)),
+            "Ok"
+        );
     }
 
     /// `max_depth` chained casts parse; one more is RecursionLimit at its
@@ -830,59 +943,43 @@ mod tests {
     #[test]
     fn chained_casts_are_bounded_by_max_depth() {
         let max = ParserOptions::default().max_depth;
-        let at_bound = on_small_stack(move || parse(&chained_casts(max)).map(|_| ()));
-        assert_eq!(at_bound, Ok(()));
-        let over = on_small_stack(move || parse(&chained_casts(max + 1)));
-        assert_eq!(
-            over,
-            Err(Error::RecursionLimit {
-                limit: max,
-                offset: 8 + 3 * max
-            })
-        );
-        let long = on_small_stack(|| parse(&chained_casts(100_000)));
-        assert_eq!(
-            long,
-            Err(Error::RecursionLimit {
-                limit: max,
-                offset: 8 + 3 * max
-            })
-        );
+        // `SELECT ` is 7 bytes, `1` the 8th; each cast is 3.
+        assert_eq!(outcome_in_child(&format!("parens 0 {max}")), "Ok");
+        for casts in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("parens 0 {casts}")),
+                limit_at(8 + 3 * max)
+            );
+        }
+        let chained = |casts: usize| format!("SELECT 1{}", "::a".repeat(casts));
         for max_depth in [0, 1, 3] {
             let opts = ParserOptions { max_depth };
-            assert!(parse_with_options(&chained_casts(max_depth), opts).is_ok());
+            assert!(parse_with_options(&chained(max_depth), opts).is_ok());
             assert!(matches!(
-                parse_with_options(&chained_casts(max_depth + 1), opts),
+                parse_with_options(&chained(max_depth + 1), opts),
                 Err(Error::RecursionLimit { .. })
             ));
         }
     }
 
     /// Type modifiers open a nesting level at their `(`: `max_depth` levels
-    /// parse on a small stack, one more is RecursionLimit at its `(`, and
-    /// 10^5 fail the same way.
+    /// parse, one more is RecursionLimit at its `(`, and 10^5 fail the same
+    /// way.
     #[test]
     fn nested_type_modifiers_are_bounded_by_max_depth() {
         let max = ParserOptions::default().max_depth;
-        let at_bound = on_small_stack(move || parse(&nested_typmods(max)).map(|_| ()));
-        assert_eq!(at_bound, Ok(()));
-        let over = on_small_stack(move || parse(&nested_typmods(max + 1)));
-        assert_eq!(
-            over,
-            Err(Error::RecursionLimit {
-                limit: max,
-                offset: 7 + 5 * max + 4
-            })
-        );
-        let deep = on_small_stack(|| parse(&nested_typmods(100_000)));
-        assert!(
-            matches!(deep, Err(Error::RecursionLimit { .. })),
-            "{deep:?}"
-        );
+        assert_eq!(outcome_in_child(&format!("typmods {max} 0")), "Ok");
+        // The `(` of level 257: 7 bytes, then 256 repeats of `1::a(`, then `1::a`.
+        for levels in [max + 1, 100_000] {
+            assert_eq!(
+                outcome_in_child(&format!("typmods {levels} 0")),
+                limit_at(7 + 5 * max + 4)
+            );
+        }
     }
 
     /// A later cast wraps the type modifiers of an earlier one, so the tree
-    /// can be higher than any bracket nesting: [`nested_typmods`]`(200)`
+    /// can be higher than any bracket nesting: 200 nested modifier lists
     /// (200 casts high) then 100 chained casts is 300 casts high, with
     /// brackets only 200 deep. The height bound stops it at the 57th
     /// chained `::` (height 257), which the bracket bound alone would not;
@@ -891,15 +988,10 @@ mod tests {
     #[test]
     fn casts_over_deep_type_modifiers_are_bounded() {
         let chain_start = 7 + 5 * 200 + 1 + 200;
-        let sql = format!("{}{}", nested_typmods(200), "::a".repeat(100));
         assert_eq!(
-            on_small_stack(move || parse(&sql)),
-            Err(Error::RecursionLimit {
-                limit: 256,
-                offset: chain_start + 3 * 56
-            })
+            outcome_in_child("typmods 200 100"),
+            limit_at(chain_start + 3 * 56)
         );
-        let sql = format!("{}{}", nested_typmods(200), "::a".repeat(56));
-        assert!(on_small_stack(move || parse(&sql)).is_ok());
+        assert_eq!(outcome_in_child("typmods 200 56"), "Ok");
     }
 }
