@@ -78,14 +78,19 @@ fn values_corpus_as_one_input_is_equal() {
     assert_equal_tree(&sql, oracle.protobuf.stmts.len());
 }
 
-/// The negatives under corpus/negative/m2/ (M2a) and corpus/negative/m2b/
-/// (decoded values, M2b-13): PostgreSQL rejects each one, and pg-parser
+/// The negatives under corpus/negative/m2/ (M2a), corpus/negative/m2b/
+/// (decoded values, M2b-13) and corpus/negative/m2c/ (type names and
+/// keyword names, M2c-6, M2c-8): PostgreSQL rejects each one, and pg-parser
 /// rejects each with a syntax error (not Unsupported, which a missing
 /// grammar would also give).
 #[test]
 fn seed_negatives_are_syntax_errors_in_both() {
     let mut files: Vec<PathBuf> = Vec::new();
-    for (rel, at_least) in [("negative/m2", 10), ("negative/m2b", 40)] {
+    for (rel, at_least) in [
+        ("negative/m2", 10),
+        ("negative/m2b", 40),
+        ("negative/m2c", 90),
+    ] {
         let found: Vec<PathBuf> = fs::read_dir(corpus(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"))
             .map(|e| e.expect("dir entry").path())

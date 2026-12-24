@@ -11,32 +11,42 @@ use crate::values::ident;
 
 impl Parser<'_> {
     /// Whether the expression that started at token `start` and ended just
-    /// before the cursor is one name token, with no parentheses.
+    /// before the cursor is one column-reference name, with no parentheses:
+    /// IDENT or a [`is_col_id`] keyword. A string or `$n` after it may be a
+    /// typed literal (`SELECT abort 'x'`, `SELECT int 'x'`).
     pub(super) fn is_bare_name(&self, start: usize) -> bool {
         self.pos == start + 1
             && self
                 .tokens
                 .get(start)
-                .is_some_and(|t| class(t) == Class::Name)
+                .is_some_and(|t| class(t) == Class::Name || is_col_id(&t.kind))
     }
 
-    /// The name of the [`Class::Name`] token `token` at the cursor, and move
-    /// past it.
+    /// The name of the name token `token` at the cursor ([`Parser::name_value`]),
+    /// and move past it.
     pub(super) fn take_name(&mut self, token: &Token) -> Result<String> {
         let name = self.name_value(token)?;
         self.bump();
         Ok(name)
     }
 
-    /// The name a [`Class::Name`] token at the cursor stands for: downcased
-    /// if it is not quoted, and cut to 63 bytes ([`ident`],
-    /// [`unicode`](crate::values::unicode)).
+    /// The name a name token at the cursor stands for:
+    /// - IDENT: downcased if it is not quoted, and cut to 63 bytes
+    ///   ([`ident`], [`unicode`](crate::values::unicode));
+    /// - a keyword that a name rule accepted: its `kwlist.h` name, which is
+    ///   what `scan.l` hands the grammar (`GetScanKeyword`) and what the
+    ///   keyword-list rules copy (`pstrdup($1)`). It is lowercase ASCII,
+    ///   whatever the case in the SQL (`ABORT` is `abort`). An `_LA` token
+    ///   has no `kwlist.h` entry, and no name rule accepts one.
     pub(super) fn name_value(&self, token: &Token) -> Result<String> {
         let (text, start) = (token.text(self.sql), token.span.start);
         match token.kind {
             TokenKind::Ident => Ok(ident::ident(text)),
             TokenKind::QuotedIdent => ident::quoted_ident(text, start),
             TokenKind::UnicodeQuotedIdent => self.unicode_value(token),
+            TokenKind::Keyword { token: id, .. } => keyword_entry(id)
+                .map(|entry| entry.name.to_owned())
+                .ok_or_else(|| internal(start, "a name value of an _LA token")),
             _ => Err(internal(
                 start,
                 "a name value of a token that is not a name",
@@ -79,7 +89,9 @@ impl Parser<'_> {
 // no `kwlist.h` entry and is rejected.
 //
 // Type names (parser/typename.rs, M2c-6) call `is_type_function_name` and
-// `is_col_label`; M2c-8 wires in the others. Until then only the tests use them.
+// `is_col_label`; column references and aliases (parser/expr.rs and
+// parser/mod.rs, M2c-8) call `is_col_id`, `is_col_label` and
+// `is_bare_col_label`. `is_non_reserved_word` is for later slices.
 
 /// What a token is to `gram.y`'s name rules.
 enum NameToken {
@@ -144,7 +156,6 @@ fn accepts(kind: &TokenKind, keyword: impl Fn(&KeywordInfo) -> bool) -> bool {
 }
 
 /// `ColId: IDENT | unreserved_keyword | col_name_keyword`.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar from M2c-8
 pub(super) fn is_col_id(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(
@@ -166,7 +177,7 @@ pub(super) fn is_type_function_name(kind: &TokenKind) -> bool {
 
 /// `NonReservedWord: IDENT | unreserved_keyword | col_name_keyword |
 /// type_func_name_keyword`.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar from M2c-8
+#[cfg_attr(not(test), allow(dead_code))] // used by the grammar in a later slice
 pub(super) fn is_non_reserved_word(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(
@@ -193,7 +204,6 @@ pub(super) fn is_col_label(kind: &TokenKind) -> bool {
 }
 
 /// `BareColLabel: IDENT | bare_label_keyword`, whatever the category.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar from M2c-8
 pub(super) fn is_bare_col_label(kind: &TokenKind) -> bool {
     accepts(kind, |entry| entry.bare_label)
 }
