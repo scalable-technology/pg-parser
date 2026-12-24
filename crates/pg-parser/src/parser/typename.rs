@@ -13,11 +13,20 @@
 //! - `Character`: `CHARACTER`, `CHAR`, `NATIONAL CHARACTER`,
 //!   `NATIONAL CHAR` and `NCHAR`, each `[VARYING]`, and `VARCHAR`, each
 //!   `[(Iconst)]`;
+//! - `ConstDatetime`: `TIME` and `TIMESTAMP`, each `[(Iconst)]` then
+//!   `opt_timezone` (`WITH_LA TIME ZONE`, `WITHOUT_LA TIME ZONE`, nothing);
+//! - `ConstInterval`: `INTERVAL '(' Iconst ')'`, or `INTERVAL` then
+//!   `opt_interval` (one field, or `X TO Y`, `SECOND [(Iconst)]` last);
+//! - `JsonType`: `JSON`;
+//! - `SETOF` before any of them (`Typename`);
 //! - `opt_array_bounds` (`[]`, `[n]`, repeated), `ARRAY` and `ARRAY[n]`.
 //!
-//! Not built yet, so Unsupported at their first token: `ConstDatetime`
-//! (`TIME`, `TIMESTAMP`), `ConstInterval` (`INTERVAL`), `JsonType` (`JSON`)
-//! and `SETOF`.
+//! gram.y has `%expect 0`, and no precedence names `TO`, the interval
+//! fields, `WITH_LA`, `WITHOUT_LA`, `TIME` or `ZONE`. So once a rule above
+//! can shift one of them it always does, whatever the type's context, and
+//! the token after it is checked here: `interval year to day`,
+//! `time with ordinality` and `interval second()` are syntax errors in any
+//! statement.
 //!
 //! **Which keywords start a type.** Every token that can start a `Typename`
 //! is IDENT, an `unreserved_keyword` or a `type_func_name_keyword`
@@ -55,6 +64,53 @@ fn int_const(ival: i32, location: i32) -> Node {
             location,
             val: Some(a_const::Val::Ival(Integer { ival })),
         })),
+    }
+}
+
+/// `INTERVAL_MASK(field)`: `1 << field`, with the field numbers of
+/// PostgreSQL's `datetime.h` (`MONTH` 1, `YEAR` 2, `DAY` 3, `HOUR` 10,
+/// `MINUTE` 11, `SECOND` 12). The oracle prints these values for
+/// `SELECT NULL::interval <field>`.
+const MONTH: i32 = 1 << 1;
+const YEAR: i32 = 1 << 2;
+const DAY: i32 = 1 << 3;
+const HOUR: i32 = 1 << 10;
+const MINUTE: i32 = 1 << 11;
+const SECOND: i32 = 1 << 12;
+
+/// `INTERVAL_FULL_RANGE` (`0x7FFF`), the range typmod of `INTERVAL(p)`.
+const INTERVAL_FULL_RANGE: i32 = 0x7FFF;
+
+/// `opt_interval`'s single fields and their typmods.
+const INTERVAL_FIELDS: [(PgToken, i32); 6] = [
+    (PgToken::YearP, YEAR),
+    (PgToken::MonthP, MONTH),
+    (PgToken::DayP, DAY),
+    (PgToken::HourP, HOUR),
+    (PgToken::MinuteP, MINUTE),
+    (PgToken::SecondP, SECOND),
+];
+
+/// `opt_interval`'s `X TO Y` forms and their typmods, in gram.y order.
+const INTERVAL_RANGES: [(PgToken, PgToken, i32); 7] = [
+    (PgToken::YearP, PgToken::MonthP, YEAR | MONTH),
+    (PgToken::DayP, PgToken::HourP, DAY | HOUR),
+    (PgToken::DayP, PgToken::MinuteP, DAY | HOUR | MINUTE),
+    (
+        PgToken::DayP,
+        PgToken::SecondP,
+        DAY | HOUR | MINUTE | SECOND,
+    ),
+    (PgToken::HourP, PgToken::MinuteP, HOUR | MINUTE),
+    (PgToken::HourP, PgToken::SecondP, HOUR | MINUTE | SECOND),
+    (PgToken::MinuteP, PgToken::SecondP, MINUTE | SECOND),
+];
+
+/// The keyword id of `token`, if it is a keyword.
+fn keyword_id(token: &Token) -> Option<PgToken> {
+    match token.kind {
+        TokenKind::Keyword { token, .. } => Some(token),
+        _ => None,
     }
 }
 
@@ -193,7 +249,7 @@ impl Parser<'_> {
             }
             let cast_at = self.pos;
             self.bump();
-            let (type_name, modifiers) = self.parse_simple_type_name()?;
+            let (type_name, modifiers) = self.parse_type_name()?;
             match self.peek() {
                 Some(open) if modifiers && open.kind == TokenKind::LParen => {
                     self.enter(open)?;
@@ -275,6 +331,20 @@ impl Parser<'_> {
         )
     }
 
+    /// `Typename` at the cursor up to its `opt_type_modifiers` (see
+    /// [`Parser::parse_simple_type_name`]): `[SETOF] SimpleTypename`. With
+    /// `SETOF` the type name is still at the `SimpleTypename`.
+    #[inline(never)]
+    fn parse_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
+        let setof = self.peek().is_some_and(|t| is_keyword(t, PgToken::Setof));
+        if setof {
+            self.bump();
+        }
+        let (mut type_name, modifiers) = self.parse_simple_type_name()?;
+        type_name.setof = setof;
+        Ok((type_name, modifiers))
+    }
+
     /// `SimpleTypename` at the cursor (see the module docs), up to its
     /// `opt_type_modifiers`, and whether it takes them: `GenericType`,
     /// `DECIMAL`, `DEC`, `NUMERIC`, and `BIT [VARYING]` before a `(`.
@@ -326,11 +396,18 @@ impl Parser<'_> {
             | PgToken::Varchar
             | PgToken::National
             | PgToken::Nchar => return Ok((self.parse_character(first, location)?, false)),
-            PgToken::Time
-            | PgToken::Timestamp
-            | PgToken::Interval
-            | PgToken::Json
-            | PgToken::Setof => return Err(self.unsupported(first, "type name")),
+            PgToken::Time | PgToken::Timestamp => {
+                self.bump();
+                let timestamp = token == PgToken::Timestamp;
+                return Ok((self.parse_datetime(timestamp, location)?, false));
+            }
+            PgToken::Interval => {
+                self.bump();
+                return Ok((self.parse_interval(location)?, false));
+            }
+            PgToken::Json => system("json"),
+            // `SETOF` is a col_name keyword, so no type name: the oracle
+            // rejects `SELECT 1::setof setof int` at the second one.
             _ if is_type_function_name(&first.kind) => {
                 return Ok((self.parse_generic_type(first)?, true))
             }
@@ -449,6 +526,114 @@ impl Parser<'_> {
             message: message.into(),
             offset: at,
         })
+    }
+
+    /// `'(' Iconst ')'` at the cursor, if a `(` is there: the `Iconst` as a
+    /// typmod at its own location.
+    fn parse_opt_precision(&mut self) -> Result<Option<Node>> {
+        if !self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            return Ok(None);
+        }
+        self.bump();
+        let (precision, at) = self.parse_iconst()?;
+        self.expect(TokenKind::RParen)?;
+        Ok(Some(int_const(precision, offset_i32(at)?)))
+    }
+
+    /// One keyword `id` at the cursor, else a syntax error there.
+    fn expect_keyword(&mut self, id: PgToken) -> Result<()> {
+        match self.peek() {
+            Some(t) if is_keyword(t, id) => {
+                self.bump();
+                Ok(())
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `ConstDatetime` after `TIME` or `TIMESTAMP` (at `location`):
+    /// `[(Iconst)] opt_timezone`. `WITH TIME ZONE` makes `timetz` or
+    /// `timestamptz`; `WITHOUT TIME ZONE` and nothing make `time` or
+    /// `timestamp`. The precision is the one typmod, at its `Iconst`.
+    fn parse_datetime(&mut self, timestamp: bool, location: i32) -> Result<Box<TypeName>> {
+        let typmods = self.parse_opt_precision()?.into_iter().collect();
+        let with_zone = self.parse_opt_timezone()?;
+        let name = match (timestamp, with_zone) {
+            (true, true) => "timestamptz",
+            (true, false) => "timestamp",
+            (false, true) => "timetz",
+            (false, false) => "time",
+        };
+        Ok(system_type_name(name, typmods, location))
+    }
+
+    /// `opt_timezone` at the cursor: whether it says `WITH TIME ZONE`.
+    /// The lookahead made `WITH` and `WITHOUT` before `TIME` into `WITH_LA`
+    /// and `WITHOUT_LA` (a comment between them stops it: the oracle rejects
+    /// `SELECT 1::time with /*c*/ time zone` at `with`).
+    fn parse_opt_timezone(&mut self) -> Result<bool> {
+        let with_zone = match self.peek() {
+            Some(t) if is_keyword(t, PgToken::WithLa) => true,
+            Some(t) if is_keyword(t, PgToken::WithoutLa) => false,
+            _ => return Ok(false),
+        };
+        self.bump();
+        // `WITH_LA ORDINALITY` reaches here too: the oracle rejects
+        // `SELECT 1::time with ordinality` at `ordinality`.
+        self.expect_keyword(PgToken::Time)?;
+        self.expect_keyword(PgToken::Zone)?;
+        Ok(with_zone)
+    }
+
+    /// `ConstInterval` after `INTERVAL` (at `location`): with
+    /// `'(' Iconst ')'` the typmods are `INTERVAL_FULL_RANGE` (location -1)
+    /// and the precision; else `opt_interval`'s.
+    fn parse_interval(&mut self, location: i32) -> Result<Box<TypeName>> {
+        let typmods = match self.parse_opt_precision()? {
+            Some(precision) => vec![int_const(INTERVAL_FULL_RANGE, -1), precision],
+            None => self.parse_opt_interval()?,
+        };
+        Ok(system_type_name("interval", typmods, location))
+    }
+
+    /// `opt_interval` at the cursor: nothing, one field, or `X TO Y`. The
+    /// typmod is the `INTERVAL_MASK` of every field from X to Y, at X; a
+    /// range or field ending in `SECOND` may add `'(' Iconst ')'`, its
+    /// precision, at the `Iconst`.
+    fn parse_opt_interval(&mut self) -> Result<Vec<Node>> {
+        let Some(first) = self.peek() else {
+            return Ok(Vec::new());
+        };
+        let Some((field, mut mask)) = keyword_id(first)
+            .and_then(|id| INTERVAL_FIELDS.iter().copied().find(|(f, _)| *f == id))
+        else {
+            return Ok(Vec::new());
+        };
+        let at = offset_i32(first.span.start)?;
+        self.bump();
+        let mut last = field;
+        let starts_range = INTERVAL_RANGES.iter().any(|(from, _, _)| *from == field);
+        if starts_range && self.peek().is_some_and(|t| is_keyword(t, PgToken::To)) {
+            self.bump();
+            let end = self.peek();
+            let range = end.and_then(keyword_id).and_then(|id| {
+                INTERVAL_RANGES
+                    .iter()
+                    .copied()
+                    .find(|(from, to, _)| *from == field && *to == id)
+            });
+            let Some((_, to, range_mask)) = range else {
+                return Err(self.syntax(end));
+            };
+            self.bump();
+            last = to;
+            mask = range_mask;
+        }
+        let mut typmods = vec![int_const(mask, at)];
+        if last == PgToken::SecondP {
+            typmods.extend(self.parse_opt_precision()?);
+        }
+        Ok(typmods)
     }
 
     /// `opt_varying` at the cursor.
@@ -787,16 +972,180 @@ mod tests {
         );
     }
 
+    /// `SELECT NULL::<t>`: the cast at 11, its type name at `location`.
+    fn null_cast(names: &[&str], typmods: Vec<Node>, bounds: &[i32], location: i32) -> Node {
+        let null = Node {
+            node: Some(node::Node::AConst(AConst {
+                isnull: true,
+                location: 7,
+                val: None,
+            })),
+        };
+        cast(null, names, typmods, bounds, [11, location])
+    }
+
+    /// The `typmods` `dump-ast` prints for `SELECT NULL::interval <form>`
+    /// (pg_query 6.1.1): `INTERVAL_MASK` of each field, at the first field
+    /// (byte 22), then the `SECOND` precision at its `Iconst`.
+    #[test]
+    fn interval_typmods_match_the_oracle_dump() {
+        for (form, typmods) in [
+            ("", vec![]),
+            ("(3)", vec![(32767, -1), (3, 22)]),
+            (" year", vec![(4, 22)]),
+            (" month", vec![(2, 22)]),
+            (" day", vec![(8, 22)]),
+            (" hour", vec![(1024, 22)]),
+            (" minute", vec![(2048, 22)]),
+            (" second", vec![(4096, 22)]),
+            (" second(3)", vec![(4096, 22), (3, 29)]),
+            (" year to month", vec![(6, 22)]),
+            (" day to hour", vec![(1032, 22)]),
+            (" day to minute", vec![(3080, 22)]),
+            (" day to second", vec![(7176, 22)]),
+            (" day to second(3)", vec![(7176, 22), (3, 36)]),
+            (" hour to minute", vec![(3072, 22)]),
+            (" hour to second", vec![(7168, 22)]),
+            (" hour to second(2)", vec![(7168, 22), (2, 37)]),
+            (" minute to second", vec![(6144, 22)]),
+            (" minute to second(6)", vec![(6144, 22), (6, 39)]),
+        ] {
+            let sql = format!("SELECT NULL::interval{form}");
+            let typmods = typmods
+                .into_iter()
+                .map(|(ival, at)| int_const(ival, at))
+                .collect();
+            assert_eq!(
+                target_value(&sql),
+                Ok(null_cast(&["pg_catalog", "interval"], typmods, &[], 13)),
+                "{sql}"
+            );
+        }
+    }
+
+    /// ConstDatetime: the name each time-zone spelling picks, and the
+    /// precision at its `Iconst`. JsonType and SETOF (whose type name is at
+    /// the type after `SETOF`).
+    #[test]
+    fn datetime_json_setof_trees_match_the_oracle_dump() {
+        for (sql, name, typmods) in [
+            ("SELECT NULL::time", "time", vec![]),
+            ("SELECT NULL::time(3)", "time", vec![int_const(3, 18)]),
+            ("SELECT NULL::time with time zone", "timetz", vec![]),
+            ("SELECT NULL::time without time zone", "time", vec![]),
+            (
+                "SELECT NULL::time(3) with time zone",
+                "timetz",
+                vec![int_const(3, 18)],
+            ),
+            (
+                "SELECT NULL::time(3) without time zone",
+                "time",
+                vec![int_const(3, 18)],
+            ),
+            ("SELECT NULL::timestamp", "timestamp", vec![]),
+            (
+                "SELECT NULL::timestamp with time zone",
+                "timestamptz",
+                vec![],
+            ),
+            (
+                "SELECT NULL::timestamp without time zone",
+                "timestamp",
+                vec![],
+            ),
+            (
+                "SELECT NULL::timestamp(6) with time zone",
+                "timestamptz",
+                vec![int_const(6, 23)],
+            ),
+            ("SELECT NULL::json", "json", vec![]),
+        ] {
+            assert_eq!(
+                target_value(sql),
+                Ok(null_cast(&["pg_catalog", name], typmods, &[], 13)),
+                "{sql}"
+            );
+        }
+        let mut setof = null_cast(&["pg_catalog", "int4"], vec![], &[], 19);
+        if let Some(node::Node::TypeCast(cast)) = setof.node.as_mut() {
+            if let Some(type_name) = cast.type_name.as_mut() {
+                type_name.setof = true;
+            }
+        }
+        assert_eq!(target_value("SELECT NULL::setof int"), Ok(setof));
+    }
+
+    /// Each one is rejected by the oracle at the last `at` in it, or at the
+    /// end of input for `""` (corpus/negative/m2c).
+    #[test]
+    fn invalid_datetime_interval_json_setof_are_syntax_errors() {
+        for (sql, at) in [
+            ("SELECT 1::interval year to day", "day"),
+            ("SELECT 1::interval year to second", "second"),
+            ("SELECT 1::interval day to day", "day"),
+            ("SELECT 1::interval minute to hour", "hour"),
+            ("SELECT 1::interval year to", ""),
+            ("SELECT 1::interval day to second(", ""),
+            ("SELECT 1::interval day to second(1", ""),
+            ("SELECT 1::interval second()", ")"),
+            ("SELECT 1::interval hour(2)", "("),
+            ("SELECT 1::interval second(3)(4)", "("),
+            ("SELECT 1::interval(1)(2)", "("),
+            ("SELECT 1::interval()", ")"),
+            ("SELECT 1::interval(a)", "a"),
+            ("SELECT 1::interval(1.5)", "1.5"),
+            ("SELECT 1::interval(1,2)", ","),
+            ("SELECT 1::interval(1", ""),
+            ("SELECT 1::interval(-1)", "-"),
+            ("SELECT 1::interval($1)", "$1"),
+            ("SELECT 1::interval(2147483648)", "2147483648"),
+            ("SELECT 1::interval.x", "."),
+            ("SELECT 1::a(1::interval year to)", ")"),
+            ("SELECT 1::time with time", ""),
+            ("SELECT 1::time without time", ""),
+            ("SELECT 1::time with ordinality", "ordinality"),
+            ("SELECT 1::timestamp with time zone(3)", "("),
+            ("SELECT 1::time(3)(4)", "("),
+            ("SELECT 1::time(a)", "a"),
+            ("SELECT 1::time()", ")"),
+            ("SELECT 1::time(1,2)", ","),
+            ("SELECT 1::time(-1)", "-"),
+            ("SELECT 1::time(2147483648)", "2147483648"),
+            ("SELECT 1::timestamp(1", ""),
+            ("SELECT 1::time.x", "."),
+            ("SELECT 1::json(1)", "("),
+            ("SELECT 1::json.x", "."),
+            ("SELECT 1::setof", ""),
+            ("SELECT 1::setof setof int", "setof"),
+            ("SELECT 1::setof 1", "1"),
+            ("SELECT 1::setof(int)", "("),
+            ("SELECT 1::setof int[] array", "array"),
+        ] {
+            let offset = if at.is_empty() {
+                sql.len()
+            } else {
+                sql.rfind(at).expect("the token is in the SQL")
+            };
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
     /// Type syntax that is valid but not built yet, and what may follow a
-    /// cast that is not built yet, is Unsupported at its first token.
+    /// cast that is not built yet, is Unsupported at its first token. The
+    /// oracle rejects the keyword after `interval(1)`, `month` and `time`
+    /// below too, but which keyword may follow an expression is the target
+    /// list's call (parser/mod.rs), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT 1::time", 10),
-            ("SELECT 1::timestamp(3)", 10),
-            ("SELECT 1::interval", 10),
-            ("SELECT 1::json", 10),
-            ("SELECT 1::setof int", 10),
+            ("SELECT 1::interval(1) year", 22),
+            ("SELECT 1::interval month to day", 25),
+            ("SELECT 1::time with /*d*/ time zone", 15),
             ("SELECT 1::a(b 'x')", 14),
             ("SELECT 1::int + 1", 14),
             ("SELECT 1::double precision precision", 27),
@@ -828,7 +1177,10 @@ mod tests {
     /// - `typmod_paren`: `1::a((1::a((1))))`: a modifier holding a
     ///   parenthesized cast, two levels per repeat;
     /// - `cast_typmod`: `1::b::a(1::b::a(1))`: a chained cast before each
-    ///   modifier list, so the tree is two casts high per level.
+    ///   modifier list, so the tree is two casts high per level;
+    /// - `datetime_paren`: `1::time(1) with time zone::interval day to
+    ///   second(2)::setof a((...))`: the M2c-7 types chained before a
+    ///   modifier list holding a parenthesis, two levels per repeat.
     fn deep_sql(case: &str) -> String {
         let fields: Vec<&str> = case.split(' ').collect();
         let [shape, levels, casts] = fields.as_slice() else {
@@ -845,6 +1197,11 @@ mod tests {
             "paren_typmod" => nest("(1::a(", "))", levels / 2),
             "typmod_paren" => nest("1::a((", "))", levels / 2),
             "cast_typmod" => nest("1::b::a(", ")", levels),
+            "datetime_paren" => nest(
+                "1::time(1) with time zone::interval day to second(2)::setof a((",
+                "))",
+                levels / 2,
+            ),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}{}", "::a".repeat(casts))
@@ -917,6 +1274,7 @@ mod tests {
             ("paren_typmod", true),
             ("typmod_paren", true),
             ("cast_typmod", false),
+            ("datetime_paren", true),
         ] {
             for levels in [max, max + 2, 100_000] {
                 let outcome = outcome_in_child(&format!("{shape} {levels} 0"));
