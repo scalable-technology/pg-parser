@@ -19,13 +19,15 @@ const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
 /// The longest input PostgreSQL 17 scans. `scanner_init` copies the input
 /// into one `palloc(len + 2)` buffer, and `palloc` refuses a request over
 /// `MaxAllocSize`. Proven against the oracle by
-/// `pg-parser-oracle/tests/large_input.rs`: `pg_query::parse` and
-/// `pg_query::scan` accept `0x3ffffffd` bytes and reject `0x3ffffffe`.
+/// `pg-parser-oracle/tests/large_input.rs`: `pg_query::parse`, `scan`,
+/// `split_with_scanner`, `split_with_parser` and `parse_plpgsql` accept
+/// `0x3ffffffd` bytes and reject `0x3ffffffe`.
 const MAX_INPUT_LEN: usize = MAX_ALLOC_SIZE - 2;
 
 /// Reject input longer than PostgreSQL 17 scans ([`MAX_INPUT_LEN`]).
 ///
-/// Both `scan()` and `parse()` call this before they lex. The bound is below
+/// `scan()`, `parse()`, `split_with_scanner()` and `parse_plpgsql()` call
+/// this before they lex. The bound is below
 /// `i32::MAX`, so `scan()` token offsets and every `location`, `stmt_location`
 /// and `stmt_len` in the parse tree fit PostgreSQL's `i32`, and no later
 /// span-to-`i32` conversion can wrap.
