@@ -1,0 +1,1 @@
+SELECT CAST(1 AS a(1 2))

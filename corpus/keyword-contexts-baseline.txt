@@ -2,9 +2,9 @@
 # (491 kwlist.h keywords per line). A ratchet: a count above its line fails the
 # test; a count below it passes with a notice. Lower the line (and total) in the
 # slice that makes the cases parse.
-colid-expr unsupported=97
+colid-expr unsupported=95
 colid-expr.quoted unsupported=0
-colid-qualifier unsupported=97
+colid-qualifier unsupported=95
 colid-qualifier.quoted unsupported=0
 collabel-as unsupported=0
 collabel-as.quoted unsupported=0
@@ -14,8 +14,8 @@ barecollabel unsupported=37
 barecollabel.quoted unsupported=0
 typefunc-cast unsupported=0
 typefunc-cast.quoted unsupported=0
-typefunc-literal unsupported=487
+typefunc-literal unsupported=485
 typefunc-literal.quoted unsupported=491
-typefunc-castfn unsupported=491
-typefunc-castfn.quoted unsupported=491
-total unsupported=2191
+typefunc-castfn unsupported=0
+typefunc-castfn.quoted unsupported=0
+total unsupported=1203
