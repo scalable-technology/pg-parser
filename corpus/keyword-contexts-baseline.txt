@@ -2,20 +2,36 @@
 # (491 kwlist.h keywords per line). A ratchet: a count above its line fails the
 # test; a count below it passes with a notice. Lower the line (and total) in the
 # slice that makes the cases parse.
-colid-expr unsupported=95
+colid-expr unsupported=13
 colid-expr.quoted unsupported=0
-colid-qualifier unsupported=95
+colid-expr.upper unsupported=13
+colid-expr.upper-quoted unsupported=0
+colid-qualifier unsupported=0
 colid-qualifier.quoted unsupported=0
+colid-qualifier.upper unsupported=0
+colid-qualifier.upper-quoted unsupported=0
 collabel-as unsupported=0
 collabel-as.quoted unsupported=0
+collabel-as.upper unsupported=0
+collabel-as.upper-quoted unsupported=0
 collabel-attr unsupported=0
 collabel-attr.quoted unsupported=0
-barecollabel unsupported=37
+collabel-attr.upper unsupported=0
+collabel-attr.upper-quoted unsupported=0
+barecollabel unsupported=2
 barecollabel.quoted unsupported=0
+barecollabel.upper unsupported=2
+barecollabel.upper-quoted unsupported=0
 typefunc-cast unsupported=0
 typefunc-cast.quoted unsupported=0
-typefunc-literal unsupported=72
+typefunc-cast.upper unsupported=0
+typefunc-cast.upper-quoted unsupported=0
+typefunc-literal unsupported=7
 typefunc-literal.quoted unsupported=0
+typefunc-literal.upper unsupported=7
+typefunc-literal.upper-quoted unsupported=0
 typefunc-castfn unsupported=0
 typefunc-castfn.quoted unsupported=0
-total unsupported=299
+typefunc-castfn.upper unsupported=0
+typefunc-castfn.upper-quoted unsupported=0
+total unsupported=44

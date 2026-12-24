@@ -112,7 +112,8 @@ impl Parser<'_> {
 // M2c-9) calls `is_col_label`; a typed literal's `func_name` and a named
 // argument's `param_name` (`Parser::func_name_end`, parser/typename.rs,
 // M2c-11) call `is_type_function_name`, `is_col_id` and `is_col_label`.
-// `is_non_reserved_word` is for later slices.
+// The start of an expression (parser/expr.rs, M2c-12) calls
+// `is_type_func_name_keyword`. `is_non_reserved_word` is for later slices.
 
 /// What a token is to `gram.y`'s name rules.
 enum NameToken {
@@ -227,6 +228,13 @@ pub(super) fn is_col_label(kind: &TokenKind) -> bool {
 /// `BareColLabel: IDENT | bare_label_keyword`, whatever the category.
 pub(super) fn is_bare_col_label(kind: &TokenKind) -> bool {
     accepts(kind, |entry| entry.bare_label)
+}
+
+/// Whether a token is a `type_func_name_keyword`: a keyword that is a
+/// `type_function_name` (so a `func_name`) but no `ColId`, so at the start
+/// of an expression it can only begin a `func_name` (parser/expr.rs).
+pub(super) fn is_type_func_name_keyword(kind: &TokenKind) -> bool {
+    matches!(name_token(kind), NameToken::Keyword(entry) if entry.kind == KeywordKind::TypeFuncNameKeyword)
 }
 
 #[cfg(test)]
@@ -443,6 +451,34 @@ mod tests {
         // 327 unreserved, 63 col_name, 23 type_func_name, 78 reserved; 452
         // bare labels.
         assert_eq!(counts, [390, 350, 413, 491, 452]);
+    }
+
+    /// `is_type_func_name_keyword` is gram.y's `type_func_name_keyword`
+    /// list, and no IDENT or other token.
+    #[test]
+    fn type_func_name_keywords_match_gram_y() {
+        let gram = gram_y();
+        let listed: BTreeSet<i32> = keyword_list(&gram, "type_func_name_keyword")
+            .into_iter()
+            .map(i32::from)
+            .collect();
+        assert_eq!(listed.len(), 23);
+        for entry in KEYWORDS {
+            assert_eq!(
+                is_type_func_name_keyword(&keyword_token(entry)),
+                listed.contains(&i32::from(entry.token)),
+                "{}",
+                entry.name
+            );
+        }
+        for kind in [
+            TokenKind::Ident,
+            TokenKind::QuotedIdent,
+            TokenKind::UnicodeQuotedIdent,
+            TokenKind::StringLiteral,
+        ] {
+            assert!(!is_type_func_name_keyword(&kind), "{kind:?}");
+        }
     }
 
     #[test]

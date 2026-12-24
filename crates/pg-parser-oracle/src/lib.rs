@@ -1531,9 +1531,10 @@ mod tests {
             check_parse_block("SELECT 1; SELECT 'unterminated"),
             vec![Outcome::Equal]
         );
-        // Rejected by both, but pg_parser only for a missing grammar.
+        // Rejected by both, but pg_parser only for a missing grammar (an
+        // operator; `SELECT FROM;` is a proven syntax error since M2c-12).
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT FROM;"),
+            check_parse_block("SELECT 1; SELECT 1 + ;"),
             vec![Outcome::Unsupported]
         );
     }

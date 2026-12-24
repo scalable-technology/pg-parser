@@ -70,7 +70,7 @@ mod indirection;
 mod names;
 mod typename;
 
-use self::expr::ends_expression;
+use self::expr::{ends_expression, Class};
 use self::indirection::is_star;
 use self::names::{is_bare_col_label, is_col_label};
 use crate::error::{Error, Result};
@@ -394,13 +394,13 @@ impl<'a> Parser<'a> {
         let mut target_list = Vec::new();
         if !self.at_stmt_end() {
             loop {
-                let target = self.parse_target()?;
+                let (target, complete) = self.parse_target(target_list.is_empty())?;
                 target_list.push(target);
                 match self.peek() {
                     None => break,
                     Some(t) if t.kind == TokenKind::Semicolon => break,
                     Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) => return Err(self.after_target(t)),
+                    Some(t) => return Err(self.after_target(t, complete)),
                 }
             }
         }
@@ -415,12 +415,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `expr [[AS] alias]` as a `ResTarget`.
+    /// `expr [[AS] alias]` as a `ResTarget`, and whether the target is
+    /// complete: it has a label, or it is `*`, so nothing may continue it
+    /// ([`Parser::after_target`]). `first`: it is the first target, right
+    /// after `SELECT`.
     ///
     /// `target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr`: after
     /// `AS` any keyword is a label ([`is_col_label`]); without `AS` only a
     /// `BARE_LABEL` keyword is ([`Parser::is_bare_label`]).
-    fn parse_target(&mut self) -> Result<Node> {
+    fn parse_target(&mut self, first: bool) -> Result<(Node, bool)> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
             return Err(self.syntax(None));
@@ -428,7 +431,10 @@ impl<'a> Parser<'a> {
         let location = offset_i32(token.span.start)?;
         if is_star(self.sql, token) {
             self.bump();
-            return self.parse_star_target(location);
+            return Ok((self.parse_star_target(location)?, true));
+        }
+        if let Some(e) = self.target_start_error(token, first) {
+            return Err(e);
         }
         let val = self.parse_expr()?;
 
@@ -449,15 +455,89 @@ impl<'a> Parser<'a> {
             Some(t) if self.is_bare_label(t) => Some(self.take_name(t)?),
             _ => None,
         };
+        let complete = name.is_some();
         let target = ResTarget {
             name: name.unwrap_or_default(),
             indirection: Vec::new(),
             val: Some(val),
             location,
         };
-        Ok(Node {
+        let target = Node {
             node: Some(node::Node::ResTarget(Box::new(target))),
-        })
+        };
+        Ok((target, complete))
+    }
+
+    /// The error for a keyword at the start of a target that no target
+    /// takes there, if `token` is one. `first`: right after `SELECT`.
+    /// (Keywords that start nothing anywhere are [`Parser::parse_atom`]'s.)
+    /// Each is proven by the correct prefix property (parser/expr.rs): the
+    /// oracle's error is at the token named, so no follow token changes it.
+    ///
+    /// After `SELECT`, `simple_select` reads `opt_all_clause` or
+    /// `distinct_clause`, then `opt_target_list`, then `into_clause`,
+    /// `from_clause`, `where_clause`, `group_clause`, `having_clause`,
+    /// `window_clause`, and `select_no_parens` then a set operation,
+    /// `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH` or `FOR` ([`SELECT_CLAUSES`]).
+    /// So with an empty target list:
+    /// - `SELECT`, `TABLE`, `WITH`, `WITH_LA` and `VARIADIC` start nothing
+    ///   (a subquery needs `(` first; `VARIADIC` is only an argument's), a
+    ///   syntax error at the keyword (`SELECT select`, `SELECT with time`,
+    ///   `SELECT variadic a`); after `,` also;
+    /// - a clause keyword or `DISTINCT` takes at least one more token, so
+    ///   the end of input or `;` right after it is a syntax error there
+    ///   (`SELECT from`, `SELECT where;`, `SELECT distinct`; `SELECT all`
+    ///   is valid);
+    /// - one of them or `ALL` followed by `.` is a syntax error at the `.`:
+    ///   none of the clauses, target lists or set operations starts with
+    ///   `.` (`SELECT from.a`, `SELECT all.a`);
+    /// - `FROM`, `GROUP`, `ORDER`, `INTO`, `FETCH`, `FOR`, `WINDOW`,
+    ///   `UNION`, `INTERSECT` and `EXCEPT` followed by a constant or `$n`:
+    ///   what follows each starts with a name, a keyword or `(` (a
+    ///   `from_list`, `BY`, an `into_clause`'s table name, `FIRST`/`NEXT`,
+    ///   a locking strength, a window name, a `select_clause` or
+    ///   `ALL`/`DISTINCT`), so a syntax error at the constant
+    ///   (`SELECT from 'x'`, `SELECT union 1`). `WHERE`, `HAVING`, `LIMIT`,
+    ///   `OFFSET`, `ALL` and `DISTINCT` take an expression, so a constant
+    ///   is valid there (M3).
+    ///
+    /// After `,` a target must follow, so every clause keyword, `ALL` and
+    /// `DISTINCT` is a syntax error at the keyword (`SELECT 1, from t`,
+    /// `SELECT 1, all`).
+    fn target_start_error(&self, token: &Token, first: bool) -> Option<Error> {
+        let TokenKind::Keyword { token: id, .. } = token.kind else {
+            return None;
+        };
+        if matches!(
+            id,
+            PgToken::Select | PgToken::Table | PgToken::With | PgToken::WithLa | PgToken::Variadic
+        ) {
+            return Some(self.syntax(Some(token)));
+        }
+        let clause = SELECT_CLAUSES.contains(&id);
+        if !first {
+            return (clause || matches!(id, PgToken::All | PgToken::Distinct))
+                .then(|| self.syntax(Some(token)));
+        }
+        let next = self.tokens.get(self.pos + 1);
+        let needs_more = clause || id == PgToken::Distinct;
+        let bad = match next {
+            None => needs_more,
+            Some(t) if t.kind == TokenKind::Semicolon => needs_more,
+            Some(t) if t.kind == TokenKind::Dot => needs_more || id == PgToken::All,
+            Some(t) => {
+                clause
+                    && !matches!(
+                        id,
+                        PgToken::Where | PgToken::Having | PgToken::Limit | PgToken::Offset
+                    )
+                    && matches!(
+                        expr::class(t),
+                        Class::Number | Class::BitString | Class::String | Class::Param
+                    )
+            }
+        };
+        bad.then(|| self.syntax(next))
     }
 
     /// `target_el: '*'`, after the `*` at `location`: a `ResTarget` over a `ColumnRef` whose
@@ -469,14 +549,15 @@ impl<'a> Parser<'a> {
     /// oracle rejects every other token (`SELECT * a`, `* "a"`, `* 1`,
     /// `* 'x'`, `* $1`, `* B'1'`, `* (`, `* )`, `* [`, `* .`, `* ::`,
     /// `* *`, `* +`, `* -`, `* ]`) and `AS` (`SELECT * AS a`: no alias).
-    /// Other keywords are what [`Parser::after_target`] says.
+    /// Other keywords are what [`Parser::after_target`] says of a complete
+    /// target: nothing continues a `*`.
     fn parse_star_target(&mut self, location: i32) -> Result<Node> {
         match self.peek() {
             None => {}
             Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) => {}
             Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
             Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
-                return Err(self.after_target(t))
+                return Err(self.after_target(t, true))
             }
             Some(t) => return Err(self.syntax(Some(t))),
         }
@@ -533,27 +614,44 @@ impl<'a> Parser<'a> {
     ///   `SELECT a 'x' 'y'`, `SELECT coalesce 'x'`);
     /// - `NULLS_LA` (`SELECT 1 nulls first`): gram.y has it only in
     ///   `opt_nulls_order`, after a sort key, never after a target;
-    /// - `FROM` at the end of the statement (`SELECT 1 from`,
-    ///   `SELECT a from;`): after a target it starts `from_clause: FROM
-    ///   from_list`, and `from_list` is never empty. Every other `FROM` after
-    ///   an expression is inside parentheses (`EXTRACT(a FROM b)`) or after
-    ///   `IS DISTINCT`.
+    /// - `]` (`SELECT a]`): it closes only a `[`, and none is open;
+    /// - a clause keyword ([`SELECT_CLAUSES`]) at the end of the statement
+    ///   (`SELECT 1 from`, `SELECT a from;`, `SELECT 1 where`,
+    ///   `SELECT a group;`): each takes at least one more token
+    ///   (`FROM from_list`, never empty; `WHERE a_expr`, `GROUP BY`,
+    ///   `UNION select_clause`, `LIMIT select_limit_value`, `FOR UPDATE`,
+    ///   ...). Every other `FROM` after an expression is inside
+    ///   parentheses (`EXTRACT(a FROM b)`) or after `IS DISTINCT`;
+    /// - when the target is `complete` (it has a label, or is `*`), any
+    ///   token but a clause keyword (`SELECT 1 abort abort`,
+    ///   `SELECT 1 AS a not`, `SELECT * isnull`, `SELECT 1 a + 1`): a
+    ///   `target_el` ends at its label or `*`, and what may follow a
+    ///   `target_list` in a `SELECT` statement is `,`, `;`, the end, or a
+    ///   clause;
+    /// - a keyword of [`NEVER_AFTER_TARGET`].
     ///
     /// Anything else may be valid (an operator, `FROM t`, `ISNULL`, ...),
     /// so it is Unsupported.
-    fn after_target(&self, token: &Token) -> Error {
-        if token.kind == TokenKind::RParen
+    fn after_target(&self, token: &Token, complete: bool) -> Error {
+        if matches!(token.kind, TokenKind::RParen | TokenKind::RBracket)
             || ends_expression(token)
             || is_keyword(token, PgToken::NullsLa)
         {
             return self.syntax(Some(token));
         }
-        if is_keyword(token, PgToken::From) {
-            match self.tokens.get(self.pos + 1) {
-                None => return self.syntax(None),
-                Some(next) if next.kind == TokenKind::Semicolon => return self.syntax(Some(next)),
-                Some(_) => {}
-            }
+        let id = match token.kind {
+            TokenKind::Keyword { token: id, .. } => Some(id),
+            _ => None,
+        };
+        if id.is_some_and(|id| SELECT_CLAUSES.contains(&id)) {
+            return match self.tokens.get(self.pos + 1) {
+                None => self.syntax(None),
+                Some(next) if next.kind == TokenKind::Semicolon => self.syntax(Some(next)),
+                Some(_) => self.unsupported(token, "token after a target"),
+            };
+        }
+        if complete || id.is_some_and(|id| NEVER_AFTER_TARGET.contains(&id)) {
+            return self.syntax(Some(token));
         }
         self.unsupported(token, "token after a target")
     }
@@ -586,6 +684,85 @@ impl<'a> Parser<'a> {
         }
     }
 }
+
+/// The keywords that start a clause after a `SELECT` target list:
+/// `into_clause`, `from_clause`, `where_clause`, `group_clause`,
+/// `having_clause`, `window_clause` (`simple_select`), a set operation
+/// (`UNION`, `INTERSECT`, `EXCEPT`), and `opt_sort_clause`, `select_limit`
+/// (`LIMIT`, `OFFSET`, `FETCH`) and `for_locking_clause`
+/// (`select_no_parens`).
+const SELECT_CLAUSES: [PgToken; 14] = [
+    PgToken::Into,
+    PgToken::From,
+    PgToken::Where,
+    PgToken::GroupP,
+    PgToken::Having,
+    PgToken::Window,
+    PgToken::Union,
+    PgToken::Intersect,
+    PgToken::Except,
+    PgToken::Order,
+    PgToken::Limit,
+    PgToken::Offset,
+    PgToken::Fetch,
+    PgToken::For,
+];
+
+/// Keywords that follow no target expression pg-parser builds, so a
+/// syntax error at the keyword whatever comes after it
+/// ([`Parser::after_target`]; the correct prefix property, parser/expr.rs).
+/// None is a `BareColLabel` or a clause keyword, and in gram.y each follows
+/// only what a target here never ends in:
+/// - `ARRAY`: a `SimpleTypename` with no bounds (a cast reads it);
+/// - `CHAR`, `CHARACTER`: `NATIONAL`, first in a type (read as one);
+/// - `PRECISION`: `DOUBLE`, likewise; `VARYING`: `BIT`, `CHAR`,
+///   `CHARACTER`, `NCHAR` (`opt_varying`, read with the type);
+/// - `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `TO`: `INTERVAL`
+///   and its string (`opt_interval`, read with the type or literal), or
+///   inside parentheses (`EXTRACT`, `SUBSTRING`, `OVERLAY`);
+/// - `WITH_LA`, `WITHOUT_LA`: `opt_timezone`, after `TIME` or `TIMESTAMP`
+///   (read with the type); `WITH_LA ORDINALITY` after a `FROM` function,
+///   and `WITH_LA cte_list` at a statement's start;
+/// - `FORMAT_LA`: `json_format_clause`, inside a JSON function's
+///   parentheses, and `utility_option_name`;
+/// - `FILTER`, `OVER`, `WITHIN`: a `func_application` (a function call,
+///   not built: Unsupported before it ends);
+/// - `OVERLAPS`: a `row` (`ROW (...)` or `(a, b)`, not built);
+/// - `WITH`, `ON`, `CREATE`, `GRANT`, `RETURNING`: other statements and
+///   clauses only (`DISTINCT ON`, `JOIN ... ON`, `WITH CHECK OPTION`).
+///
+/// The oracle: `SELECT 1 day`, `SELECT 1::interval(1) year`,
+/// `SELECT 1::interval month to day`, `SELECT 1::time with`,
+/// `SELECT 1::int with time zone`, `SELECT 1 without time`,
+/// `SELECT 1 format json`, `SELECT varchar varying 'x'`,
+/// `SELECT interval(2) '1' day`, and the follow sweep.
+const NEVER_AFTER_TARGET: [PgToken; 25] = [
+    PgToken::Array,
+    PgToken::CharP,
+    PgToken::Character,
+    PgToken::Create,
+    PgToken::DayP,
+    PgToken::Filter,
+    PgToken::Grant,
+    PgToken::HourP,
+    PgToken::MinuteP,
+    PgToken::MonthP,
+    PgToken::On,
+    PgToken::Over,
+    PgToken::Overlaps,
+    PgToken::Precision,
+    PgToken::Returning,
+    PgToken::SecondP,
+    PgToken::To,
+    PgToken::Varying,
+    PgToken::With,
+    PgToken::Within,
+    PgToken::Without,
+    PgToken::YearP,
+    PgToken::WithLa,
+    PgToken::WithoutLa,
+    PgToken::FormatLa,
+];
 
 /// A keyword is matched by its token id, never by its text.
 fn is_keyword(token: &Token, id: PgToken) -> bool {
@@ -1114,6 +1291,23 @@ mod tests {
             ("SELECT default 'x'", 15),
             ("SELECT default $1", 15),
             ("SELECT 1::a(abort b)", 18),
+            // M2c-12: nothing continues a labeled target or `*`; keywords
+            // that start nothing; a clause keyword with nothing after it.
+            ("SELECT 1 AS a AS b", 14),
+            ("SELECT 1 abort abort", 15),
+            ("SELECT * isnull", 9),
+            ("SELECT and", 7),
+            ("SELECT left", 11),
+            ("SELECT left.a", 11),
+            ("SELECT from", 11),
+            ("SELECT from 'x'", 12),
+            ("SELECT 1, from t", 10),
+            ("SELECT 1 where", 14),
+            ("SELECT 1 day", 9),
+            ("SELECT 1 format json", 9),
+            ("SELECT (*)", 8),
+            ("SELECT a..b", 8),
+            ("SELECT a]", 8),
         ] {
             let result = parse(sql);
             assert!(
@@ -1168,7 +1362,6 @@ mod tests {
             ("SELECT a::int + 1", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
-            ("SELECT 1 AS a AS b", 14),
             ("SELECT (1, 2)", 9),
             ("SELECT (a).b + 1", 13),
             ("SELECT (1 AS a)", 10),
@@ -1185,7 +1378,6 @@ mod tests {
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
-            ("SELECT left", 7),
             ("SELECT 1 isnull", 9),
             ("SELECT 1 and b", 9),
             ("SELECT 1 in (1)", 9),
