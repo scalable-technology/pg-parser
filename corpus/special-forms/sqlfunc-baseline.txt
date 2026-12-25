@@ -1,5 +1,11 @@
 # Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/sqlfunc.rs
 # (lane M2e-6: parser/sqlfunc.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
 # A ratchet: a count above its line fails the test; a count below it passes
 # with a notice. Lower the line (and its total) in the slice that makes the
 # cases parse.

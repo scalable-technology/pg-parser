@@ -605,7 +605,7 @@ impl Parser<'_> {
                 }
                 // A type's modifiers are an `expr_list`: no `ORDER BY`.
                 Some(t) if is_keyword(t, PgToken::Order) => Err(self.syntax(Some(t))),
-                t => Err(self.after_type_modifier(t)),
+                t => Err(self.after_type_modifier(t, false)),
             },
             Phase::Typed => {
                 if self.close_sqlfunc(f) {

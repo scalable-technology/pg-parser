@@ -834,7 +834,7 @@ impl Parser<'_> {
                         Ok(None)
                     }
                     Some(t) if is_keyword(t, PgToken::Order) => Err(self.syntax(Some(t))),
-                    t => Err(self.after_type_modifier(t)),
+                    t => Err(self.after_type_modifier(t, false)),
                 }
             }
             Stage::Filter => {

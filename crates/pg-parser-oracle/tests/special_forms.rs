@@ -70,10 +70,45 @@
 //! is not the sum of its lines fails. Run with `--nocapture` to see the
 //! notices and the tables.
 //!
-//! No sampling: at M2e-0b the four families are 124 + 14136 + 110605 +
+//! No sampling: at M2e-0b the four families were 124 + 14136 + 110605 +
 //! 121768 = 246633 cases (62 forms, 55 slots), about 12 s on one thread of
-//! a debug build (aarch64); each family is its own test, so they run in
-//! parallel (about 7 s).
+//! a debug build (aarch64). At M2e-13 they are 278 + 32665 + 373330 +
+//! 272996 = 679269 cases (139 forms, 185 slots): op about 10 s, kw about
+//! 33 s, operand about 79 s; each family is its own test, so they run in
+//! parallel (about 80 s).
+//!
+//! # Why the rest is Unsupported (M2e-13)
+//!
+//! Every Unsupported case must match a row of [`REASONS`]: its families,
+//! pg-parser's `Error::Unsupported` context, the token it stopped at (in
+//! upper case) and a [`Why`], which also gives the oracle's verdict. A
+//! case no row explains fails its family's test, so a new kind of
+//! Unsupported cannot hide under a baseline line; a row a family's cases
+//! never reach prints a `NOTICE`. `M3` rows are cases the oracle accepts
+//! that hold an M3 construct; `FailClosed` rows are cases the oracle
+//! rejects where pg-parser does not prove the error's place; a `Gap` row is
+//! a case the oracle accepts with no M3 construct in it, which an M2e form
+//! should parse: reported, and never to grow. At M2e-13 (base 042299d):
+//!
+//! | Family | Why | Example | Cases |
+//! | --- | --- | --- | --- |
+//! | all | M3 | a window: `f(a) FILTER (WHERE true) OVER ()` | alone 2, op 221, kw 984, operand 1554 |
+//! | op, kw | FailClosed | OVER, then a token the oracle rejects: `... OVER () abort b` | op 14, kw 1028 |
+//! | kw | M3 | a SELECT clause: `SELECT f() from a` (FROM, WHERE, HAVING, INTO, LIMIT, OFFSET) | 1656 |
+//! | kw | FailClosed | a clause keyword, then a name: `SELECT f() group a` | 2208 |
+//! | kw | FailClosed | OPERATOR with no `(`: `SELECT f() operator a` | 276 |
+//! | op | FailClosed | a form's syntax after a qualified name: `SELECT NOT between . extract(year from k)` is the call `between.extract` | 39 |
+//! | op | FailClosed | ALL in a BETWEEN lower bound: `a BETWEEN k > ALL (SELECT 1) AND b` (b_expr has no subquery_Op) | 48 |
+//! | operand | FailClosed | `(` after a keyword that is no function name: `f(between(k))` | 8769 |
+//! | operand | FailClosed | a reserved keyword that starts another construct: `f(from)` | 11911 |
+//! | operand | M3 | SELECT ALL, DISTINCT or a clause first: `(SELECT distinct(k))` | 230 |
+//! | operand | FailClosed | ORDER after the keyword `case`: `f(VARIADIC case ORDER BY a)` | 284 |
+//! | operand | FailClosed | an operator or `:` after the keyword `case`: `case > 1` | 12 |
+//! | operand | FailClosed | a subquery start that is no seed SELECT: `(table, 1)` | 42 |
+//! | operand | M3 | a VALUES subquery: `json_array(values(k))` | 2 |
+//! | operand | FailClosed | `xmlparse(content not preserve whitespace)` | 2 |
+//! | operand | FailClosed | `xmlexists(OPERATOR(pg_catalog.-) k passing a)` | 3 |
+//! | operand | **Gap** | the call `operator(k)` first in XMLEXISTS: `xmlexists(operator(k) passing a)`, `xmlexists(a passing operator(k, 1))` | 9 |
 //!
 //! At M2e-0b (base 5b48bf7, no special form built) every case is
 //! Unsupported but 339 of the op family, which pg-parser and the oracle
@@ -154,6 +189,343 @@ impl Family {
             Family::Operand => 2,
             Family::Keyword => 3,
         }
+    }
+}
+
+/// Why a [`Reason`] row is not built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// The oracle accepts the case, and it holds a construct of M3 (a
+    /// window, a SELECT clause, a subquery that is no seed SELECT).
+    M3,
+    /// The oracle rejects the case; pg-parser does not prove where, so it
+    /// fails closed.
+    FailClosed,
+    /// The oracle accepts the case, it holds no M3 construct, and an M2e
+    /// form does not parse it: a gap, reported, never to grow.
+    Gap,
+}
+
+impl Why {
+    /// Whether the oracle accepts the cases of a row of this kind.
+    fn oracle_ok(self) -> bool {
+        self != Why::FailClosed
+    }
+}
+
+/// One reason a case may still be Unsupported. See the module doc.
+struct Reason {
+    /// The families it may explain cases of.
+    families: &'static [Family],
+    /// The contexts of pg-parser's `Error::Unsupported` feature text (the
+    /// part before ` starting with`): any of these.
+    contexts: &'static [&'static str],
+    /// The token it stopped at, in upper case: any of these.
+    tokens: &'static [&'static str],
+    /// Why it is not built; it also says the oracle's verdict.
+    why: Why,
+    /// The module doc's row, for the printed table.
+    label: &'static str,
+}
+
+use Family::{Alone, Keyword, Op, Operand};
+
+const ALL_FAMILIES: &[Family] = &[Alone, Op, Operand, Keyword];
+const EXPRESSION: &str = "expression";
+const AFTER_TARGET: &str = "token after a target";
+const AFTER_CALL_ARGUMENT: &str = "token after a call argument";
+
+/// Every context in which a `(` after a keyword that is no function name
+/// stops pg-parser (`f(between(k))`): the call grammar does not know every
+/// keyword, so it does not prove the oracle's syntax error.
+const NO_CALL_CONTEXTS: &[&str] = &[
+    AFTER_CALL_ARGUMENT,
+    AFTER_TARGET,
+    "token in type modifiers",
+    "token after an operand",
+    "token in a sort clause",
+    "token in a FILTER clause",
+    "token in a CASE expression",
+    "token inside parentheses",
+    "token inside brackets",
+    "token in a SQL-syntax function",
+    "token in an XML function",
+    "token in a SQL/JSON expression",
+];
+
+/// The reserved keywords that start no operand but another construct (a
+/// clause, a subquery, ...), as `operator_pairs.rs`' `OTHER_STARTS`.
+const OTHER_STARTS: &[&str] = &[
+    "ALL",
+    "DISTINCT",
+    "EXCEPT",
+    "FETCH",
+    "FOR",
+    "FROM",
+    "GROUP",
+    "HAVING",
+    "INTERSECT",
+    "INTO",
+    "LIMIT",
+    "OFFSET",
+    "SELECT",
+    "TABLE",
+    "UNION",
+    "VARIADIC",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+];
+
+/// Every reason a case of this test may be Unsupported (M2e-13). A case
+/// that matches no row fails the test.
+const REASONS: &[Reason] = &[
+    Reason {
+        families: ALL_FAMILIES,
+        contexts: &["call clause"],
+        tokens: &["OVER"],
+        why: Why::M3,
+        label: "a window call's OVER (M3): `f(a) FILTER (WHERE true) OVER ()`",
+    },
+    Reason {
+        families: &[Op, Keyword],
+        contexts: &["call clause"],
+        tokens: &["OVER"],
+        why: Why::FailClosed,
+        label: "OVER, then a token the oracle rejects: `... OVER () abort b`",
+    },
+    Reason {
+        families: &[Keyword],
+        contexts: &[AFTER_TARGET],
+        tokens: &["FROM", "WHERE", "HAVING", "INTO", "LIMIT", "OFFSET"],
+        why: Why::M3,
+        label: "a SELECT clause (M3): `SELECT f() from a`",
+    },
+    Reason {
+        families: &[Keyword],
+        contexts: &[AFTER_TARGET],
+        tokens: &[
+            "GROUP",
+            "ORDER",
+            "WINDOW",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+        ],
+        why: Why::FailClosed,
+        label: "a SELECT clause keyword, then a name: `SELECT f() group a`",
+    },
+    Reason {
+        families: &[Keyword],
+        contexts: &[AFTER_TARGET],
+        tokens: &["OPERATOR"],
+        why: Why::FailClosed,
+        label: "OPERATOR with no ( after a target: `SELECT f() operator a`",
+    },
+    Reason {
+        families: &[Op],
+        contexts: &[
+            AFTER_CALL_ARGUMENT,
+            AFTER_TARGET,
+            EXPRESSION,
+            "token in a sort clause",
+        ],
+        tokens: &[
+            "FROM",
+            "FOR",
+            "PLACING",
+            "AS",
+            "SELECT",
+            "NO",
+            "PASSING",
+            ":",
+            "FORMAT",
+            "VALUE",
+            "RETURNING",
+            "ABSENT",
+            "[",
+        ],
+        why: Why::FailClosed,
+        label: "a form's own syntax after a qualified name: `NOT between . extract(year from k)` is the call `between.extract`",
+    },
+    Reason {
+        families: &[Op],
+        contexts: &[EXPRESSION],
+        tokens: &["ALL"],
+        why: Why::FailClosed,
+        label: "ALL in a BETWEEN lower bound: `a BETWEEN k > ALL (SELECT 1) AND b`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: NO_CALL_CONTEXTS,
+        tokens: &["("],
+        why: Why::FailClosed,
+        label: "( after a keyword that is no function name: `f(between(k))`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &[EXPRESSION],
+        tokens: OTHER_STARTS,
+        why: Why::FailClosed,
+        label: "a reserved keyword that starts another construct: `f(from)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &[EXPRESSION],
+        tokens: &["ALL", "DISTINCT", "HAVING", "LIMIT", "OFFSET", "WHERE"],
+        why: Why::M3,
+        label: "SELECT ALL, DISTINCT or a clause first (M3): `(SELECT distinct(k))`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &[EXPRESSION],
+        tokens: &["ORDER"],
+        why: Why::FailClosed,
+        label: "ORDER after the keyword `case` as an operand: `f(VARIADIC case ORDER BY a)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &[EXPRESSION, "token in a CASE expression"],
+        tokens: &[">", "=", ":"],
+        why: Why::FailClosed,
+        label: "an operator or `:` after the keyword `case`: `case > 1`, `json_objectagg(case : a)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &["subquery"],
+        tokens: &["TABLE", "VALUES", "WITH"],
+        why: Why::FailClosed,
+        label: "a subquery start that is no seed SELECT: `(table, 1)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &["subquery"],
+        tokens: &["VALUES"],
+        why: Why::M3,
+        label: "a VALUES subquery (M3): `json_array(values(k))`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &["token in an XML function"],
+        tokens: &["WHITESPACE"],
+        why: Why::FailClosed,
+        label: "`not` as an operand before PRESERVE: `xmlparse(content not preserve whitespace)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &["operator in an XMLEXISTS operand"],
+        tokens: &["OPERATOR"],
+        why: Why::FailClosed,
+        label: "a qualified operator first in XMLEXISTS: `xmlexists(OPERATOR(pg_catalog.-) k passing a)`",
+    },
+    Reason {
+        families: &[Operand],
+        contexts: &["operator in an XMLEXISTS operand"],
+        tokens: &["OPERATOR"],
+        why: Why::Gap,
+        label: "GAP (reported): the call `operator(k)` first in XMLEXISTS: `xmlexists(operator(k) passing a)`",
+    },
+];
+
+/// The row of [`REASONS`] that explains an Unsupported case, if one does.
+fn reason_of(family: Family, oracle_ok: bool, feature: &str) -> Option<usize> {
+    let (context, token) = split_feature(feature)?;
+    REASONS.iter().position(|r| {
+        r.families.contains(&family)
+            && r.contexts.contains(&context)
+            && r.why.oracle_ok() == oracle_ok
+            && r.tokens.contains(&token.as_str())
+    })
+}
+
+/// An Unsupported feature text's context and its token, in upper case.
+fn split_feature(feature: &str) -> Option<(&str, String)> {
+    let (context, rest) = feature.split_once(" starting with '")?;
+    let (token, _) = rest.rsplit_once("' (")?;
+    Some((context, token.to_ascii_uppercase()))
+}
+
+/// The Unsupported cases of one family, per row of [`REASONS`], and the
+/// ones no row explains, grouped by context, token and verdict.
+struct Reasons {
+    counts: Vec<usize>,
+    /// `(group, count, first case)` per group of unexplained cases.
+    unexplained: Vec<(String, usize, String)>,
+}
+
+impl Reasons {
+    fn new() -> Self {
+        Reasons {
+            counts: vec![0; REASONS.len()],
+            unexplained: Vec::new(),
+        }
+    }
+
+    /// Count one case if pg-parser returned Unsupported for it.
+    fn record(
+        &mut self,
+        family: Family,
+        form: &SpecialForm,
+        sql: &str,
+        oracle_ok: bool,
+        pure: &pg_parser::Result<pg_parser::protobuf::ParseResult>,
+    ) {
+        let Err(pg_parser::Error::Unsupported { feature, .. }) = pure else {
+            return;
+        };
+        if let Some(i) = reason_of(family, oracle_ok, feature) {
+            self.counts[i] += 1;
+            return;
+        }
+        let group = match split_feature(feature) {
+            Some((context, token)) => {
+                format!("{context} at {token:?} (oracle accepts: {oracle_ok})")
+            }
+            None => format!("{feature} (oracle accepts: {oracle_ok})"),
+        };
+        match self.unexplained.iter_mut().find(|(g, _, _)| *g == group) {
+            Some((_, n, _)) => *n += 1,
+            None => self.unexplained.push((
+                group,
+                1,
+                format!("{}:{} {sql:?}", family.prefix(), form.id),
+            )),
+        }
+    }
+
+    /// Print the family's rows.
+    fn print(&self, family: Family) {
+        println!();
+        println!("{}: Unsupported cases by reason", family.prefix());
+        for (r, n) in REASONS.iter().zip(&self.counts) {
+            if r.families.contains(&family) {
+                println!("  {n:>6}  {:?}: {}", r.why, r.label);
+                if *n == 0 {
+                    println!(
+                        "NOTICE no {} case is Unsupported for {:?}: take {} out of the row's families",
+                        family.prefix(),
+                        r.label,
+                        family.prefix()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fail on a case no row explains.
+    fn assert_explained(&self) {
+        assert!(
+            self.unexplained.is_empty(),
+            "{} groups of Unsupported cases match no row of REASONS; add a row and the module doc's table:\n{}",
+            self.unexplained.len(),
+            self.unexplained
+                .iter()
+                .map(|(g, n, first)| format!("{n:>6}  {g}: {first}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 }
 
@@ -264,6 +636,8 @@ struct Tally {
     /// One line per failing case, per lane in [`LANES`] order.
     failures: Vec<Vec<String>>,
     family: Family,
+    /// Every Unsupported case, by row of [`REASONS`].
+    reasons: Reasons,
 }
 
 impl Tally {
@@ -273,6 +647,7 @@ impl Tally {
             parts: Vec::new(),
             failures: vec![Vec::new(); LANES.len()],
             family,
+            reasons: Reasons::new(),
         }
     }
 
@@ -313,6 +688,9 @@ fn run_family(family: Family) -> Tally {
         for (part, sql) in cases(family, form, &kinds, &keywords) {
             let case = run_case(&sql);
             tally.record(i, &part, &sql, case.oracle_ok, &case.outcome);
+            tally
+                .reasons
+                .record(family, form, &sql, case.oracle_ok, &case.pure);
         }
     }
     tally
@@ -378,6 +756,7 @@ fn sweep_family(family: Family) {
     let tally = on_big_stack(|| run_family(family));
     println!("{} sweep: {:?}", family.prefix(), started.elapsed());
     print_tables(&tally);
+    tally.reasons.print(family);
 
     for (form, c) in forms().iter().zip(&tally.by_form) {
         assert_eq!(
@@ -391,6 +770,7 @@ fn sweep_family(family: Family) {
         let what = format!("{} {}", lane.baseline_path(), family.prefix());
         expect_gate(&what, gate(&tally, *lane, &pinned[family.index()]));
     }
+    tally.reasons.assert_explained();
 }
 
 /// Each lane table is well formed: 4 to 24 rows, every row in its file's

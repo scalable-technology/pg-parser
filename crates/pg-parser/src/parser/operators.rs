@@ -1070,9 +1070,10 @@ impl<'a> Parser<'a> {
     /// oracle's syntax error at it (`a BETWEEN b LIKE c AND d` at LIKE,
     /// `a BETWEEN b OR c AND d` at OR, `a BETWEEN b COLLATE "C" AND d` at
     /// COLLATE, `a BETWEEN b` at the end; `a BETWEEN b operator AND c` at
-    /// the AND, since qual_Op takes the keyword), except `(`, which may
-    /// start a call's arguments (`a BETWEEN coalesce(b) AND c`) and is
-    /// Unsupported, as after a target. b_expr has no `subquery_Op`, so
+    /// the AND, since qual_Op takes the keyword), except `(`: a call reads
+    /// its own `(` with its name (M2e-2), so this one follows what is no
+    /// function name (`a BETWEEN null(k) AND c`), which the oracle rejects;
+    /// it is Unsupported, as after a target. b_expr has no `subquery_Op`, so
     /// `ANY` after an operator there is the operand's syntax error
     /// (`a BETWEEN b = ANY (c) AND d` at ANY).
     fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
@@ -1123,9 +1124,11 @@ impl<'a> Parser<'a> {
             if is_keyword(token, PgToken::Operator) {
                 return Err(self.syntax(self.tokens.get(self.pos + 1)));
             }
-            // `(` after an operand may be a call (`a BETWEEN coalesce(b)
-            // AND c`, `a BETWEEN b + greatest(1) AND c`), which the oracle
-            // accepts: Unsupported, as it is after a target (M2e).
+            // `(` after an operand: a call reads its `(` with its name
+            // (M2e-2: `a BETWEEN coalesce(b) AND c` never gets here), so
+            // this follows a keyword no call takes (`a BETWEEN null(k) AND
+            // c`), which the oracle rejects. Proving it needs the call
+            // grammar to know every keyword: Unsupported, as after a target.
             if token.kind == TokenKind::LParen {
                 return Err(self.unsupported(token, "token after an operand"));
             }

@@ -102,8 +102,8 @@
 //! `AS 1`, `COLLATE 1` and `FROM 1` are not.
 //!
 //! 91 forms x 491 keywords x 2 spellings x 2 variants = 178724 cases,
-//! 1964 a form. Every case runs (no sampling): about 9 s on a debug build
-//! (aarch64), so no sampling rule is needed.
+//! 1964 a form. Every case runs (no sampling): about 19 s on a debug build
+//! (aarch64, M2e-13; 9 s at M2d-1b), so no sampling rule is needed.
 //!
 //! Cases the oracle rejects stay in, unchanged: both rejecting is `equal`,
 //! and they are the cases that catch a fail-open once the grammar exists.
@@ -178,8 +178,9 @@
 //!   `m IS DISTINCT FROM`, before `::int` and `IS DOCUMENT`
 //!   (`SELECT a BETWEEN m + DEFAULT AND b`). 229 slots.
 //!
-//! No sampling: 229 slots x 2018 kinds = 462122 cases, about 23 s on a
-//! debug build (aarch64). The keyword kinds are lower case only: the
+//! No sampling: 229 slots x 2018 kinds = 462122 cases, about 86 s on a
+//! debug build (aarch64, M2e-13: every M2e form now parses, so more cases
+//! go deep; 23 s at M2d's review fix). The keyword kinds are lower case only: the
 //! keyword family above already sweeps both spellings, and the lexer folds
 //! case before the grammar sees a keyword.
 //!
@@ -528,6 +529,12 @@ impl Reasons {
 
     /// Print the family's rows; fail on a case no row explains.
     fn check(&self, family: Family) {
+        self.print(family);
+        self.assert_explained();
+    }
+
+    /// Print the family's rows, with a notice for a row no case reached.
+    fn print(&self, family: Family) {
         println!();
         println!("{family:?}: Unsupported cases by reason");
         for (r, n) in REASONS.iter().zip(&self.counts) {
@@ -541,6 +548,10 @@ impl Reasons {
                 }
             }
         }
+    }
+
+    /// Fail on a case no row explains.
+    fn assert_explained(&self) {
         assert!(
             self.unexplained.is_empty(),
             "{} Unsupported cases match no row of REASONS; add a row and the module doc's table:\n{}",
@@ -2082,7 +2093,10 @@ fn reasons_match_exactly_and_fail_when_unexplained() {
     let mut reasons = Reasons::new();
     reasons.record(Family::Pairs, "SELECT a IN (SELECT 1)", true, &unsupported);
     assert_eq!(reasons.unexplained.len(), 1);
-    let failed = std::panic::catch_unwind(|| reasons.check(Family::Pairs));
+    // `assert_explained`, not `check`: `check` also prints the family's
+    // rows, and with one case every other row's "no case ... remove the
+    // row" notice, which would read as dead rows in a real run's output.
+    let failed = std::panic::catch_unwind(|| reasons.assert_explained());
     assert!(failed.is_err(), "an unexplained case fails the check");
     // A case that is not Unsupported is not counted.
     let mut reasons = Reasons::new();

@@ -4,11 +4,17 @@
 # VARIADIC, DISTINCT, ORDER BY with ASC/DESC/USING/NULLS, WITHIN GROUP,
 # FILTER). What is left: call-filter-over, whose OVER is M3's; kw, the 16
 # clause keywords (FROM, WHERE, ..., OVER b, OPERATOR b) after a call, lower
-# and upper case, completed (M3); operand, the operand kinds that are
-# themselves unbuilt (subqueries, XML, JSON, ...: 259 a slot), and in a slot
-# before ORDER BY, `case` and `not` (an ORDER after them is Unsupported in
-# parser/expr.rs and parser/special.rs, where the oracle's syntax error is
-# at the ORDER).
+# and upper case, completed (M3); operand, the reserved keywords that start
+# another construct (`f(from)`) and a `(` after a keyword that is no
+# function name (`f(between(k))`), 112 a slot, both rejected by the oracle,
+# and in a slot before ORDER BY the keyword `case` (an ORDER after it is
+# Unsupported, where the oracle's syntax error is at the ORDER).
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
 # A ratchet: a count above its line fails the test; a count below it passes
 # with a notice. Lower the line (and its total) in the slice that makes the
 # cases parse.
