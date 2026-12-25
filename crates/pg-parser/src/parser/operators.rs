@@ -773,6 +773,16 @@ impl<'a> Parser<'a> {
             self.bump();
             (OpName::Token(name), symbol)
         } else {
+            // b_expr has no DEFAULT: `a_expr: DEFAULT` is an a_expr rule,
+            // not a c_expr, so in a lower bound it starts no operand (the
+            // oracle rejects `a BETWEEN DEFAULT AND b`, `a BETWEEN - DEFAULT
+            // AND b`, `a BETWEEN b + DEFAULT AND c` and `a BETWEEN b IS
+            // DISTINCT FROM DEFAULT AND c` at DEFAULT). Every operand of the
+            // lower bound starts here; a parenthesis, a subscript and a type
+            // modifier are a new `a_expr` (`a BETWEEN (DEFAULT) AND b`).
+            if ops.lower_bound && is_keyword(token, PgToken::Default) {
+                return Err(self.syntax(Some(token)));
+            }
             ops.more = false;
             return Ok(());
         };
@@ -912,7 +922,9 @@ impl<'a> Parser<'a> {
     /// oracle's syntax error at it (`a BETWEEN b LIKE c AND d` at LIKE,
     /// `a BETWEEN b OR c AND d` at OR, `a BETWEEN b COLLATE "C" AND d` at
     /// COLLATE, `a BETWEEN b` at the end; `a BETWEEN b operator AND c` at
-    /// the AND, since qual_Op takes the keyword). b_expr has no `subquery_Op`, so
+    /// the AND, since qual_Op takes the keyword), except `(`, which may
+    /// start a call's arguments (`a BETWEEN coalesce(b) AND c`) and is
+    /// Unsupported, as after a target. b_expr has no `subquery_Op`, so
     /// `ANY` after an operator there is the operand's syntax error
     /// (`a BETWEEN b = ANY (c) AND d` at ANY).
     fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
@@ -962,6 +974,12 @@ impl<'a> Parser<'a> {
             // keyword, so the error is at the token after it.
             if is_keyword(token, PgToken::Operator) {
                 return Err(self.syntax(self.tokens.get(self.pos + 1)));
+            }
+            // `(` after an operand may be a call (`a BETWEEN coalesce(b)
+            // AND c`, `a BETWEEN b + greatest(1) AND c`), which the oracle
+            // accepts: Unsupported, as it is after a target (M2e).
+            if token.kind == TokenKind::LParen {
+                return Err(self.unsupported(token, "token after an operand"));
             }
             return Err(self.syntax(next));
         } else if let Some((name, symbol)) = bool_operator(token) {
@@ -4778,6 +4796,73 @@ mod tests {
             ("SELECT a not between, 1", 20),
         ] {
             syntax_at(sql, offset);
+        }
+    }
+
+    /// b_expr has no DEFAULT (`a_expr: DEFAULT` is no c_expr): an operand
+    /// of a lower bound that is DEFAULT is the oracle's error at DEFAULT,
+    /// first, after a prefix operator, a binary operator, `OPERATOR(-)` or
+    /// `IS DISTINCT FROM`, and before `::` or `IS DOCUMENT`. A new `a_expr`
+    /// inside the bound (a parenthesis, a CAST, a subscript, a type
+    /// modifier) and the upper bound take it, as the oracle does.
+    #[test]
+    fn default_is_no_lower_bound_operand() {
+        for sql in [
+            "SELECT 1 BETWEEN DEFAULT AND 2",
+            "SELECT 1 BETWEEN 0 + DEFAULT AND 2",
+            "SELECT 1 BETWEEN - DEFAULT AND 2",
+            "SELECT 1 NOT BETWEEN SYMMETRIC DEFAULT AND 2",
+            "SELECT 1 BETWEEN DEFAULT::int AND 2",
+            "SELECT 1 BETWEEN 0 IS DISTINCT FROM DEFAULT AND 2",
+            "SELECT 1 BETWEEN 0 IS NOT DISTINCT FROM DEFAULT AND 2",
+            "SELECT 1 BETWEEN DEFAULT IS DOCUMENT AND 2",
+            "SELECT 1 BETWEEN OPERATOR(-) DEFAULT AND 2",
+            "SELECT 1 BETWEEN 0 OPERATOR(+) DEFAULT AND 2",
+            "SELECT a IN (1 BETWEEN DEFAULT AND 2)",
+        ] {
+            let offset = sql.find("DEFAULT").expect("a DEFAULT");
+            syntax_at(sql, offset);
+        }
+        for (sql, offset) in [
+            ("SELECT 1 BETWEEN DEFAULT AND 2", 17),
+            ("SELECT 1 BETWEEN 0 IS DISTINCT FROM DEFAULT AND 2", 36),
+        ] {
+            syntax_at(sql, offset);
+        }
+        for sql in [
+            "SELECT 1 BETWEEN (DEFAULT) AND 2",
+            "SELECT 1 BETWEEN CAST(DEFAULT AS int) AND 2",
+            "SELECT 1 BETWEEN a[DEFAULT] AND 2",
+            "SELECT 1 BETWEEN 1::numeric(DEFAULT) AND 2",
+            "SELECT 1 BETWEEN numeric(DEFAULT) 'x' AND 2",
+            "SELECT 1 BETWEEN 0 AND DEFAULT",
+            "SELECT 1 BETWEEN 0 AND - DEFAULT",
+            "SELECT 1 BETWEEN 0 AND DEFAULT::int",
+            "SELECT DEFAULT BETWEEN 0 AND 1",
+        ] {
+            let result = parse(sql);
+            assert!(result.is_ok(), "{sql}: {result:?}");
+        }
+    }
+
+    /// `(` after an operand of a lower bound may open a call's arguments,
+    /// which the oracle accepts (`a BETWEEN coalesce(b) AND c`): Unsupported
+    /// at the `(`, as after a target, never a syntax error.
+    #[test]
+    fn a_call_shape_in_a_lower_bound_is_unsupported() {
+        for sql in [
+            "SELECT a BETWEEN coalesce(b) AND c",
+            "SELECT a BETWEEN row(1) AND c",
+            "SELECT a BETWEEN nullif(b, 1) AND c",
+            "SELECT a BETWEEN b + greatest(1) AND c",
+            "SELECT a BETWEEN - least(1) AND c",
+            "SELECT a BETWEEN exists (SELECT 1) AND c",
+            "SELECT a BETWEEN substring() AND c",
+            "SELECT a BETWEEN b IS DISTINCT FROM f(1) AND c",
+            "SELECT a BETWEEN x.f(1) AND c",
+        ] {
+            let offset = sql.find('(').expect("a (");
+            unsupported_at(sql, offset);
         }
     }
 
