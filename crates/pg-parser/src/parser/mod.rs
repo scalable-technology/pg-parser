@@ -1368,7 +1368,7 @@ mod tests {
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
-            ("SELECT 1 between 2 and 3", 9),
+            ("SELECT 1 in (2, 3)", 9),
             ("SELECT a.b(1)", 10),
             ("SELECT a::int in (1)", 14),
             ("SELECT 'x'::text FROM t", 17),
@@ -1389,10 +1389,10 @@ mod tests {
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
-            ("SELECT 1 between b and c", 9),
+            ("SELECT 1 collate \"C\"", 9),
             ("SELECT 1 not in (b)", 9),
             ("SELECT 1 in (1)", 9),
-            ("SELECT 1 not between b and c", 9),
+            ("SELECT 1 not in (b, c)", 9),
             ("SELECT 1 abort from t", 15),
             ("SELECT 1; SELECT 'x'::int in (1); SELECT 1 1", 26),
         ] {

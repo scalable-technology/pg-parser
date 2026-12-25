@@ -589,7 +589,7 @@ mod tests {
     fn unbuilt_neighbors_are_unsupported() {
         for (sql, offset) in [
             ("SELECT a[1 in (2)]", 11),
-            ("SELECT a[b BETWEEN c AND d]", 11),
+            ("SELECT a[b NOT IN (c)]", 11),
             ("SELECT * FROM t", 9),
             ("SELECT a.* in (1)", 11),
         ] {

@@ -100,6 +100,35 @@
 //! Every case is a complete statement: a sweep of prefixes cannot see a
 //! false accept.
 //!
+//! # An operator inside a ternary form (M2d-7)
+//!
+//! A fourth family, [`every_form_inside_every_ternary_slot`]: each
+//! `Ternary` op1 with op2's whole single expression in its inside slot,
+//! in two variants:
+//!
+//! - **plain**: `SELECT a BETWEEN <op2> AND z`: `SELECT a BETWEEN b + c
+//!   AND d`, `SELECT a BETWEEN NOT b AND c`, `SELECT a LIKE b IS NULL
+//!   ESCAPE c`;
+//! - **paren**: the slot in parentheses, `SELECT a BETWEEN (<op2>) AND z`.
+//!
+//! Why: BETWEEN's slot is gram.y's `b_expr`, which lacks most a_expr
+//! operators (`NOT`, `AND`, `OR`, the IS forms but `DISTINCT FROM` and
+//! `DOCUMENT`, LIKE, BETWEEN, IN, `ANY`, COLLATE, AT). The pair family puts
+//! op2 after the shared right operand, never in the slot, so it cannot see
+//! a b_expr that takes too much (a fail-open) or too little. The plain
+//! variant does; the paren variant checks that a parenthesis is an `a_expr`
+//! again.
+//!
+//! **LIKE ... ESCAPE.** The pattern slot of `a_expr LIKE a_expr ESCAPE
+//! a_expr` (and SIMILAR TO's) is an `a_expr`, not a `b_expr`: no operator
+//! is missing there. The family still sweeps it, because the slot has the
+//! same shape (ended by a keyword, not by precedence) and its end has its
+//! own rule: ESCAPE reduces every operator above the nearest pattern
+//! operator, whatever its precedence (parser/operators.rs `escape_step`),
+//! and only an op2 inside the slot reaches that rule. It costs 248 cases.
+//!
+//! 6 ternary forms x 62 op2 forms x 2 variants = 744 cases, 124 a form.
+//!
 //! # The gate
 //!
 //! - `mismatch`, `fail-open`, `depth` and `oracle-error` must all be 0.
@@ -114,6 +143,9 @@
 //!   `kw:<id> unsupported=<n>` per form (1964 cases a line) and
 //!   `kw:total unsupported=<n>`, with the same gate and ratchet. One line
 //!   per form, so the slice that builds a form lowers that form's line.
+//! - The slot family too: `slot:<id> unsupported=<n>` per `Ternary` form
+//!   (124 cases a line) and `slot:total unsupported=<n>`. A `slot:` line
+//!   for a form of another shape is an error.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
 //! `corpus/keyword-contexts-baseline.txt`: a count above its line fails; a
@@ -353,6 +385,24 @@ fn case_single(op: &Form, variant: Variant) -> String {
     }
 }
 
+/// The statement for `op2` inside the slot of the `Ternary` form `op1`, in
+/// one variant: `SELECT a BETWEEN <op2> AND z`, or with `(<op2>)`.
+fn case_slot(op1: &Form, op2: &Form, variant: Variant) -> String {
+    assert_eq!(op1.shape, Shape::Ternary, "{}: no slot", op1.id);
+    let (before, after) = op1
+        .text
+        .split_once("{}")
+        .unwrap_or_else(|| panic!("{}: no `{{}}` slot", op1.id));
+    let mut names = Names(0);
+    let left = names.next();
+    let inside = single_expr(op2, &mut names);
+    let right = names.next();
+    match variant {
+        Variant::Plain => format!("SELECT {left} {before}{inside}{after} {right}"),
+        Variant::Paren => format!("SELECT {left} {before}({inside}){after} {right}"),
+    }
+}
+
 /// The form with all its operands, `X [r]`, taking names from `names`.
 fn single_expr(op: &Form, names: &mut Names) -> String {
     let mut x = String::new();
@@ -370,6 +420,9 @@ fn single_expr(op: &Form, names: &mut Names) -> String {
 
 /// Cases per baseline line: every op2 and the form alone, in each variant.
 const PER_OP1: usize = (FORMS.len() + 1) * VARIANTS.len();
+
+/// Cases per `slot:` baseline line: every op2 form, in each variant.
+const PER_SLOT: usize = FORMS.len() * VARIANTS.len();
 
 /// The two ways the keyword family writes a keyword after a form. See the
 /// module doc.
@@ -633,16 +686,71 @@ impl KwTally {
     }
 }
 
-/// The two families the baseline file pins, each with one line per form.
+/// Every count of the slot family: per `Ternary` op1 form (the `slot:`
+/// baseline lines; 0 for the other forms), and per op2 shape and variant.
+struct SlotTally {
+    by_form: Vec<Counts>,
+    /// `[op2 shape][variant]`, in [`SHAPES`] and [`VARIANTS`] order, with
+    /// the oracle accepts among them.
+    by_shape: [[Counts; 2]; 5],
+    oracle_ok_by_shape: [[usize; 2]; 5],
+    /// One line per failing case, for the failure message.
+    failures: Vec<String>,
+}
+
+impl SlotTally {
+    fn new() -> Self {
+        SlotTally {
+            by_form: vec![Counts::default(); FORMS.len()],
+            by_shape: [[Counts::default(); 2]; 5],
+            oracle_ok_by_shape: [[0; 2]; 5],
+            failures: Vec::new(),
+        }
+    }
+
+    /// Count one case: op2 inside the slot of op1.
+    fn record(
+        &mut self,
+        op1: usize,
+        op2: usize,
+        variant: Variant,
+        sql: &str,
+        oracle_ok: bool,
+        o: &Outcome,
+    ) {
+        self.by_form[op1].add(oracle_ok, o);
+        let s = shape_index(FORMS[op2].shape);
+        let v = VARIANTS
+            .iter()
+            .position(|&x| x == variant)
+            .unwrap_or_else(|| panic!("{variant:?} not in VARIANTS"));
+        self.by_shape[s][v].add(oracle_ok, o);
+        if oracle_ok {
+            self.oracle_ok_by_shape[s][v] += 1;
+        }
+        if let Some(d) = failure_detail(o) {
+            self.failures.push(format!(
+                "slot:{} {} {sql:?}: {d}",
+                FORMS[op1].id, FORMS[op2].id
+            ));
+        }
+    }
+}
+
+/// The three families the baseline file pins, each with one line per form
+/// it covers ([`Family::covers`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     /// The pair and single-form cases: `<id>` and `total`.
     Pairs,
     /// The keyword-after-form cases: `kw:<id>` and `kw:total`.
     Keywords,
+    /// An operator inside a ternary form's slot: `slot:<id>` and
+    /// `slot:total`, for the `Ternary` forms only.
+    Slots,
 }
 
-const FAMILIES: [Family; 2] = [Family::Pairs, Family::Keywords];
+const FAMILIES: [Family; 3] = [Family::Pairs, Family::Keywords, Family::Slots];
 
 impl Family {
     /// The baseline key of a form id (or of `total`) in this family.
@@ -650,14 +758,18 @@ impl Family {
         match self {
             Family::Pairs => id.to_owned(),
             Family::Keywords => format!("kw:{id}"),
+            Family::Slots => format!("slot:{id}"),
         }
     }
 
     /// The family a key belongs to, and the key without its prefix.
     fn of_key(key: &str) -> (Family, &str) {
-        match key.strip_prefix("kw:") {
-            Some(id) => (Family::Keywords, id),
-            None => (Family::Pairs, key),
+        if let Some(id) = key.strip_prefix("kw:") {
+            (Family::Keywords, id)
+        } else if let Some(id) = key.strip_prefix("slot:") {
+            (Family::Slots, id)
+        } else {
+            (Family::Pairs, key)
         }
     }
 
@@ -665,25 +777,39 @@ impl Family {
         match self {
             Family::Pairs => 0,
             Family::Keywords => 1,
+            Family::Slots => 2,
         }
+    }
+
+    /// Whether the family has a line for `form`: the slot family only for
+    /// the `Ternary` forms, the others for every form.
+    fn covers(self, form: &Form) -> bool {
+        self != Family::Slots || form.shape == Shape::Ternary
     }
 }
 
-/// The pinned `unsupported` counts, per form, of each family.
+/// The pinned `unsupported` counts, per form, of each family (0 for a form
+/// the family does not cover).
 #[derive(Debug, PartialEq, Eq)]
 struct Baseline {
     pairs: Vec<usize>,
     keywords: Vec<usize>,
+    slots: Vec<usize>,
 }
 
 /// The baseline file: `<op1-id> unsupported=<n>` per form, then
 /// `total unsupported=<n>`, and the same with a `kw:` prefix for the
-/// keyword family. Blank lines and `#` comments are skipped. Every key must
-/// appear once, no other key may appear, and each `total` must be the sum
-/// of its family's lines.
+/// keyword family and a `slot:` prefix for the slot family. Blank lines and
+/// `#` comments are skipped. Every key must appear once, no other key may
+/// appear (a `slot:` line only for a `Ternary` form), and each `total` must
+/// be the sum of its family's lines.
 fn parse_baseline(text: &str) -> Result<Baseline, String> {
-    let mut counts: [Vec<Option<usize>>; 2] = [vec![None; FORMS.len()], vec![None; FORMS.len()]];
-    let mut totals: [Option<usize>; 2] = [None, None];
+    let mut counts: [Vec<Option<usize>>; 3] = [
+        vec![None; FORMS.len()],
+        vec![None; FORMS.len()],
+        vec![None; FORMS.len()],
+    ];
+    let mut totals: [Option<usize>; 3] = [None, None, None];
     for (no, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -710,20 +836,31 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
                 .iter()
                 .position(|f| f.id == id)
                 .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown form id {key:?}", no + 1))?;
+            if !family.covers(&FORMS[i]) {
+                return Err(format!(
+                    "{BASELINE_PATH}:{}: {key:?} is not a ternary form",
+                    no + 1
+                ));
+            }
             &mut counts[f][i]
         };
         if slot.replace(n).is_some() {
             return Err(format!("{BASELINE_PATH}:{}: {key} appears twice", no + 1));
         }
     }
-    let mut pinned: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut pinned: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for family in FAMILIES {
         let f = family.index();
         let lines: Vec<usize> = counts[f]
             .iter()
             .zip(FORMS)
-            .map(|(n, form)| {
-                n.ok_or_else(|| format!("{BASELINE_PATH}: no line for {}", family.key(form.id)))
+            .map(|(n, form)| match n {
+                Some(n) => Ok(*n),
+                None if !family.covers(form) => Ok(0),
+                None => Err(format!(
+                    "{BASELINE_PATH}: no line for {}",
+                    family.key(form.id)
+                )),
             })
             .collect::<Result<_, _>>()?;
         let total_key = family.key("total");
@@ -736,8 +873,12 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
         }
         pinned[f] = lines;
     }
-    let [pairs, keywords] = pinned;
-    Ok(Baseline { pairs, keywords })
+    let [pairs, keywords, slots] = pinned;
+    Ok(Baseline {
+        pairs,
+        keywords,
+        slots,
+    })
 }
 
 /// Apply the gate to one family: `by_form` holds its counts per form,
@@ -754,6 +895,9 @@ fn gate(
     let mut notices = Vec::new();
     let total = family.key("total");
     for ((form, counts), &pinned) in FORMS.iter().zip(by_form).zip(baseline) {
+        if !family.covers(form) {
+            continue;
+        }
         let id = family.key(form.id);
         if counts.failures() > 0 {
             failures.push(format!(
@@ -824,6 +968,50 @@ fn run_keyword_sweep() -> KwTally {
         }
     }
     tally
+}
+
+fn run_slot_sweep() -> SlotTally {
+    let mut tally = SlotTally::new();
+    for (i1, op1) in FORMS.iter().enumerate() {
+        if !Family::Slots.covers(op1) {
+            continue;
+        }
+        for (i2, op2) in FORMS.iter().enumerate() {
+            for variant in VARIANTS {
+                let sql = case_slot(op1, op2, variant);
+                let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
+                let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
+                let outcome = classify(&sql, &oracle, &pure);
+                tally.record(i1, i2, variant, &sql, oracle.is_ok(), &outcome);
+            }
+        }
+    }
+    tally
+}
+
+fn print_slot_tables(tally: &SlotTally) {
+    header("slot: form");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        if Family::Slots.covers(form) {
+            row(&Family::Slots.key(form.id), c);
+        }
+    }
+    row("slot:total", &sum_counts(&tally.by_form));
+    println!();
+    println!("per op2 shape and variant: cases, oracle accepts");
+    header("slot: op2 shape");
+    for (s, shape) in SHAPES.iter().enumerate() {
+        for (v, variant) in VARIANTS.iter().enumerate() {
+            let counts = &tally.by_shape[s][v];
+            let label = format!(
+                "{}/{variant:?} ok={}/{}",
+                shape.label(),
+                tally.oracle_ok_by_shape[s][v],
+                counts.total()
+            );
+            row(&label, counts);
+        }
+    }
 }
 
 fn print_keyword_tables(tally: &KwTally) {
@@ -1186,19 +1374,142 @@ fn every_keyword_after_every_form() {
     }
 }
 
-/// A baseline text with every line of both families set to 1.
+/// The slot cases compose as the module doc says.
+#[test]
+fn slot_cases_compose_as_documented() {
+    let by_id = |id: &str| {
+        FORMS
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("no form {id}"))
+    };
+    let cases = [
+        (
+            "between",
+            "plus",
+            "SELECT a BETWEEN b + c AND d",
+            "SELECT a BETWEEN (b + c) AND d",
+        ),
+        (
+            "between",
+            "not",
+            "SELECT a BETWEEN NOT b AND c",
+            "SELECT a BETWEEN (NOT b) AND c",
+        ),
+        (
+            "not-between",
+            "is-null",
+            "SELECT a NOT BETWEEN b IS NULL AND c",
+            "SELECT a NOT BETWEEN (b IS NULL) AND c",
+        ),
+        (
+            "between-symmetric",
+            "between",
+            "SELECT a BETWEEN SYMMETRIC b BETWEEN c AND d AND e",
+            "SELECT a BETWEEN SYMMETRIC (b BETWEEN c AND d) AND e",
+        ),
+        (
+            "between",
+            "in",
+            "SELECT a BETWEEN b IN (c, d) AND e",
+            "SELECT a BETWEEN (b IN (c, d)) AND e",
+        ),
+        (
+            "like-escape",
+            "and",
+            "SELECT a LIKE b AND c ESCAPE d",
+            "SELECT a LIKE (b AND c) ESCAPE d",
+        ),
+        (
+            "similar-escape",
+            "cast",
+            "SELECT a SIMILAR TO b ::int ESCAPE c",
+            "SELECT a SIMILAR TO (b ::int) ESCAPE c",
+        ),
+    ];
+    for (op1, op2, plain, paren) in cases {
+        let (f1, f2) = (by_id(op1), by_id(op2));
+        assert_eq!(
+            case_slot(f1, f2, Variant::Plain),
+            plain,
+            "{op1} {op2} plain"
+        );
+        assert_eq!(
+            case_slot(f1, f2, Variant::Paren),
+            paren,
+            "{op1} {op2} paren"
+        );
+    }
+    let ternary = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
+    assert_eq!(ternary, 6, "the ternary forms");
+}
+
+/// The slot family: every form inside every ternary form's slot, in both
+/// variants, gated by the `slot:` baseline lines.
+#[test]
+fn every_form_inside_every_ternary_slot() {
+    let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
+    let tally = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(s, run_slot_sweep)
+            .expect("start the sweep thread")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    });
+    print_slot_tables(&tally);
+
+    let ternary = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
+    let total = sum_counts(&tally.by_form);
+    assert_eq!(total.total(), ternary * PER_SLOT, "cases generated");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        let want = if Family::Slots.covers(form) {
+            PER_SLOT
+        } else {
+            0
+        };
+        assert_eq!(
+            c.total(),
+            want,
+            "slot:{}: one case per op2 and variant",
+            form.id
+        );
+    }
+
+    match gate(
+        Family::Slots,
+        &tally.by_form,
+        &tally.failures,
+        &baseline.slots,
+    ) {
+        Ok(notices) => {
+            for n in notices {
+                println!("{n}");
+            }
+        }
+        Err(failures) => panic!("ternary-slot gate failed:\n{}", failures.join("\n")),
+    }
+}
+
+/// The first form a family covers.
+fn first_covered(family: Family) -> &'static Form {
+    FORMS
+        .iter()
+        .find(|f| family.covers(f))
+        .unwrap_or_else(|| panic!("{family:?} covers no form"))
+}
+
+/// A baseline text with every line of every family set to 1.
 fn ones_baseline() -> String {
     FAMILIES
         .iter()
         .flat_map(|&family| {
-            FORMS
-                .iter()
+            let covered: Vec<&Form> = FORMS.iter().filter(|f| family.covers(f)).collect();
+            let total = format!("{} unsupported={}\n", family.key("total"), covered.len());
+            covered
+                .into_iter()
                 .map(move |f| format!("{} unsupported=1\n", family.key(f.id)))
-                .chain([format!(
-                    "{} unsupported={}\n",
-                    family.key("total"),
-                    FORMS.len()
-                )])
+                .chain([total])
         })
         .collect()
 }
@@ -1208,16 +1519,21 @@ fn ones_baseline() -> String {
 #[test]
 fn baseline_parser_is_strict() {
     let good = ones_baseline();
+    let slots: Vec<usize> = FORMS
+        .iter()
+        .map(|f| usize::from(Family::Slots.covers(f)))
+        .collect();
     assert_eq!(
         parse_baseline(&good),
         Ok(Baseline {
             pairs: vec![1; FORMS.len()],
             keywords: vec![1; FORMS.len()],
+            slots,
         })
     );
-    let n = FORMS.len();
     for family in FAMILIES {
-        let first = family.key(FORMS[0].id);
+        let n = FORMS.iter().filter(|f| family.covers(f)).count();
+        let first = family.key(first_covered(family).id);
         let total = family.key("total");
         let missing = good.replacen(&format!("{first} unsupported=1\n"), "", 1);
         assert!(
@@ -1253,6 +1569,12 @@ fn baseline_parser_is_strict() {
     }
     let garbage = good.replacen("unsupported=1", "unsupported=x", 1);
     assert!(parse_baseline(&garbage).is_err(), "a bad number fails");
+    // A `slot:` line for a form that is not ternary fails.
+    let not_ternary = format!("{good}slot:plus unsupported=0\n");
+    assert!(
+        parse_baseline(&not_ternary).is_err(),
+        "a slot line for a binary form fails"
+    );
 }
 
 /// The ratchet: a rise fails, a fall passes with a notice, equal is silent,
@@ -1271,25 +1593,39 @@ fn gate_is_a_ratchet() {
         true,
         &Outcome::Unsupported,
     );
-    for (family, by_form, failures) in [
-        (Family::Pairs, &pairs.by_op1, &pairs.failures),
-        (Family::Keywords, &keywords.by_form, &keywords.failures),
+    let between = FORMS
+        .iter()
+        .position(|f| f.id == "between")
+        .unwrap_or_else(|| panic!("no form between"));
+    let mut slots = SlotTally::new();
+    slots.record(
+        between,
+        0,
+        Variant::Plain,
+        "SELECT a BETWEEN b + c AND d",
+        true,
+        &Outcome::Unsupported,
+    );
+    for (family, at, by_form, failures) in [
+        (Family::Pairs, 0, &pairs.by_op1, &pairs.failures),
+        (Family::Keywords, 0, &keywords.by_form, &keywords.failures),
+        (Family::Slots, between, &slots.by_form, &slots.failures),
     ] {
         let mut lower = vec![0; FORMS.len()];
         assert!(
             gate(family, by_form, failures, &lower).is_err(),
             "{family:?}: a rise above the baseline fails"
         );
-        lower[0] = 1;
+        lower[at] = 1;
         assert_eq!(
             gate(family, by_form, failures, &lower),
             Ok(vec![]),
             "{family:?}: equal passes silently"
         );
-        lower[0] = 2;
+        lower[at] = 2;
         let notices = gate(family, by_form, failures, &lower).expect("a fall passes");
         assert_eq!(notices.len(), 1);
-        let line = format!("`{} unsupported=1`", family.key(FORMS[0].id));
+        let line = format!("`{} unsupported=1`", family.key(FORMS[at].id));
         assert!(
             notices[0].contains("lower corpus/operator-pairs-baseline.txt")
                 && notices[0].contains(&line),
@@ -1318,6 +1654,10 @@ fn gate_fails_on_every_failure_bucket() {
         .iter()
         .position(|f| f.id == "lt")
         .unwrap_or_else(|| panic!("no form lt"));
+    let between = FORMS
+        .iter()
+        .position(|f| f.id == "between")
+        .unwrap_or_else(|| panic!("no form between"));
     for outcome in [
         differs,
         open,
@@ -1343,6 +1683,21 @@ fn gate_fails_on_every_failure_bucket() {
             .expect_err("a keyword failure bucket must fail the gate");
         assert!(
             err.iter().any(|e| e.contains("kw:lt")),
+            "{outcome:?}: {err:?}"
+        );
+        let mut slot = SlotTally::new();
+        slot.record(
+            between,
+            lt,
+            Variant::Plain,
+            "SELECT a BETWEEN b < c AND d",
+            false,
+            &outcome,
+        );
+        let err = gate(Family::Slots, &slot.by_form, &slot.failures, &generous)
+            .expect_err("a slot failure bucket must fail the gate");
+        assert!(
+            err.iter().any(|e| e.contains("slot:between")),
             "{outcome:?}: {err:?}"
         );
     }

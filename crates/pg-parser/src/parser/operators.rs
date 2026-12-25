@@ -27,9 +27,13 @@
 //! JSON` is M2e, Unsupported.
 //! **(M2d-6):** the pattern operators `LIKE`, `ILIKE` and `SIMILAR TO`,
 //! each with `NOT_LA` (`a NOT LIKE b`) and with `ESCAPE`
-//! ([`Parser::pattern_step`], [`Parser::escape_step`]). Every other
-//! operator keyword (`BETWEEN`, `IN`, `a NOT IN (...)`, ...) is not built:
-//! it ends the expression where it stands (see [`Parser::end_operators`]).
+//! ([`Parser::pattern_step`], [`Parser::escape_step`]).
+//! **(M2d-7):** `a [NOT] BETWEEN [ASYMMETRIC | SYMMETRIC] b_expr AND
+//! a_expr` ([`Parser::between_step`]): the lower bound is gram.y's
+//! `b_expr`, the same loop with a smaller operator set
+//! ([`Operators::lower_bound`]). Every other operator keyword (`IN`,
+//! `a NOT IN (...)`, `COLLATE`, `AT`, ...) is not built: it ends the
+//! expression where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -39,7 +43,9 @@
 //! `SELECT a < b < c` at the second `<` and `SELECT a <= b > c` at the `>`.
 //! The rule is the row's, so every `%nonassoc` level gets it. A postfix
 //! form (`IS NULL`, `ISNULL`, ...) is built over the operand on top at
-//! once, with no stack entry. Only an
+//! once, with no stack entry. A BETWEEN waiting for its lower bound is a
+//! barrier on the stack, as a `(` is: nothing reduces past it until its
+//! `AND` ([`Parser::between_and`]). Only an
 //! operand recurses (parentheses, `CAST`, type modifiers, subscripts), each
 //! through [`Parser::enter`].
 //!
@@ -59,8 +65,8 @@ use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
-    CoercionForm, FuncCall, Node, NullTest, NullTestType, String as PgString, Token as PgToken,
-    XmlExpr, XmlExprOp, XmlOptionType,
+    CoercionForm, FuncCall, List, Node, NullTest, NullTestType, String as PgString,
+    Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
 };
 
 /// How the operators of one level group (`%left`, `%right`, `%nonassoc`).
@@ -242,18 +248,18 @@ fn test_keyword(token: &Token) -> Option<&'static str> {
 }
 
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
-/// as the left operand of a larger one, and is not built: `BETWEEN`,
-/// `IN_P`, `NOT_LA` before them (`NOT IN`, `NOT BETWEEN`), `qual_Op`'s
-/// `OPERATOR`, `AT TIME ZONE` / `AT LOCAL` and `COLLATE`; see
-/// [`Parser::end_operators`]. (`AND` and `OR` are built: [`bool_operator`];
-/// the IS forms: [`test_keyword`]; the pattern operators and `NOT_LA`
-/// before them: [`pattern_keyword`]; `ESCAPE`: [`Parser::escape_step`].)
+/// as the left operand of a larger one, and is not built: `IN_P`, `NOT_LA`
+/// before it (`NOT IN`), `qual_Op`'s `OPERATOR`, `AT TIME ZONE` /
+/// `AT LOCAL` and `COLLATE`; see [`Parser::end_operators`]. (`AND` and
+/// `OR` are built: [`bool_operator`]; the IS forms: [`test_keyword`]; the
+/// pattern operators and `NOT_LA` before them: [`pattern_keyword`];
+/// `ESCAPE`: [`Parser::escape_step`]; `BETWEEN` and `NOT_LA` before it:
+/// [`Parser::between_step`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
     };
     Some(match id {
-        PgToken::Between => "BETWEEN",
         PgToken::InP => "IN_P",
         PgToken::NotLa => "NOT_LA",
         PgToken::Operator => "OPERATOR",
@@ -321,6 +327,32 @@ impl Pattern {
     }
 }
 
+/// A BETWEEN waiting on the stack (M2d-7).
+#[derive(Clone, Copy, Debug)]
+struct Between {
+    /// After `NOT_LA`: `a NOT BETWEEN b AND c`.
+    negated: bool,
+    /// `BETWEEN SYMMETRIC`. (`ASYMMETRIC` is gram.y's `opt_asymmetric`:
+    /// plain BETWEEN.)
+    symmetric: bool,
+    /// Its lower bound is being read: no `AND` yet. While so it is a
+    /// barrier ([`Parser::reduce_before`]), and only a `b_expr` operator
+    /// may follow an operand ([`Operators::lower_bound`]).
+    lower: bool,
+}
+
+impl Between {
+    /// The `A_Expr` kind and name gram.y gives the rule.
+    fn expr(self) -> (AExprKind, &'static str) {
+        match (self.negated, self.symmetric) {
+            (false, false) => (AExprKind::AexprBetween, "BETWEEN"),
+            (true, false) => (AExprKind::AexprNotBetween, "NOT BETWEEN"),
+            (false, true) => (AExprKind::AexprBetweenSym, "BETWEEN SYMMETRIC"),
+            (true, true) => (AExprKind::AexprNotBetweenSym, "NOT BETWEEN SYMMETRIC"),
+        }
+    }
+}
+
 /// The `A_Expr` name of an operator.
 enum OpName<'a> {
     /// An operator token: `+`, `<>` (for `<>` and `!=`), `||`.
@@ -339,6 +371,8 @@ enum OpName<'a> {
     Distinct(AExprKind),
     /// `LIKE`, `ILIKE`, `SIMILAR TO`, with `NOT_LA` and `ESCAPE` (M2d-6).
     Pattern(Pattern),
+    /// `[NOT] BETWEEN [SYMMETRIC]` (M2d-7).
+    Between(Between),
 }
 
 /// A postfix IS form ([`Parser::read_is_form`]), with `IS NOT` folded into
@@ -405,6 +439,13 @@ struct Operators<'a> {
     recast: Option<Box<Node>>,
     /// The error that ends the parse, once one happened.
     error: Option<Error>,
+    /// A BETWEEN on the stack is reading its lower bound, gram.y's
+    /// `b_expr` ([`Between::lower`]): after an operand only an operator
+    /// token, `OPERATOR(...)`, `IS [NOT] DISTINCT FROM`, `IS [NOT]
+    /// DOCUMENT` or BETWEEN's `AND` may follow, and no prefix `NOT`. b_expr
+    /// has no BETWEEN, so at most one is reading its lower bound at a time;
+    /// a parenthesis is a new [`Parser::parse_expr`], an `a_expr` again.
+    lower_bound: bool,
 }
 
 /// gram.y's `doNegate` over the operand of a prefix minus at `location`:
@@ -543,7 +584,13 @@ impl<'a> Parser<'a> {
     /// thread's own use included): 369 `(` levels, so 710 bytes a level and
     /// about 178 KiB for 256, unchanged; 352 for `(a LIKE (a LIKE ...))`
     /// (745 bytes, 186 KiB for 256); 350 for the ESCAPE and SIMILAR TO
-    /// nestings, whose tree bound stops them at 128.
+    /// nestings, whose tree bound stops them at 128. M2d-7, the same way:
+    /// 369 `(` levels around `1` (367 around `a`), unchanged, so 710 bytes
+    /// a level; 354 for `(a BETWEEN (a BETWEEN ...) AND a)` and for
+    /// `(a BETWEEN a AND (a BETWEEN a AND ...))` (741 bytes, 185 KiB for
+    /// 256), whose tree bound stops them at 128. The lower bound is read on
+    /// this loop's own stack ([`Parser::between_step`]), so it adds no
+    /// frame.
     #[inline(never)]
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
         let mut ops = self.start_operators();
@@ -563,6 +610,7 @@ impl<'a> Parser<'a> {
             more: false,
             recast: None,
             error: None,
+            lower_bound: false,
         })
     }
 
@@ -613,6 +661,11 @@ impl<'a> Parser<'a> {
             self.enter(token)?;
             (OpName::Qualified(self.read_qual_op()?), "Op")
         } else if is_prefix_not(token) {
+            // b_expr has no NOT: `a BETWEEN NOT b AND c`, `a BETWEEN b = NOT
+            // c AND d`.
+            if ops.lower_bound {
+                return Err(self.syntax(Some(token)));
+            }
             self.enter(token)?;
             self.bump();
             let next = self.peek();
@@ -757,9 +810,24 @@ impl<'a> Parser<'a> {
     /// first: `a < b < ANY (c)` is rejected at the second `<`). (`ANY` and
     /// `SOME` start no `a_expr`: after a prefix operator they are the syntax
     /// error of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
+    ///
+    /// `BETWEEN` and `NOT_LA` before it are [`Parser::between_step`]'s
+    /// (M2d-7). In a BETWEEN's lower bound ([`Operators::lower_bound`]),
+    /// gram.y's `b_expr`, only an operator token, `OPERATOR(...)` and the
+    /// two IS forms b_expr has may follow an operand; `AND` ends the bound
+    /// ([`Parser::between_and`]); anything else, the end included, is the
+    /// oracle's syntax error at it (`a BETWEEN b LIKE c AND d` at LIKE,
+    /// `a BETWEEN b OR c AND d` at OR, `a BETWEEN b COLLATE "C" AND d` at
+    /// COLLATE, `a BETWEEN b` at the end; `a BETWEEN b operator AND c` at
+    /// the AND, since qual_Op takes the keyword). b_expr has no `subquery_Op`, so
+    /// `ANY` after an operator there is the operand's syntax error
+    /// (`a BETWEEN b = ANY (c) AND d` at ANY).
     fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
         let token = loop {
             let Some(token) = self.peek() else {
+                if ops.lower_bound {
+                    return Err(self.syntax(None));
+                }
                 return self.end_operators(ops, None);
             };
             let Some(symbol) = test_keyword(token) else {
@@ -775,12 +843,27 @@ impl<'a> Parser<'a> {
             (None, "OPERATOR")
         } else if let Some((name, symbol)) = binary_operator(self.sql, token) {
             (Some(OpName::Token(name)), symbol)
+        } else if ops.lower_bound {
+            if is_keyword(token, PgToken::And) {
+                return self.between_and(ops, token);
+            }
+            // `OPERATOR` with no `(` after it: b_expr's qual_Op shifts the
+            // keyword, so the error is at the token after it.
+            if is_keyword(token, PgToken::Operator) {
+                return Err(self.syntax(self.tokens.get(self.pos + 1)));
+            }
+            return Err(self.syntax(next));
         } else if let Some((name, symbol)) = bool_operator(token) {
             (Some(name), symbol)
         } else if let Some((kind, symbol)) = pattern_keyword(token) {
             return self.pattern_step(ops, token, kind, symbol, false);
+        } else if is_keyword(token, PgToken::Between) {
+            return self.between_step(ops, token, false);
         } else if is_keyword(token, PgToken::NotLa) {
             let after = self.tokens.get(self.pos + 1);
+            if after.is_some_and(|t| is_keyword(t, PgToken::Between)) {
+                return self.between_step(ops, token, true);
+            }
             match after.and_then(pattern_keyword) {
                 Some((kind, _)) => return self.pattern_step(ops, token, kind, "NOT_LA", true),
                 None => return self.end_operators(ops, next),
@@ -813,11 +896,13 @@ impl<'a> Parser<'a> {
             }
             None => OpName::Qualified(self.read_qual_op()?),
         };
-        if self.peek().is_some_and(|t| {
-            is_keyword(t, PgToken::Any)
-                || is_keyword(t, PgToken::Some)
-                || is_keyword(t, PgToken::All)
-        }) {
+        if !ops.lower_bound
+            && self.peek().is_some_and(|t| {
+                is_keyword(t, PgToken::Any)
+                    || is_keyword(t, PgToken::Some)
+                    || is_keyword(t, PgToken::All)
+            })
+        {
             return Err(self.unsupported(token, "an operator over ANY, SOME or ALL"));
         }
         ops.pending.push(Pending {
@@ -891,6 +976,111 @@ impl<'a> Parser<'a> {
             rank,
             offset: token.span.start,
         });
+        Ok(())
+    }
+
+    /// `BETWEEN` at `token` (the cursor) after an operand, or `NOT_LA`
+    /// before it (`negated`) (M2d-7): gram.y's `a_expr [NOT_LA] BETWEEN
+    /// [opt_asymmetric | SYMMETRIC] b_expr AND a_expr`, `%prec BETWEEN`
+    /// (or `NOT_LA`, the same row).
+    ///
+    /// The row is `%nonassoc BETWEEN IN_P LIKE ILIKE SIMILAR NOT_LA`,
+    /// above the comparisons and below `Op`: what binds tighter reduces
+    /// first (`a + b BETWEEN c AND d`), and a pending operator of this row
+    /// is the `%nonassoc` error at the token (the oracle rejects
+    /// `SELECT a BETWEEN b AND c BETWEEN d AND e` and `SELECT a LIKE b
+    /// BETWEEN c AND d` at the second operator). Then:
+    ///
+    /// - `BETWEEN` is a `BARE_LABEL` keyword: with nothing pending and the
+    ///   target ending right after it ([`Parser::label_follows`]), it is
+    ///   the target's label, as LIKE is (the oracle names the target
+    ///   `between` in `SELECT 1 between` and `SELECT a between, 2`, and
+    ///   rejects `SELECT a < b between` and `SELECT a NOT between` at the
+    ///   end). `NOT_LA` is no label;
+    /// - an `ASYMMETRIC` or `SYMMETRIC` after it is read (both are
+    ///   reserved, so neither is a bound: `a BETWEEN symmetric AND c` is
+    ///   rejected at AND, and a second one at itself);
+    /// - the operator waits for its lower bound, at this row, located at
+    ///   its first token (`@2`: the `NOT` of `a NOT BETWEEN b AND c`), as
+    ///   a barrier, and the loop reads a `b_expr`
+    ///   ([`Operators::lower_bound`]) until the AND.
+    ///
+    /// **No recursion.** The lower bound is read by this same loop on the
+    /// same stack, not by a nested [`Parser::parse_expr`]: it costs no
+    /// stack frame and no nesting level. A BETWEEN is two nodes high (the
+    /// `A_Expr` over a `List`) and opens no level: without parentheses one
+    /// can only nest in another's upper bound under a NOT (`a BETWEEN b AND
+    /// NOT c BETWEEN d AND e`), and the NOT opens one.
+    fn between_step(
+        &mut self,
+        ops: &mut Operators<'a>,
+        token: &Token,
+        negated: bool,
+    ) -> Result<()> {
+        let symbol = if negated { "NOT_LA" } else { "BETWEEN" };
+        let (rank, assoc) = precedence(symbol)
+            .ok_or_else(|| internal(token.span.start, "BETWEEN has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        if !negated && ops.pending.is_empty() && self.label_follows() {
+            return self.end_operators(ops, Some(token));
+        }
+        // `BETWEEN`, and the `NOT_LA` before it.
+        self.pos += 1 + usize::from(negated);
+        let symmetric = match self.peek() {
+            Some(t) if is_keyword(t, PgToken::Symmetric) => {
+                self.bump();
+                true
+            }
+            Some(t) if is_keyword(t, PgToken::Asymmetric) => {
+                self.bump();
+                false
+            }
+            _ => false,
+        };
+        ops.pending.push(Pending {
+            name: OpName::Between(Between {
+                negated,
+                symmetric,
+                lower: true,
+            }),
+            prefix: false,
+            rank,
+            offset: token.span.start,
+        });
+        ops.lower_bound = true;
+        Ok(())
+    }
+
+    /// `AND` at `token` (the cursor) after an operand in a BETWEEN's lower
+    /// bound (M2d-7): b_expr has no AND, so it is BETWEEN's, never a
+    /// `BoolExpr` (`a BETWEEN b AND c AND d` is an AND over the BETWEEN and
+    /// `d`; `a BETWEEN (b AND c) AND d` has the AND in parentheses, inside
+    /// the lower bound). The lower bound ends: every operator above the
+    /// BETWEEN reduces into it, and the BETWEEN waits at its row for its
+    /// upper bound, an `a_expr`, as any binary operator waits for its right
+    /// operand (so `a BETWEEN b AND c = d` is `(a BETWEEN b AND c) = d`,
+    /// `a BETWEEN b AND c + d` has `c + d` as the upper bound).
+    fn between_and(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<()> {
+        loop {
+            match ops.pending.last_mut() {
+                Some(Pending {
+                    name: OpName::Between(between),
+                    ..
+                }) if between.lower => {
+                    between.lower = false;
+                    break;
+                }
+                Some(_) => self.reduce(ops)?,
+                None => {
+                    return Err(internal(
+                        token.span.start,
+                        "the AND of a lower bound lost its BETWEEN",
+                    ))
+                }
+            }
+        }
+        ops.lower_bound = false;
+        self.bump();
         Ok(())
     }
 
@@ -992,6 +1182,9 @@ impl<'a> Parser<'a> {
             self.end_operators(ops, Some(token))?;
             return Ok(false);
         }
+        if ops.lower_bound {
+            self.b_expr_is_form(symbol)?;
+        }
         self.bump();
         let (test, negated) = match symbol {
             "ISNULL" => (Test::Null(NullTestType::IsNull), false),
@@ -1029,6 +1222,37 @@ impl<'a> Parser<'a> {
                 Ok(true)
             }
         }
+    }
+
+    /// In a BETWEEN's lower bound (M2d-7), the IS form at the cursor
+    /// (`symbol` is [`test_keyword`]'s) must be one gram.y's `b_expr` has:
+    /// `IS [NOT] DISTINCT FROM` or `IS [NOT] DOCUMENT`. Any other is the
+    /// oracle's syntax error at its first token that b_expr cannot take:
+    /// `ISNULL` and `NOTNULL` themselves, else the token after `IS [NOT]`
+    /// (`a BETWEEN b IS NULL AND c` at NULL, `b IS NOT NULL` at NULL,
+    /// `b IS NFC NORMALIZED` at NFC, `b IS JSON` at JSON, `b IS` at the
+    /// end, `b IS NOT AND c` at AND). [`Parser::read_is_form`] then reads a
+    /// form this lets through, with its own errors (`b IS DISTINCT c`).
+    fn b_expr_is_form(&self, symbol: &str) -> Result<()> {
+        let at = self.peek();
+        if symbol != "IS" {
+            return Err(self.syntax(at));
+        }
+        let mut next = self.pos + 1;
+        if self
+            .tokens
+            .get(next)
+            .is_some_and(|t| is_keyword(t, PgToken::Not))
+        {
+            next += 1;
+        }
+        let form = self.tokens.get(next);
+        if form
+            .is_some_and(|t| is_keyword(t, PgToken::Distinct) || is_keyword(t, PgToken::DocumentP))
+        {
+            return Ok(());
+        }
+        Err(self.syntax(form))
     }
 
     /// What follows `IS` (at `is`; the cursor is past it), up to the
@@ -1115,6 +1339,10 @@ impl<'a> Parser<'a> {
         token: &Token,
     ) -> Result<()> {
         while let Some(top) = ops.pending.last() {
+            // A BETWEEN reading its lower bound is a barrier, as a `(` is.
+            if matches!(top.name, OpName::Between(Between { lower: true, .. })) {
+                break;
+            }
             let reduce = match top.rank.cmp(&rank) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
@@ -1193,6 +1421,19 @@ impl<'a> Parser<'a> {
             ops.pending.pop();
             return self.reduce_pattern(ops, pattern, offset);
         }
+        if let Some(Pending {
+            name: OpName::Between(between),
+            offset,
+            ..
+        }) = ops.pending.last()
+        {
+            let (between, offset) = (*between, *offset);
+            if between.lower {
+                return Err(internal(offset, "a BETWEEN reduced before its AND"));
+            }
+            ops.pending.pop();
+            return self.reduce_between(ops, between, offset);
+        }
         let (Some(op), Some((mut right, right_height))) = (ops.pending.pop(), ops.operands.pop())
         else {
             return Err(internal(self.sql.len(), "an operator lost its operand"));
@@ -1218,10 +1459,10 @@ impl<'a> Parser<'a> {
             OpName::Token(name) => (AExprKind::AexprOp, vec![string(name.to_owned())]),
             OpName::Qualified(name) => (AExprKind::AexprOp, name.into_iter().map(string).collect()),
             OpName::Distinct(kind) => (kind, vec![string("=".to_owned())]),
-            OpName::Pattern(_) => {
+            OpName::Pattern(_) | OpName::Between(_) => {
                 return Err(internal(
                     op.offset,
-                    "a pattern operator reduced as a plain one",
+                    "a pattern operator or BETWEEN reduced as a plain one",
                 ))
             }
             OpName::And => {
@@ -1351,6 +1592,52 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// The BETWEEN `between` at byte `offset`, taken off the stack after its
+    /// AND, over its operands: the left one, the lower bound and the upper
+    /// bound on top. As gram.y builds it: `makeSimpleA_Expr(kind, name, $1,
+    /// (Node *) list_make2(lower, upper), @2)`.
+    ///
+    /// **Height.** The `List` is one node higher than its taller bound, and
+    /// the `A_Expr` one higher than it or the left operand. Past
+    /// `max_depth` is RecursionLimit at the operator.
+    fn reduce_between(
+        &mut self,
+        ops: &mut Operators<'a>,
+        between: Between,
+        offset: usize,
+    ) -> Result<()> {
+        let (Some((upper, upper_height)), Some((lower, lower_height)), Some((left, left_height))) =
+            (ops.operands.pop(), ops.operands.pop(), ops.operands.pop())
+        else {
+            return Err(internal(offset, "a BETWEEN lost its operand"));
+        };
+        let list_height = self.bounded_height(lower_height.max(upper_height) + 1, offset)?;
+        let height = self.bounded_height(left_height.max(list_height) + 1, offset)?;
+        let (kind, name) = between.expr();
+        let expr = AExpr {
+            kind: kind.into(),
+            name: vec![Node {
+                node: Some(node::Node::String(PgString {
+                    sval: name.to_owned(),
+                })),
+            }],
+            lexpr: Some(left),
+            rexpr: Some(Box::new(Node {
+                node: Some(node::Node::List(List {
+                    items: vec![*lower, *upper],
+                })),
+            })),
+            location: offset_i32(offset)?,
+        };
+        ops.operands.push((
+            Box::new(Node {
+                node: Some(node::Node::AExpr(Box::new(expr))),
+            }),
+            height,
+        ));
+        Ok(())
+    }
+
     /// `AND`, `OR` or `NOT` (`boolop`) at byte `offset` over `left` (none
     /// for NOT) and `right`, as gram.y's `makeAndExpr`, `makeOrExpr` and
     /// `makeNotExpr` build it: a `left` that is a `BoolExpr` of the same
@@ -1440,7 +1727,7 @@ mod tests {
     use crate::error::Error;
     use crate::protobuf::{
         a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, Boolean,
-        BooleanTest, CoercionForm, ColumnRef, Float, FuncCall, Integer, Node, NullTest,
+        BooleanTest, CoercionForm, ColumnRef, Float, FuncCall, Integer, List, Node, NullTest,
         NullTestType, ParamRef, String as PgString, TypeCast, TypeName, XmlExpr, XmlExprOp,
         XmlOptionType,
     };
@@ -2322,19 +2609,19 @@ mod tests {
     }
 
     /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
-    /// forms before `IN` and `BETWEEN` (`a NOT IN (...)`,
-    /// `a NOT BETWEEN ...`), `IN` and `BETWEEN` under AND or NOT (they bind
-    /// tighter, so they take their operand), and the label `and` before a
-    /// clause (M3). (M2d-6 built the LIKE forms these pinned first.)
+    /// form before `IN` (`a NOT IN (...)`), `IN` under AND or NOT (it binds
+    /// tighter, so it takes their operand), and the label `and` before a
+    /// clause (M3). (M2d-6 built the LIKE forms these pinned first, M2d-7
+    /// the BETWEEN forms.)
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
             ("SELECT a not in (b)", 9),
-            ("SELECT a NOT BETWEEN b AND c", 9),
+            ("SELECT a NOT IN (b, c)", 9),
             ("SELECT NOT a NOT IN (b)", 13),
-            ("SELECT a AND b NOT BETWEEN c AND d", 15),
+            ("SELECT a AND b NOT IN (c)", 15),
             ("SELECT a AND b IN (c)", 15),
-            ("SELECT NOT a BETWEEN b AND c", 13),
+            ("SELECT NOT a IN (b)", 13),
             ("SELECT a and from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -3149,7 +3436,7 @@ mod tests {
     /// What M2d-6 does not build stays Unsupported, at the same token as
     /// before it: `LIKE`, `ILIKE` and `NOT LIKE` over `ANY`, `SOME` or `ALL`
     /// (`subquery_Op`, M2d-8) at the operator, `NOT_LA` before `IN` (M2d-8)
-    /// or `BETWEEN` (M2d-7) at the `NOT`, and a label before a clause (M3).
+    /// at the `NOT`, and a label before a clause (M3).
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
@@ -3160,9 +3447,835 @@ mod tests {
             ("SELECT a < b LIKE ANY (c)", 13),
             ("SELECT 1 like any", 9),
             ("SELECT a NOT IN (b)", 9),
-            ("SELECT a NOT BETWEEN b AND c", 9),
+            ("SELECT a NOT IN (b, c)", 9),
             ("SELECT a LIKE b AND c NOT IN (d)", 22),
             ("SELECT a like from t", 9),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
+    /// `makeSimpleA_Expr(kind, name, $1, list_make2(lower, upper), @2)`:
+    /// gram.y's four BETWEEN rules, the bounds in a `List`.
+    fn between_expr(
+        kind: AExprKind,
+        name: &str,
+        lexpr: Node,
+        bounds: [Node; 2],
+        location: i32,
+    ) -> Node {
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: kind.into(),
+            name: vec![wrap(node::Node::String(PgString {
+                sval: name.to_owned(),
+            }))],
+            lexpr: Some(Box::new(lexpr)),
+            rexpr: Some(Box::new(wrap(node::Node::List(List {
+                items: bounds.into(),
+            })))),
+            location,
+        })))
+    }
+
+    fn btw(lexpr: Node, lower: Node, upper: Node, location: i32) -> Node {
+        between_expr(
+            AExprKind::AexprBetween,
+            "BETWEEN",
+            lexpr,
+            [lower, upper],
+            location,
+        )
+    }
+
+    fn not_btw(lexpr: Node, lower: Node, upper: Node, location: i32) -> Node {
+        between_expr(
+            AExprKind::AexprNotBetween,
+            "NOT BETWEEN",
+            lexpr,
+            [lower, upper],
+            location,
+        )
+    }
+
+    /// M2d-7: gram.y's `a_expr [NOT_LA] BETWEEN [opt_asymmetric | SYMMETRIC]
+    /// b_expr AND a_expr`, at `BETWEEN` (or the `NOT`), its bounds in a
+    /// `List`. `ASYMMETRIC` is plain BETWEEN. The lower bound is a `b_expr`
+    /// (math, comparisons, `Op`, `OPERATOR(...)`, prefix `+ - Op`, `::`,
+    /// `IS [NOT] DISTINCT FROM`, `IS [NOT] DOCUMENT`), and the first `AND`
+    /// after it is BETWEEN's; the upper bound is an `a_expr` at BETWEEN's
+    /// `%nonassoc` row. Each tree is the one the oracle dumps (pg_query
+    /// 6.1.1).
+    #[test]
+    fn between_trees_match_the_oracle_dump() {
+        let c = |name: &str, at: i32| col(name, at);
+        let distinct_of = |l: Node, r: Node, at: i32| distinct(AExprKind::AexprDistinct, l, r, at);
+        for (sql, want) in [
+            // The six forms.
+            (
+                "SELECT a BETWEEN b AND c",
+                btw(c("a", 7), c("b", 17), c("c", 23), 9),
+            ),
+            (
+                "SELECT a NOT BETWEEN b AND c",
+                not_btw(c("a", 7), c("b", 21), c("c", 27), 9),
+            ),
+            (
+                "SELECT a BETWEEN SYMMETRIC b AND c",
+                between_expr(
+                    AExprKind::AexprBetweenSym,
+                    "BETWEEN SYMMETRIC",
+                    c("a", 7),
+                    [c("b", 27), c("c", 33)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a NOT BETWEEN SYMMETRIC b AND c",
+                between_expr(
+                    AExprKind::AexprNotBetweenSym,
+                    "NOT BETWEEN SYMMETRIC",
+                    c("a", 7),
+                    [c("b", 31), c("c", 37)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN ASYMMETRIC b AND c",
+                btw(c("a", 7), c("b", 28), c("c", 34), 9),
+            ),
+            (
+                "SELECT a NOT BETWEEN ASYMMETRIC b AND c",
+                not_btw(c("a", 7), c("b", 32), c("c", 38), 9),
+            ),
+            // The AND after the upper bound is a BoolExpr over the BETWEEN;
+            // an AND in parentheses is in the lower bound.
+            (
+                "SELECT a BETWEEN b AND c AND d",
+                and(
+                    vec![btw(c("a", 7), c("b", 17), c("c", 23), 9), c("d", 29)],
+                    25,
+                ),
+            ),
+            (
+                "SELECT a NOT BETWEEN SYMMETRIC b AND c AND d",
+                and(
+                    vec![
+                        between_expr(
+                            AExprKind::AexprNotBetweenSym,
+                            "NOT BETWEEN SYMMETRIC",
+                            c("a", 7),
+                            [c("b", 31), c("c", 37)],
+                            9,
+                        ),
+                        c("d", 43),
+                    ],
+                    39,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN (b AND c) AND d",
+                btw(
+                    c("a", 7),
+                    and(vec![c("b", 18), c("c", 24)], 20),
+                    c("d", 31),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c AND d AND e",
+                and(
+                    vec![
+                        btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                        c("d", 29),
+                        c("e", 35),
+                    ],
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c AND d BETWEEN e AND f",
+                and(
+                    vec![
+                        btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                        btw(c("d", 29), c("e", 39), c("f", 45), 31),
+                    ],
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND (c AND d)",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    and(vec![c("c", 24), c("d", 30)], 26),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c OR d",
+                or(
+                    vec![btw(c("a", 7), c("b", 17), c("c", 23), 9), c("d", 28)],
+                    25,
+                ),
+            ),
+            // The lower bound: every b_expr operator.
+            (
+                "SELECT a BETWEEN b + c AND d",
+                btw(
+                    c("a", 7),
+                    bin("+", c("b", 17), c("c", 21), 19),
+                    c("d", 27),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b || c AND d",
+                btw(
+                    c("a", 7),
+                    bin("||", c("b", 17), c("c", 22), 19),
+                    c("d", 28),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b ~ ~ c AND d",
+                btw(
+                    c("a", 7),
+                    bin("~", c("b", 17), op("~", None, c("c", 23), 21), 19),
+                    c("d", 29),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b OPERATOR(pg_catalog.+) c AND d",
+                btw(
+                    c("a", 7),
+                    qop(&["pg_catalog", "+"], Some(c("b", 17)), c("c", 42), 19),
+                    c("d", 48),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN - b AND c",
+                btw(c("a", 7), op("-", None, c("b", 19), 17), c("c", 25), 9),
+            ),
+            (
+                "SELECT a BETWEEN - - b AND c",
+                btw(
+                    c("a", 7),
+                    op("-", None, op("-", None, c("b", 21), 19), 17),
+                    c("c", 27),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN - 1 AND 2",
+                btw(c("a", 7), int(-1, 17), int(2, 25), 9),
+            ),
+            (
+                "SELECT a BETWEEN ~ b AND c",
+                btw(c("a", 7), op("~", None, c("b", 19), 17), c("c", 25), 9),
+            ),
+            (
+                "SELECT a BETWEEN OPERATOR(pg_catalog.-) b AND c",
+                btw(
+                    c("a", 7),
+                    qop(&["pg_catalog", "-"], None, c("b", 40), 17),
+                    c("c", 46),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b::int AND c",
+                btw(c("a", 7), int4_cast(c("b", 17), 20, 18), c("c", 28), 9),
+            ),
+            (
+                "SELECT a BETWEEN b < c AND d",
+                btw(
+                    c("a", 7),
+                    bin("<", c("b", 17), c("c", 21), 19),
+                    c("d", 27),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b = c AND d",
+                btw(
+                    c("a", 7),
+                    bin("=", c("b", 17), c("c", 21), 19),
+                    c("d", 27),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b ^ c * d + e < f AND g",
+                btw(
+                    c("a", 7),
+                    bin(
+                        "<",
+                        bin(
+                            "+",
+                            bin("*", bin("^", c("b", 17), c("c", 21), 19), c("d", 25), 23),
+                            c("e", 29),
+                            27,
+                        ),
+                        c("f", 33),
+                        31,
+                    ),
+                    c("g", 39),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DISTINCT FROM c AND d",
+                btw(
+                    c("a", 7),
+                    distinct_of(c("b", 17), c("c", 36), 19),
+                    c("d", 42),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS NOT DISTINCT FROM c AND d",
+                btw(
+                    c("a", 7),
+                    distinct(AExprKind::AexprNotDistinct, c("b", 17), c("c", 40), 19),
+                    c("d", 46),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b < c IS DISTINCT FROM d AND e",
+                btw(
+                    c("a", 7),
+                    distinct_of(bin("<", c("b", 17), c("c", 21), 19), c("d", 40), 23),
+                    c("e", 46),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DISTINCT FROM c < d AND e",
+                btw(
+                    c("a", 7),
+                    distinct_of(c("b", 17), bin("<", c("c", 36), c("d", 40), 38), 19),
+                    c("e", 46),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DISTINCT FROM c AND d AND e",
+                and(
+                    vec![
+                        btw(
+                            c("a", 7),
+                            distinct_of(c("b", 17), c("c", 36), 19),
+                            c("d", 42),
+                            9,
+                        ),
+                        c("e", 48),
+                    ],
+                    44,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DOCUMENT AND d",
+                btw(c("a", 7), is_document(c("b", 17), 19), c("d", 35), 9),
+            ),
+            (
+                "SELECT a BETWEEN b IS NOT DOCUMENT AND d",
+                btw(
+                    c("a", 7),
+                    not(is_document(c("b", 17), 19), 19),
+                    c("d", 39),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DOCUMENT IS DOCUMENT AND c",
+                btw(
+                    c("a", 7),
+                    is_document(is_document(c("b", 17), 19), 31),
+                    c("c", 47),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b IS DOCUMENT::int AND d",
+                btw(
+                    c("a", 7),
+                    int4_cast(is_document(c("b", 17), 19), 32, 30),
+                    c("d", 40),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN (b) AND c",
+                btw(c("a", 7), c("b", 18), c("c", 25), 9),
+            ),
+            (
+                "SELECT a BETWEEN (b BETWEEN c AND d) AND e",
+                btw(
+                    c("a", 7),
+                    btw(c("b", 18), c("c", 28), c("d", 34), 20),
+                    c("e", 41),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN 'x' AND $1",
+                btw(
+                    c("a", 7),
+                    sval("x", 17),
+                    wrap(node::Node::ParamRef(ParamRef {
+                        number: 1,
+                        location: 25,
+                    })),
+                    9,
+                ),
+            ),
+            // `between` is a col_name keyword, so a column name.
+            (
+                "SELECT between BETWEEN between AND between",
+                btw(c("between", 7), c("between", 23), c("between", 35), 15),
+            ),
+            // The upper bound: an a_expr at BETWEEN's row. What binds
+            // tighter (`+`, `^`, `::`, prefix `-`) is in it; what binds less
+            // tightly (`=`, IS, ISNULL, IS DISTINCT FROM, OR) is over it; a
+            // NOT starts it and takes what binds tighter than NOT, a nested
+            // BETWEEN too.
+            (
+                "SELECT a BETWEEN b AND c + d",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    bin("+", c("c", 23), c("d", 27), 25),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c ^ d",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    bin("^", c("c", 23), c("d", 27), 25),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND - c",
+                btw(c("a", 7), c("b", 17), op("-", None, c("c", 25), 23), 9),
+            ),
+            (
+                "SELECT a BETWEEN b AND c::int",
+                btw(c("a", 7), c("b", 17), int4_cast(c("c", 23), 26, 24), 9),
+            ),
+            (
+                "SELECT a BETWEEN b AND c = d",
+                bin(
+                    "=",
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    c("d", 27),
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS NULL",
+                null_test(
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    NullTestType::IsNull,
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS NOT NULL",
+                null_test(
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    NullTestType::IsNotNull,
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c ISNULL",
+                null_test(
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    NullTestType::IsNull,
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS NOT DOCUMENT",
+                not(
+                    is_document(btw(c("a", 7), c("b", 17), c("c", 23), 9), 25),
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS DISTINCT FROM d",
+                distinct_of(btw(c("a", 7), c("b", 17), c("c", 23), 9), c("d", 42), 25),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c",
+                btw(c("a", 7), c("b", 17), not(c("c", 27), 23), 9),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c = d",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    not(bin("=", c("c", 27), c("d", 31), 29), 23),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c IS NULL",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    not(null_test(c("c", 27), NullTestType::IsNull, 29), 23),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c AND d",
+                and(
+                    vec![
+                        btw(c("a", 7), c("b", 17), not(c("c", 27), 23), 9),
+                        c("d", 33),
+                    ],
+                    29,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c BETWEEN d AND e",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    not(btw(c("c", 27), c("d", 37), c("e", 43), 29), 23),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND NOT c NOT BETWEEN d AND e",
+                btw(
+                    c("a", 7),
+                    c("b", 17),
+                    not(not_btw(c("c", 27), c("d", 41), c("e", 47), 29), 23),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c = d BETWEEN e AND f",
+                bin(
+                    "=",
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    btw(c("d", 27), c("e", 37), c("f", 43), 29),
+                    25,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS NULL BETWEEN d AND e",
+                btw(
+                    null_test(
+                        btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                        NullTestType::IsNull,
+                        25,
+                    ),
+                    c("d", 41),
+                    c("e", 47),
+                    33,
+                ),
+            ),
+            (
+                "SELECT a BETWEEN b AND c IS DISTINCT FROM d BETWEEN e AND f",
+                distinct_of(
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    btw(c("d", 42), c("e", 52), c("f", 58), 44),
+                    25,
+                ),
+            ),
+            // BETWEEN as the right operand: it binds tighter than the
+            // comparisons, IS, NOT, AND and OR, less tightly than `+` and
+            // the postfix forms.
+            (
+                "SELECT a < b BETWEEN c AND d",
+                bin(
+                    "<",
+                    c("a", 7),
+                    btw(c("b", 11), c("c", 21), c("d", 27), 13),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a = b BETWEEN c AND d",
+                bin(
+                    "=",
+                    c("a", 7),
+                    btw(c("b", 11), c("c", 21), c("d", 27), 13),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a < b NOT BETWEEN c AND d",
+                bin(
+                    "<",
+                    c("a", 7),
+                    not_btw(c("b", 11), c("c", 25), c("d", 31), 13),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a + b BETWEEN c AND d",
+                btw(
+                    bin("+", c("a", 7), c("b", 11), 9),
+                    c("c", 21),
+                    c("d", 27),
+                    13,
+                ),
+            ),
+            (
+                "SELECT -a BETWEEN -b AND -c",
+                btw(
+                    op("-", None, c("a", 8), 7),
+                    op("-", None, c("b", 19), 18),
+                    op("-", None, c("c", 26), 25),
+                    10,
+                ),
+            ),
+            (
+                "SELECT a IS NULL BETWEEN c AND d",
+                btw(
+                    null_test(c("a", 7), NullTestType::IsNull, 9),
+                    c("c", 25),
+                    c("d", 31),
+                    17,
+                ),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM b BETWEEN c AND d",
+                distinct_of(c("a", 7), btw(c("b", 26), c("c", 36), c("d", 42), 28), 9),
+            ),
+            (
+                "SELECT NOT a BETWEEN b AND c",
+                not(btw(c("a", 11), c("b", 21), c("c", 27), 13), 7),
+            ),
+            (
+                "SELECT NOT a NOT BETWEEN b AND c",
+                not(not_btw(c("a", 11), c("b", 25), c("c", 31), 13), 7),
+            ),
+            (
+                "SELECT a AND b BETWEEN c AND d",
+                and(
+                    vec![c("a", 7), btw(c("b", 13), c("c", 23), c("d", 29), 15)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a OR b BETWEEN c AND d",
+                or(
+                    vec![c("a", 7), btw(c("b", 12), c("c", 22), c("d", 28), 14)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT (a AND b) BETWEEN c AND d",
+                btw(
+                    and(vec![c("a", 8), c("b", 14)], 10),
+                    c("c", 25),
+                    c("d", 31),
+                    17,
+                ),
+            ),
+            // In a LIKE's pattern: ESCAPE finds the LIKE below the NOT.
+            (
+                "SELECT a LIKE NOT b BETWEEN c AND d ESCAPE e",
+                like(
+                    c("a", 7),
+                    like_escape(
+                        not(btw(c("b", 18), c("c", 28), c("d", 34), 20), 14),
+                        c("e", 43),
+                        9,
+                    ),
+                    9,
+                ),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// `BETWEEN`, `SYMMETRIC` and `ASYMMETRIC` are `BARE_LABEL` keywords:
+    /// with nothing pending and the target ending right after it, BETWEEN
+    /// is the label, as LIKE is. After a whole BETWEEN, `AND`, `OR`, `IS`,
+    /// `NOT`, `ESCAPE` and `SYMMETRIC` are the label too (the oracle).
+    #[test]
+    fn between_keywords_after_a_whole_target_are_its_label() {
+        let whole = btw(col("a", 7), col("b", 17), col("c", 23), 9);
+        for (sql, name, want) in [
+            ("SELECT 1 between", "between", int(1, 7)),
+            ("SELECT a between, 2", "between", col("a", 7)),
+            ("SELECT 1 symmetric", "symmetric", int(1, 7)),
+            ("SELECT 1 asymmetric", "asymmetric", int(1, 7)),
+            ("SELECT a BETWEEN b AND c AND", "and", whole.clone()),
+            ("SELECT a BETWEEN b and c and", "and", whole.clone()),
+            ("SELECT a BETWEEN b AND c AND, 1", "and", whole.clone()),
+            ("SELECT a BETWEEN b AND c or", "or", whole.clone()),
+            ("SELECT a BETWEEN b AND c is", "is", whole.clone()),
+            ("SELECT a BETWEEN b AND c not", "not", whole.clone()),
+            ("SELECT a BETWEEN b AND c escape", "escape", whole.clone()),
+            (
+                "SELECT a BETWEEN b AND c symmetric",
+                "symmetric",
+                whole.clone(),
+            ),
+            ("SELECT a BETWEEN b AND c AS x", "x", whole.clone()),
+            ("SELECT a BETWEEN b AND c x", "x", whole.clone()),
+            (
+                "SELECT a BETWEEN b AND c AND d AND",
+                "and",
+                and(vec![whole.clone(), col("d", 29)], 25),
+            ),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// The lower bound is gram.y's `b_expr`: no `AND` (the first one is
+    /// BETWEEN's), `OR`, `NOT`, `IS [NOT] NULL / TRUE / FALSE / UNKNOWN /
+    /// NORMALIZED / JSON`, `ISNULL`, `NOTNULL`, LIKE family, `ESCAPE`,
+    /// `BETWEEN`, `IN`, `NOT_LA`, `COLLATE`, `AT` or `subquery_Op`
+    /// (`= ANY`). The oracle rejects each one at the byte named; a
+    /// parenthesis is an `a_expr` again (see the trees). Then each
+    /// malformed BETWEEN.
+    #[test]
+    fn the_lower_bound_is_a_b_expr() {
+        for (sql, offset) in [
+            ("SELECT a BETWEEN NOT b AND c", 17),
+            ("SELECT a BETWEEN NOT", 17),
+            ("SELECT a BETWEEN b = NOT c AND d", 21),
+            ("SELECT a BETWEEN b IS DISTINCT FROM NOT c AND d", 36),
+            ("SELECT a BETWEEN b OR c AND d", 19),
+            ("SELECT a BETWEEN b IS NULL AND c", 22),
+            ("SELECT a BETWEEN b IS NOT NULL AND c", 26),
+            ("SELECT a BETWEEN b IS TRUE AND c", 22),
+            ("SELECT a BETWEEN b IS NORMALIZED AND c", 22),
+            ("SELECT a BETWEEN b IS NFC NORMALIZED AND c", 22),
+            ("SELECT a BETWEEN b IS JSON AND c", 22),
+            ("SELECT a BETWEEN b IS NOT JSON AND c", 26),
+            ("SELECT a BETWEEN b IS DOCUMENT IS NULL AND c", 34),
+            ("SELECT a BETWEEN b IS NOT AND c", 26),
+            ("SELECT a BETWEEN b IS AND c", 22),
+            ("SELECT a BETWEEN b IS", 21),
+            ("SELECT a BETWEEN b IS NULL", 22),
+            ("SELECT a BETWEEN b IS NOT DISTINCT c AND d", 35),
+            ("SELECT a BETWEEN b ISNULL AND c", 19),
+            ("SELECT a BETWEEN b ISNULL", 19),
+            ("SELECT a BETWEEN b NOTNULL AND c", 19),
+            ("SELECT a BETWEEN b LIKE c AND d", 19),
+            ("SELECT a BETWEEN b ILIKE c AND d", 19),
+            ("SELECT a BETWEEN b SIMILAR TO c AND d", 19),
+            ("SELECT a BETWEEN b NOT LIKE c AND d", 19),
+            ("SELECT a BETWEEN b ESCAPE c AND d", 19),
+            ("SELECT a BETWEEN b BETWEEN c AND d AND e", 19),
+            ("SELECT a BETWEEN b NOT BETWEEN c AND d AND e", 19),
+            ("SELECT a BETWEEN b IN (c) AND d", 19),
+            ("SELECT a BETWEEN b NOT IN (c) AND d", 19),
+            ("SELECT a BETWEEN b COLLATE \"C\" AND d", 19),
+            ("SELECT a BETWEEN b AT TIME ZONE c AND d", 19),
+            ("SELECT a BETWEEN b AT LOCAL AND d", 19),
+            ("SELECT a BETWEEN b = ANY (c) AND d", 21),
+            ("SELECT a BETWEEN b = SOME (c) AND d", 21),
+            (
+                "SELECT a BETWEEN b OPERATOR(pg_catalog.=) ANY (c) AND d",
+                42,
+            ),
+            ("SELECT a BETWEEN b operator AND c", 28),
+            ("SELECT a BETWEEN b operator", 27),
+            ("SELECT a BETWEEN b operator + c AND d", 28),
+            ("SELECT a BETWEEN b OPERATOR() AND d", 28),
+            ("SELECT a BETWEEN b < c < d AND e", 23),
+            (
+                "SELECT a BETWEEN b IS DISTINCT FROM c IS DISTINCT FROM d AND e",
+                38,
+            ),
+            ("SELECT a BETWEEN b ~ AND c", 21),
+            ("SELECT a BETWEEN b + AND c", 21),
+            ("SELECT a BETWEEN b, c", 18),
+            ("SELECT a BETWEEN b c AND d", 19),
+            ("SELECT a BETWEEN b symmetric AND c", 19),
+            ("SELECT a BETWEEN b NOT", 19),
+            ("SELECT a BETWEEN b", 18),
+            ("SELECT (a BETWEEN b)", 19),
+            ("SELECT a[b BETWEEN c]", 20),
+            ("SELECT a BETWEEN AND c", 17),
+            ("SELECT a BETWEEN SYMMETRIC", 26),
+            ("SELECT a BETWEEN SYMMETRIC SYMMETRIC b AND c", 27),
+            ("SELECT a BETWEEN ASYMMETRIC SYMMETRIC b AND c", 28),
+            ("SELECT a BETWEEN SYMMETRIC ASYMMETRIC b AND c", 27),
+            ("SELECT a BETWEEN symmetric AND c", 27),
+            ("SELECT a BETWEEN asymmetric AND c", 28),
+            ("SELECT a NOT between", 20),
+            ("SELECT a not between, 1", 20),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// BETWEEN is `%nonassoc` with `IN`, the LIKE family and `NOT_LA`, so
+    /// one of them right after a whole BETWEEN (or a pattern) is the
+    /// oracle's error at it; the upper bound must be there; a pending
+    /// comparison is `%nonassoc` with the one after the BETWEEN.
+    #[test]
+    fn invalid_between_uses_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT a BETWEEN b AND", 22),
+            ("SELECT a NOT BETWEEN b AND", 26),
+            ("SELECT a BETWEEN b AND c AND AND", 29),
+            ("SELECT a BETWEEN b AND c BETWEEN d AND e", 25),
+            ("SELECT a BETWEEN b AND c between", 25),
+            ("SELECT a BETWEEN b AND c between, 1", 25),
+            ("SELECT a BETWEEN b AND c between AND d", 25),
+            ("SELECT a NOT BETWEEN b AND c between", 29),
+            ("SELECT a BETWEEN b AND c NOT BETWEEN d AND e", 25),
+            ("SELECT a NOT BETWEEN b AND c NOT BETWEEN d AND e", 29),
+            ("SELECT a BETWEEN b AND c LIKE d", 25),
+            ("SELECT a BETWEEN b AND c LIKE", 25),
+            ("SELECT a BETWEEN b AND c like, 1", 25),
+            ("SELECT a BETWEEN b AND c LIKE d ESCAPE e", 25),
+            ("SELECT a BETWEEN b AND c in", 25),
+            ("SELECT a BETWEEN b AND c IN (d)", 25),
+            ("SELECT a BETWEEN b AND c ESCAPE d", 32),
+            ("SELECT a = b NOT BETWEEN SYMMETRIC c AND d = e", 43),
+            ("SELECT a LIKE b BETWEEN c AND d", 16),
+            ("SELECT a LIKE b ESCAPE c BETWEEN d AND e", 25),
+            ("SELECT a LIKE b BETWEEN c AND d ESCAPE e", 16),
+            ("SELECT a < b between", 20),
+            ("SELECT a < b between c", 22),
+            ("SELECT a < b between c and", 26),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// What M2d-7 does not build stays Unsupported: `COLLATE` and
+    /// `AT TIME ZONE` on the upper bound (they bind tighter, so they take
+    /// it), an operator over `ANY` after a whole BETWEEN (M2d-8), a label
+    /// before a clause (M3) and a function call in a bound (M2e). `ALL`
+    /// after an operator in the lower bound is the oracle's syntax error,
+    /// as `SOME` and `ANY` are, but an operand that starts with `ALL` is
+    /// Unsupported (parser/expr.rs: `ALL` is not in `NEVER_STARTS`), so it
+    /// stays Unsupported here too.
+    #[test]
+    fn unbuilt_between_neighbors_stay_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a BETWEEN b AND c COLLATE \"C\"", 25),
+            ("SELECT a BETWEEN b AND c collate", 25),
+            ("SELECT a BETWEEN b AND c AT TIME ZONE d", 25),
+            ("SELECT a BETWEEN b AND c = ANY (d)", 25),
+            ("SELECT a between from t", 9),
+            ("SELECT a BETWEEN b(1) AND c", 18),
+            ("SELECT a BETWEEN b = ALL (c) AND d", 21),
+            ("SELECT a BETWEEN b = all AND c", 21),
         ] {
             unsupported_at(sql, offset);
         }
@@ -3301,8 +4414,9 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`IN`, `BETWEEN`, ...; M2d-6 built `LIKE`,
-    ///   `ILIKE` and `SIMILAR TO`, which these pinned first);
+    /// - the other operators (`IN`, `AT TIME ZONE`, ...; M2d-6 built
+    ///   `LIKE`, `ILIKE` and `SIMILAR TO`, M2d-7 `BETWEEN`, which these
+    ///   pinned first);
     /// - `MathOp sub_type` (`1 + ANY (...)`, `SOME`, `ALL`): the oracle
     ///   accepts it, so never the syntax error `ANY` is at an expression
     ///   start;
@@ -3314,15 +4428,15 @@ mod tests {
     /// - (M2d-2) an operator keyword that binds tighter than a pending
     ///   operator: it takes that operator's right operand, so it is never
     ///   a label (the oracle rejects `SELECT a < b operator`, `a < b in`,
-    ///   `a < b between`, `~ a at`, `~ a collate` at the end).
+    ///   `~ a at`, `~ a collate` at the end).
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b between c and d", 13),
-            ("SELECT a < b not between c and d", 13),
+            ("SELECT a < b in (c, d)", 13),
+            ("SELECT a < b not in (c, d)", 13),
             ("SELECT a < b in (c)", 13),
             ("SELECT a < b in", 13),
-            ("SELECT a < b between", 13),
+            ("SELECT a < b at time zone c", 13),
             ("SELECT a < b operator", 13),
             ("SELECT a < b at", 13),
             ("SELECT ~ a at", 11),
@@ -3470,6 +4584,26 @@ mod tests {
         // the A_Expr three.
         assert_eq!(limit("SELECT a LIKE b || c ESCAPE d", 2), Some(9));
         assert_eq!(limit("SELECT a LIKE b || c ESCAPE d", 3), None);
+        // M2d-7: a BETWEEN is two nodes (the A_Expr over the List of its
+        // bounds), at BETWEEN (or its NOT), and opens no level. The List is
+        // one higher than its taller bound, the A_Expr one higher than the
+        // List or the left operand.
+        assert_eq!(limit("SELECT a BETWEEN b AND c", 1), Some(9));
+        assert_eq!(limit("SELECT a BETWEEN b AND c", 2), None);
+        assert_eq!(limit("SELECT a NOT BETWEEN b AND c", 1), Some(9));
+        assert_eq!(limit("SELECT a BETWEEN b + c AND d", 2), Some(9));
+        assert_eq!(limit("SELECT a BETWEEN b + c AND d", 3), None);
+        assert_eq!(limit("SELECT a BETWEEN b AND c + d", 2), Some(9));
+        assert_eq!(limit("SELECT a BETWEEN b AND c + d", 3), None);
+        assert_eq!(limit("SELECT a + b BETWEEN c AND d", 1), Some(13));
+        assert_eq!(limit("SELECT a + b BETWEEN c AND d", 2), None);
+        assert_eq!(limit("SELECT a BETWEEN b AND c AND d", 2), Some(25));
+        assert_eq!(limit("SELECT a BETWEEN b AND c AND d", 3), None);
+        // `a BETWEEN b AND NOT (c BETWEEN d AND e)`: the inner one is two,
+        // the NOT three, the List four, the outer A_Expr five.
+        let nested = "SELECT a BETWEEN b AND NOT c BETWEEN d AND e";
+        assert_eq!(limit(nested, 4), Some(9));
+        assert_eq!(limit(nested, 5), None);
         // 5000 terms are one flat AND, one high, built without recursion.
         let chain = format!("SELECT a{}", " AND a".repeat(4999));
         assert_eq!(limit(&chain, 1), None);
@@ -3569,6 +4703,16 @@ mod tests {
     /// - `like_not_escape_chain`: `a LIKE NOT a LIKE NOT ... a ESCAPE a
     ///   ESCAPE a ...`, `n` repeats on the explicit stack: each ESCAPE finds
     ///   its LIKE under a NOT. One level (the NOT) and three nodes a repeat.
+    /// - `paren_between_lower`: `(a BETWEEN (a BETWEEN (...a) AND a) AND
+    ///   a)`, the next level in the lower bound (M2d-7): one level and two
+    ///   nodes a repeat;
+    /// - `paren_between_upper`: `(a BETWEEN a AND (a BETWEEN a AND (...a)))`,
+    ///   the next level in the upper bound: one level and two nodes a repeat;
+    /// - `between_not_chain`: `a BETWEEN a AND NOT a BETWEEN a AND NOT ...
+    ///   a`, `n` repeats on the explicit stack: one level (the NOT) and three
+    ///   nodes a repeat;
+    /// - `between_lower_minus_chain`: `a BETWEEN - - ... a AND a`, `n` prefix
+    ///   minus in the lower bound, `n` levels and nodes.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -3627,6 +4771,10 @@ mod tests {
             "like_not_escape_chain" => {
                 format!("{}a{}", "a LIKE NOT ".repeat(n), " ESCAPE a".repeat(n))
             }
+            "paren_between_lower" => nest("(a BETWEEN ", "a", " AND a)", n),
+            "paren_between_upper" => nest("(a BETWEEN a AND ", "a", ")", n),
+            "between_not_chain" => format!("{}a", "a BETWEEN a AND NOT ".repeat(n)),
+            "between_lower_minus_chain" => format!("a BETWEEN {}a AND a", "- ".repeat(n)),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -3764,6 +4912,15 @@ mod tests {
             ("paren_similar", max / 2),
             // Three nodes a repeat: 85 are 255 high, the 86th 258.
             ("like_not_escape_chain", 85),
+            // M2d-7: two nodes a level (the A_Expr and its List), so 128.
+            ("paren_between_lower", max / 2),
+            ("paren_between_upper", max / 2),
+            // Three nodes a repeat (the NOT, the List, the A_Expr): 85 are
+            // 255 high, the 86th 258.
+            ("between_not_chain", 85),
+            // 255 minus are 255 nodes, the List 256; the A_Expr over it
+            // is 257.
+            ("between_lower_minus_chain", max - 2),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
