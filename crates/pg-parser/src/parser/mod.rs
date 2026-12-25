@@ -71,11 +71,19 @@
 //! [`ParserOptions::max_depth`], so hostile nesting is
 //! [`Error::RecursionLimit`], never a stack overflow.
 
+mod array_row;
 mod expr;
+mod func;
 mod indirection;
+mod json;
 mod names;
 mod operators;
+mod sort;
+mod special;
+mod sqlfunc;
+mod sublink;
 mod typename;
+mod xml;
 
 use self::expr::{ends_expression, Class};
 use self::indirection::is_star;
