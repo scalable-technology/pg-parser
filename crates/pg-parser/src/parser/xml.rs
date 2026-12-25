@@ -880,10 +880,21 @@ impl Parser<'_> {
     /// **Errors** (the oracle): at the start, a token that starts an
     /// `a_expr` but no `c_expr` is a syntax error at it: an operator
     /// (`xmlexists(-a passing b)`, `xmlexists(a passing @ b)`), `NOT`,
-    /// `DEFAULT` and `UNIQUE` (`xmlexists(default passing b)`); `OPERATOR
-    /// (` is Unsupported (here it is a call `operator(...)`, not
-    /// `qual_Op`). After the operand, a `::` (`xmlexists(a::text passing
-    /// b)`) is the caller's syntax error at it.
+    /// `DEFAULT` and `UNIQUE` (`xmlexists(default passing b)`). After the
+    /// operand, a `::` (`xmlexists(a::text passing b)`) is the caller's
+    /// syntax error at it.
+    ///
+    /// **`OPERATOR '('`** first here is no `qual_Op` (no `c_expr` starts
+    /// with one) but the `func_name` `operator` (an unreserved keyword):
+    /// the call `operator(k)` or the typed literal `operator(k) 'x'`, which
+    /// [`Parser::parse_operand`]'s typed-literal reader builds, since
+    /// [`Parser::c_expr_at`] is this depth (parser/typename.rs,
+    /// `typed_literal_start`). The oracle: `xmlexists(operator(k) passing
+    /// a)` is a `FuncCall`, `xmlexists(OPERATOR(pg_catalog.-) k passing
+    /// a)` a syntax error at the `-` (an argument), and
+    /// `xmlexists(operator(k)::xml passing a)` at the `::`. In a bracket of
+    /// the operand it is `qual_Op` again (`xmlexists((operator(-) 1)
+    /// passing a)`).
     ///
     /// **Stack.** On the recursion (with `parse_operand`): it holds the
     /// saved depth only; the start check is in
@@ -906,9 +917,6 @@ impl Parser<'_> {
     #[inline(never)]
     fn c_expr_start_error(&self) -> Option<Error> {
         let token = self.peek()?;
-        if self.at_qual_op() {
-            return Some(self.unsupported(token, "operator in an XMLEXISTS operand"));
-        }
         let not_c_expr = token.kind == TokenKind::Operator
             || [
                 PgToken::Not,
@@ -967,6 +975,18 @@ mod tests {
                 f.location
             ),
             Some(node::Node::ResTarget(t)) => format!("{}={}@{}", t.name, opt(&t.val), t.location),
+            Some(node::Node::TypeCast(c)) => {
+                let t = c.type_name.as_ref().expect("a type");
+                format!(
+                    "{}::{}({})@{}@{}",
+                    opt(&c.arg),
+                    list(&t.names),
+                    list(&t.typmods),
+                    t.location,
+                    c.location
+                )
+            }
+            Some(node::Node::ParamRef(p)) => format!("${}@{}", p.number, p.location),
             Some(node::Node::ColumnRef(c)) => format!("{}@{}", list(&c.fields), c.location),
             Some(node::Node::String(s)) => s.sval.clone(),
             Some(node::Node::AConst(c)) => {
@@ -1148,6 +1168,45 @@ mod tests {
         );
     }
 
+    /// `OPERATOR '('` first in an XMLEXISTS operand (a `c_expr`, which no
+    /// `qual_Op` starts) is the `func_name` `operator`: a call, or a typed
+    /// literal when a string or `$n` follows its `)` (the oracle).
+    #[test]
+    fn operator_paren_in_an_xmlexists_operand_is_a_name() {
+        let cases = [
+            (
+                "SELECT xmlexists(operator(k) passing a)",
+                "pg_catalog.xmlexists(operator(k@26) CoerceExplicitCall@17, a@37) \
+                 CoerceSqlSyntax@7",
+            ),
+            (
+                "SELECT xmlexists(a passing operator(k))",
+                "pg_catalog.xmlexists(a@17, operator(k@36) CoerceExplicitCall@27) \
+                 CoerceSqlSyntax@7",
+            ),
+            (
+                "SELECT xmlexists(a passing by ref operator(k, 1))",
+                "pg_catalog.xmlexists(a@17, operator(k@43, 1@46) CoerceExplicitCall@34) \
+                 CoerceSqlSyntax@7",
+            ),
+            (
+                "SELECT xmlexists(operator(k) 'x' passing a)",
+                "pg_catalog.xmlexists('x'@29::operator(k@26)@17@-1, a@41) CoerceSqlSyntax@7",
+            ),
+            (
+                "SELECT xmlexists(operator(k) $1 passing a)",
+                "pg_catalog.xmlexists($1@29::operator(k@26)@17@-1, a@40) CoerceSqlSyntax@7",
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(shape(&target(sql)), want, "{sql}");
+        }
+        // Inside a bracket of the operand it is an `a_expr` again, where
+        // `OPERATOR '('` is `qual_Op`.
+        assert!(parse("SELECT xmlexists((operator(-) 1) passing a)").is_ok());
+        assert!(parse("SELECT xmlexists(f(operator(-) 1) passing a)").is_ok());
+    }
+
     /// Each rejection the oracle gives, at its token: `^` marks it in the
     /// SQL (and is cut out), `None` is the end of input.
     #[test]
@@ -1268,6 +1327,19 @@ mod tests {
                 "SELECT xmlexists(xmlexists(a^::t passing b) passing c)",
                 Some("::"),
             ),
+            // `OPERATOR '('` is the call `operator(...)` here
+            // ([`Parser::parse_xml_c_expr`]): its arguments, and the
+            // `c_expr` rule after it, reject what qual_Op would take.
+            (
+                "SELECT xmlexists(OPERATOR(pg_catalog.^-) k passing a)",
+                Some("-"),
+            ),
+            ("SELECT xmlexists(a passing OPERATOR(-^) k)", Some(")")),
+            ("SELECT xmlexists(operator(-^) passing a)", Some(")")),
+            ("SELECT xmlexists(operator(k)^::xml passing a)", Some("::")),
+            ("SELECT xmlexists(operator(k)^.a passing a)", Some(".")),
+            ("SELECT xmlexists(operator(k)^[1] passing a)", Some("[")),
+            ("SELECT xmlexists(operator(k) ^k passing a)", Some("k")),
         ];
         for &(marked, text) in cases.iter().chain(more) {
             let at = marked.find('^').expect("a marker");
