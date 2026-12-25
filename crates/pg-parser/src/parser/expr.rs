@@ -283,7 +283,7 @@ fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
 /// `,`, `)`, `]`, `.` and `::`. FIRST(`a_expr`) holds names, keywords,
 /// constants, `PARAM`, `(` and prefix operators only; each of these tokens
 /// closes or continues something, and none opens an expression.
-fn starts_no_expression(token: Option<&Token>) -> bool {
+pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
     token.is_none_or(|t| {
         matches!(
             t.kind,
@@ -549,15 +549,11 @@ impl Parser<'_> {
     ///   anything but `(` or `[` after it (`SELECT array`, `array 'x'`).
     /// - `UNIQUE`: `UNIQUE opt_unique_null_treatment select_with_parens`,
     ///   so anything but `(` or `NULLS` after it (`SELECT unique 'x'`).
-    /// - `CASE` and `NOT` (not `NOT_LA`): `CASE` takes `WHEN` or an
-    ///   `a_expr`, `NOT` an `a_expr`, so a token in
-    ///   [`starts_no_expression`] after either (`SELECT case`,
-    ///   `SELECT not.a`, `SELECT (not)`). And `CASE` then one constant,
-    ///   `$n` or name (a whole `case_arg` so far, which `WHEN`, an operator
-    ///   or more of its own may continue) then the end, `;`, `,` or `)`: a
-    ///   `case_expr` ends only at `END`, and none of these continues the
-    ///   `case_arg` (`SELECT case 'x'`, `SELECT (case a)`), a syntax error
-    ///   at that token.
+    /// - `NOT` (not `NOT_LA`): it takes an `a_expr`, so a token in
+    ///   [`starts_no_expression`] after it (`SELECT not.a`, `SELECT (not)`).
+    ///   (`CASE` never gets here: parser/special.rs reads it, M2e-4, with
+    ///   the M2c-12 rules for `SELECT case`, `SELECT case 'x'` and
+    ///   `SELECT (case a)`.)
     /// - A SQL value function ([`SQL_VALUE_FUNCTIONS`]): a whole `func_expr`
     ///   (or `'(' Iconst ')'` first), and `func_expr` takes no indirection,
     ///   so `.` and `[` after it, and a constant or `$n` after it, as after
@@ -605,23 +601,12 @@ impl Parser<'_> {
                 PgToken::Unique => {
                     !follows(&|t| t.kind == TokenKind::LParen || is_keyword(t, PgToken::NullsP))
                 }
-                PgToken::Case | PgToken::Not => starts_no_expression(next),
+                PgToken::Not => starts_no_expression(next),
                 _ => false,
             }
         };
         if next_is_bad {
             return self.syntax(next);
-        }
-        if id == PgToken::Case && next.is_some_and(|t| class(t) != Class::Other) {
-            let after = self.tokens.get(self.pos + 2);
-            if after.is_none_or(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Semicolon | TokenKind::Comma | TokenKind::RParen
-                )
-            }) {
-                return self.syntax(after);
-            }
         }
         self.unsupported(token, "expression")
     }
@@ -707,10 +692,11 @@ mod tests {
             offset: sql.len(),
         };
         let cases: Vec<(&str, Error)> = vec![
-            // special.rs
+            // special.rs (CASE is built, M2e-4: its rows are in
+            // parser/special.rs's tests; NULLIF is not)
             (
-                "SELECT case when a then 1 end",
-                unsupported("expression", "case", 7),
+                "SELECT nullif(a, 1)",
+                unsupported("token after a target", "(", 13),
             ),
             ("SELECT case", end("SELECT case")),
             ("SELECT (case a)", syntax(")", 14)),

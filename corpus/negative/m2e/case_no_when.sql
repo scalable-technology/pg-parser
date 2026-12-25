@@ -1,0 +1,2 @@
+-- M2e-4: a CASE needs a WHEN.
+SELECT CASE END

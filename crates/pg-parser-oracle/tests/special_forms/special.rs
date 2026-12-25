@@ -11,10 +11,13 @@ pub const FORMS: &[SpecialForm] = &[
         "CASE WHEN {} THEN 1 END",
         Some("CASE WHEN {} THEN 1 END"),
     ),
+    // M2e-4: with case-searched's condition, every part of a CASE is a
+    // slot: the arg, a result and the default (the lane takes at most 10
+    // rows of at most 3 slots, special_forms.rs).
     special(
         "case-simple",
         Special,
-        "CASE {} WHEN 1 THEN 2 ELSE 3 END",
+        "CASE {} WHEN 1 THEN {} ELSE {} END",
         Some("CASE {} WHEN 1 THEN 2 ELSE 3 END"),
     ),
     special(
