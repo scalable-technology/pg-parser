@@ -510,6 +510,17 @@ struct Operators<'a> {
     /// An IN or ANY before a subquery: the subquery is read next
     /// ([`Parser::operator_step`], M2e-8).
     subquery: Option<Subquery>,
+    /// This whole expression is a `b_expr` of a SQL-syntax function (M2e-6,
+    /// parser/sqlfunc.rs: POSITION's `b_expr IN_P b_expr`), read with
+    /// [`Operators::lower_bound`] set and no BETWEEN below it
+    /// ([`Parser::parse_b_expr`]): a token that no `b_expr` operator takes
+    /// ends it, where a lower bound's would be the syntax error, and the
+    /// caller takes or rejects it.
+    b_expr: bool,
+    /// This whole expression is SUBSTRING's first `a_expr` (M2e-6,
+    /// [`Parser::parse_substr_expr`]): `SIMILAR` with no `TO` after it ends
+    /// it when nothing is pending ([`Parser::substr_similar`]).
+    similar_ends: bool,
 }
 
 /// gram.y's `doNegate` over the operand of a prefix minus at `location`:
@@ -727,7 +738,56 @@ impl<'a> Parser<'a> {
             operand_start: 0,
             overlaps: None,
             subquery: None,
+            b_expr: false,
+            similar_ends: false,
         })
+    }
+
+    /// A `b_expr` (M2e-6, parser/sqlfunc.rs: POSITION's operands): this
+    /// loop with [`Operators::lower_bound`] and [`Operators::b_expr`] set,
+    /// so only what gram.y's `b_expr` has may follow an operand (an
+    /// operator token, `OPERATOR(...)`, `IS [NOT] DISTINCT FROM`, `IS [NOT]
+    /// DOCUMENT`), no prefix `NOT` and no `DEFAULT` or `UNIQUE` operand,
+    /// as in a BETWEEN's lower bound ([`Parser::between_step`]); any other
+    /// token ends it ([`Parser::after_operand`]) and the caller decides.
+    /// Sets [`Parser::height`]. Its frame is the one of
+    /// [`Parser::parse_expr`], with another start.
+    #[inline(never)]
+    pub(super) fn parse_b_expr(&mut self) -> Result<Box<Node>> {
+        let mut ops = self.start_b_expr();
+        while self.operator_step(&mut ops) {
+            let operand = self.parse_operand();
+            self.push_operand(&mut ops, operand);
+        }
+        self.finish_operators(&mut ops)
+    }
+
+    #[inline(never)]
+    fn start_b_expr(&self) -> Box<Operators<'a>> {
+        let mut ops = self.start_operators();
+        ops.lower_bound = true;
+        ops.b_expr = true;
+        ops
+    }
+
+    /// SUBSTRING's first `a_expr` (M2e-6, parser/sqlfunc.rs): an `a_expr`
+    /// that `SIMILAR` with no `TO` after it ends when it would take it
+    /// ([`Parser::substr_similar`]). Sets [`Parser::height`].
+    #[inline(never)]
+    pub(super) fn parse_substr_expr(&mut self) -> Result<Box<Node>> {
+        let mut ops = self.start_substr_expr();
+        while self.operator_step(&mut ops) {
+            let operand = self.parse_operand();
+            self.push_operand(&mut ops, operand);
+        }
+        self.finish_operators(&mut ops)
+    }
+
+    #[inline(never)]
+    fn start_substr_expr(&self) -> Box<Operators<'a>> {
+        let mut ops = self.start_operators();
+        ops.similar_ends = true;
+        ops
     }
 
     /// Read the prefix operators before the next operand, each opening a
@@ -1035,7 +1095,7 @@ impl<'a> Parser<'a> {
         } else if let Some((name, symbol)) = binary_operator(self.sql, token) {
             (Some(OpName::Token(name)), symbol)
         } else if ops.lower_bound {
-            if is_keyword(token, PgToken::And) {
+            if is_keyword(token, PgToken::And) && !ops.b_expr {
                 return self.between_and(ops, token);
             }
             // `OPERATOR` with no `(` after it: b_expr's qual_Op shifts the
@@ -1049,12 +1109,20 @@ impl<'a> Parser<'a> {
             if token.kind == TokenKind::LParen {
                 return Err(self.unsupported(token, "token after an operand"));
             }
+            // A SQL-syntax function's b_expr (M2e-6) ends here: its caller
+            // takes `IN` or `)` (`position(a IN b)`), or rejects the token.
+            if ops.b_expr {
+                return self.end_operators(ops, next);
+            }
             return Err(self.syntax(next));
         } else if is_keyword(token, PgToken::Overlaps) {
             return self.overlaps_step(ops, token);
         } else if let Some((name, symbol)) = bool_operator(token) {
             (Some(name), symbol)
         } else if let Some((kind, symbol)) = pattern_keyword(token) {
+            if ops.similar_ends && kind == PatternKind::Similar {
+                return self.substr_similar(ops, token, symbol);
+            }
             return self.pattern_step(ops, token, kind, symbol, false);
         } else if is_keyword(token, PgToken::Between) {
             return self.between_step(ops, token, false);
@@ -1184,6 +1252,37 @@ impl<'a> Parser<'a> {
             offset: token.span.start,
         });
         Ok(())
+    }
+
+    /// `SIMILAR` at `token` (the cursor) after an operand of SUBSTRING's
+    /// first `a_expr` ([`Operators::similar_ends`], M2e-6): gram.y's
+    /// `substr_list: a_expr SIMILAR a_expr ESCAPE a_expr` beside `a_expr
+    /// SIMILAR TO a_expr`. Bison reduces what binds tighter than the
+    /// `SIMILAR` row (a pending operator of the row is the `%nonassoc`
+    /// error: `substring(a similar to b similar c escape d)` at the second
+    /// SIMILAR); with nothing left pending the `SIMILAR` is the
+    /// `substr_list`'s when no `TO` follows, and the expression ends before
+    /// it (`substring(a || b similar c escape d)`). With an operator still
+    /// pending the `SIMILAR` is in its right operand, where only `SIMILAR
+    /// TO` is, so [`Parser::pattern_step`] decides (the oracle rejects
+    /// `substring(a < b similar c escape d)` at `c`).
+    fn substr_similar(
+        &mut self,
+        ops: &mut Operators<'a>,
+        token: &Token,
+        symbol: &str,
+    ) -> Result<()> {
+        let (rank, assoc) = precedence(symbol)
+            .ok_or_else(|| internal(token.span.start, "SIMILAR has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        let to = self
+            .tokens
+            .get(self.pos + 1)
+            .is_some_and(|t| is_keyword(t, PgToken::To));
+        if !to && ops.pending.is_empty() {
+            return self.end_operators(ops, Some(token));
+        }
+        self.pattern_step(ops, token, PatternKind::Similar, symbol, false)
     }
 
     /// `BETWEEN` at `token` (the cursor) after an operand, or `NOT_LA`
@@ -5073,17 +5172,23 @@ mod tests {
         }
     }
 
-    /// `(` after an operand of a lower bound may open a call's arguments,
-    /// which the oracle accepts (`a BETWEEN substring() AND c`): Unsupported
-    /// at the `(`, as after a target, never a syntax error.
+    /// A call in a lower bound is a `c_expr`, which a `b_expr` takes: each
+    /// call shape that was Unsupported here (M2d) parses now; a window call
+    /// (M3) is Unsupported at its OVER, never a syntax error.
     #[test]
-    fn a_call_shape_in_a_lower_bound_is_unsupported() {
+    fn calls_in_a_lower_bound_parse_and_windows_stay_unsupported() {
         // M2e-2 and M2e-3 built calls and their decorations, M2e-5 coalesce,
         // nullif, greatest and least, M2e-8 `exists (SELECT 1)`, M2e-9 the
-        // XML forms and M2e-10 the JSON constructors, which were here.
-        // substring (M2e-6) is the call shape left.
-        let sql = "SELECT a BETWEEN substring() AND c";
-        unsupported_at(sql, sql.find('(').expect("a ("));
+        // XML forms, M2e-10 the JSON constructors and M2e-6 the plain
+        // `substring()` call, the last shape that was here (its tree:
+        // parser/sqlfunc.rs's tests).
+        for sql in [
+            "SELECT a BETWEEN substring() AND c",
+            "SELECT a BETWEEN overlay(b, c) AND d",
+            "SELECT a BETWEEN - substring(b from c) AND d",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
+        }
         // A window call (M3) in a lower bound is Unsupported at its OVER.
         for sql in [
             "SELECT a BETWEEN f(b) OVER () AND c",

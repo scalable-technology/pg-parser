@@ -690,14 +690,15 @@ mod tests {
             ("SELECT case", end("SELECT case")),
             ("SELECT (case a)", syntax(")", 14)),
             ("SELECT current_date.a", syntax(".", 19)),
-            // sqlfunc.rs
+            // sqlfunc.rs: built (M2e-6), its rows are in parser/sqlfunc.rs's
+            // tests; a FROM clause after one is M3's.
             (
-                "SELECT extract(year from a)",
-                unsupported("token after a target", "(", 14),
+                "SELECT extract(year from a) FROM t",
+                unsupported("token after a target", "FROM", 28),
             ),
             (
-                "SELECT 1 + trim(a)",
-                unsupported("token after a target", "(", 15),
+                "SELECT 1 + trim(a) FROM t",
+                unsupported("token after a target", "FROM", 19),
             ),
             // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
