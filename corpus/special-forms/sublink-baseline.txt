@@ -45,23 +45,23 @@ op:total unsupported=50
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
-operand:scalar-subquery unsupported=172
-operand:subquery-subscript unsupported=172
-operand:exists unsupported=172
-operand:array-subquery unsupported=172
-operand:in-subquery unsupported=187
-operand:not-in-subquery unsupported=187
-operand:any-subquery unsupported=189
-operand:all-subquery unsupported=189
-operand:subquery-parens unsupported=172
-operand:exists-parens unsupported=172
-operand:in-subquery-target unsupported=359
-operand:any-subquery-parens unsupported=361
-operand:like-any-subquery unsupported=187
-operand:subquery-two-targets unsupported=310
+operand:scalar-subquery unsupported=127
+operand:subquery-subscript unsupported=127
+operand:exists unsupported=127
+operand:array-subquery unsupported=127
+operand:in-subquery unsupported=142
+operand:not-in-subquery unsupported=142
+operand:any-subquery unsupported=144
+operand:all-subquery unsupported=144
+operand:subquery-parens unsupported=127
+operand:exists-parens unsupported=127
+operand:in-subquery-target unsupported=269
+operand:any-subquery-parens unsupported=271
+operand:like-any-subquery unsupported=142
+operand:subquery-two-targets unsupported=220
 operand:subquery-empty unsupported=0
 operand:subquery-star unsupported=0
-operand:total unsupported=3001
+operand:total unsupported=2236
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
