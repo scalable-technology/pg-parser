@@ -741,9 +741,9 @@ impl Parser<'_> {
     /// attribute is (`xmlconcat(a, b as c)`, `xmlpi(name a, b as c)`); what
     /// [`ends_expression`] names (`xmlconcat(a b)`, `xmlforest(a b)`);
     /// `=>` and `:=` (`xmlconcat(a => 1)`); `(`, which no `a_expr` takes,
-    /// unless a keyword is before it: a c_expr start of a module not built
-    /// yet reads as the column its keyword is and leaves its `(` here
-    /// ([`Parser::parse_unbuilt_c_expr`]: `xmlconcat(trim(a))`), so only
+    /// unless a keyword is before it: a keyword that starts no form here
+    /// (`xmlconcat(between(a))`) reads as the column it is and leaves its
+    /// `(` here (Unsupported, fail-closed), so only
     /// after `XMLATTRIBUTES`, a column here (`xmlelement(name a, b,
     /// xmlattributes(c))`), or after another token (`xmlelement(name a,
     /// (b)(c))`) is it the syntax error. Anything else may go on with the
@@ -774,9 +774,8 @@ impl Parser<'_> {
     }
 
     /// Unsupported at a `(` at the cursor that follows a keyword other than
-    /// `XMLATTRIBUTES`: the start of a c_expr whose module is not built yet
-    /// read as the column its keyword is and left its `(`
-    /// ([`Parser::parse_unbuilt_c_expr`]: `xmlexists(trim(a) passing b)`).
+    /// `XMLATTRIBUTES`: a keyword that starts no form here read as the
+    /// column it is and left its `(` (`xmlexists(between(a) passing b)`).
     /// After any other token (or `XMLATTRIBUTES`, a column here) a `(` after
     /// an expression is a syntax error, as no gram.y rule lets `(` follow
     /// one.

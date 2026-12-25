@@ -767,9 +767,9 @@ impl Parser<'_> {
     /// escape b)`): every keyword that may continue an `a_expr` is read by
     /// it (an operator, `IS`, `LIKE`, `ESCAPE` after a pattern, ...); and
     /// `(`, which no `a_expr` takes, unless a keyword is before it: a
-    /// c_expr start of a module not built yet reads as the column its
-    /// keyword is and leaves its `(` here ([`Parser::parse_unbuilt_c_expr`]),
-    /// which is Unsupported. Anything else may go on with the `a_expr` in
+    /// keyword that starts no form here (`null(k)`, `between(k)`) reads as
+    /// the column it is and leaves its `(` here, which is Unsupported
+    /// (fail-closed; the oracle rejects most of them). Anything else may go on with the `a_expr` in
     /// grammar not built: Unsupported.
     #[cold]
     #[inline(never)]

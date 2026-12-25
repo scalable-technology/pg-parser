@@ -375,31 +375,6 @@ impl Parser<'_> {
         }
     }
 
-    /// The operand at the cursor read as [`Parser::parse_operand`] read it
-    /// before M2e-0 (`(` then [`Parser::parse_paren_expr`], else
-    /// [`Parser::parse_atom`]; then the casts), for a module entry whose
-    /// form is not built yet. So until its slice an entry gives exactly the
-    /// result the parser gave for that start before the module existed,
-    /// in every context: the start's error from [`Parser::parse_atom`]
-    /// (a keyword's, [`Parser::expression_start_error`]), or the column
-    /// reference a col_name keyword is, whose `(` the enclosing construct
-    /// then reports where it stands (after a target, inside parentheses,
-    /// in a BETWEEN bound, ...).
-    #[inline(never)]
-    pub(super) fn parse_unbuilt_c_expr(&mut self) -> Result<Box<Node>> {
-        let operand = match self.peek() {
-            Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
-            token => {
-                self.height = 0;
-                self.parse_atom(token)
-            }
-        };
-        match operand {
-            Ok(operand) => self.parse_typecasts(operand),
-            Err(e) => Err(e),
-        }
-    }
-
     /// An expression that is not parenthesized, at `token` (the cursor).
     ///
     /// A name is `columnref: ColId` ([`is_col_id`]: IDENT, an unreserved or
