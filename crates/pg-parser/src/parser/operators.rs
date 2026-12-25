@@ -18,9 +18,11 @@
 //! `SELECT a ~` and `SELECT a !` at the end of input.
 //! **(M2d-3):** the qualified operator, gram.y's other `qual_Op`,
 //! `OPERATOR '(' any_operator ')'`, binary and prefix, at the precedence of
-//! `Op` ([`Parser::read_qual_op`]). Every operator keyword (`AND`, `IS`,
-//! `LIKE`, ...) is not built: it ends the expression where it stands (see
-//! [`Parser::end_operators`]).
+//! `Op` ([`Parser::read_qual_op`]).
+//! **(M2d-4):** `AND` and `OR`, each a flattened `BoolExpr`
+//! ([`Parser::reduce_bool`]), and prefix `NOT` and `NOT_LA`. Every other
+//! operator keyword (`IS`, `LIKE`, `a NOT LIKE b`, ...) is not built: it
+//! ends the expression where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -43,11 +45,12 @@
 //! stays shallow enough to drop and walk on a small stack.
 
 use super::names::is_col_id;
-use super::{internal, is_keyword, offset_i32, Parser};
+use super::{internal, is_keyword, offset_i32, Parser, SELECT_CLAUSES};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    a_const, node, AExpr, AExprKind, Node, String as PgString, Token as PgToken,
+    a_const, node, AExpr, AExprKind, BoolExpr, BoolExprType, Node, String as PgString,
+    Token as PgToken,
 };
 
 /// How the operators of one level group (`%left`, `%right`, `%nonassoc`).
@@ -194,20 +197,39 @@ fn prefix_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static
     }
 }
 
+/// The boolean operator keyword at `token`, if it is one: `a_expr AND
+/// a_expr` and `a_expr OR a_expr` (M2d-4), its name and gram.y symbol.
+fn bool_operator(token: &Token) -> Option<(OpName<'static>, &'static str)> {
+    if is_keyword(token, PgToken::And) {
+        Some((OpName::And, "AND"))
+    } else if is_keyword(token, PgToken::Or) {
+        Some((OpName::Or, "OR"))
+    } else {
+        None
+    }
+}
+
+/// Whether `token` is a prefix `NOT`: gram.y's `NOT a_expr` and
+/// `NOT_LA a_expr %prec NOT` (the lookahead makes `NOT` before `BETWEEN`,
+/// `IN`, `LIKE`, `ILIKE` or `SIMILAR` a `NOT_LA`; the oracle takes
+/// `SELECT NOT between` as NOT over the column `between`).
+fn is_prefix_not(token: &Token) -> bool {
+    is_keyword(token, PgToken::Not) || is_keyword(token, PgToken::NotLa)
+}
+
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
-/// as the left operand of a larger one: `a_expr AND a_expr`, `OR`, `IS
-/// ...`, `ISNULL`, `NOTNULL`, `BETWEEN`, `IN_P`, `LIKE`, `ILIKE`, `SIMILAR
-/// TO`, `NOT_LA` (`NOT LIKE`, `NOT IN`, ...), `qual_Op`'s `OPERATOR`,
-/// `AT TIME ZONE` / `AT LOCAL` and `COLLATE`. None is built; see
+/// as the left operand of a larger one, and is not built: `IS ...`,
+/// `ISNULL`, `NOTNULL`, `BETWEEN`, `IN_P`, `LIKE`, `ILIKE`, `SIMILAR TO`,
+/// `NOT_LA` (`NOT LIKE`, `NOT IN`, ...), `qual_Op`'s `OPERATOR`,
+/// `AT TIME ZONE` / `AT LOCAL` and `COLLATE`; see
 /// [`Parser::end_operators`]. (`ESCAPE` follows only the pattern of `LIKE`
-/// or `SIMILAR TO`, never an operator's right operand, so it is not here.)
+/// or `SIMILAR TO`, never an operator's right operand, so it is not here.
+/// `AND` and `OR` are built: [`bool_operator`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
     };
     Some(match id {
-        PgToken::And => "AND",
-        PgToken::Or => "OR",
         PgToken::Is => "IS",
         PgToken::Isnull => "ISNULL",
         PgToken::Notnull => "NOTNULL",
@@ -231,6 +253,12 @@ enum OpName<'a> {
     /// `OPERATOR '(' any_operator ')'`: each `ColId` value, then the
     /// operator, as gram.y's `any_operator` lists them (`lcons`).
     Qualified(Vec<String>),
+    /// `a_expr AND a_expr`: a `BoolExpr` (`makeAndExpr`).
+    And,
+    /// `a_expr OR a_expr`: a `BoolExpr` (`makeOrExpr`).
+    Or,
+    /// `NOT a_expr`, `NOT_LA a_expr`: a `BoolExpr` (`makeNotExpr`).
+    Not,
 }
 
 /// An operator read and not reduced yet.
@@ -315,7 +343,9 @@ impl<'a> Parser<'a> {
     /// [`Parser::push_operand`] and [`Parser::finish_operators`], which are
     /// never on the recursion. Measured on a debug build (aarch64): 256
     /// nested parentheses need 184 KiB of stack, 136 KiB before this frame
-    /// existed. A fast path that skips the state for a lone operand made the
+    /// existed; 176 KiB at M2d-4 (also `(a AND (a AND ...))` and
+    /// `((a AND a) AND a ...)`, 256 levels; `NOT (NOT (...))`, 128 repeats,
+    /// 96 KiB). A fast path that skips the state for a lone operand made the
     /// frame larger (232 KiB), and a separate frame for the operand step too
     /// (200 KiB).
     #[inline(never)]
@@ -360,13 +390,33 @@ impl<'a> Parser<'a> {
     }
 
     /// One prefix operator at `token` (the cursor), opening its nesting
-    /// level: an operator token ([`prefix_operator`]) or `qual_Op`'s
-    /// `OPERATOR '(' any_operator ')'` (`qual_Op a_expr %prec Op`), then
-    /// `ops.more`. Anything else is the operand: `ops.more` is false.
+    /// level: an operator token ([`prefix_operator`]), `qual_Op`'s
+    /// `OPERATOR '(' any_operator ')'` (`qual_Op a_expr %prec Op`) or `NOT`
+    /// ([`is_prefix_not`], `%prec NOT`), then `ops.more`. Anything else is
+    /// the operand: `ops.more` is false.
+    ///
+    /// After `NOT` an `a_expr` must follow, so the end of input, `;`, `,`,
+    /// `)`, `]`, `.` and `::` are a syntax error there: none starts an
+    /// `a_expr` (the oracle: `SELECT NOT`, `SELECT (NOT)`, `SELECT a[NOT]`,
+    /// `SELECT not.a`, `SELECT NOT::int`). The operand reports the first
+    /// four itself; `]`, `.` and `::` are checked here.
     fn prefix_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<()> {
         let (name, symbol) = if self.at_qual_op() {
             self.enter(token)?;
             (OpName::Qualified(self.read_qual_op()?), "Op")
+        } else if is_prefix_not(token) {
+            self.enter(token)?;
+            self.bump();
+            let next = self.peek();
+            if next.is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::RBracket | TokenKind::Dot | TokenKind::Typecast
+                )
+            }) {
+                return Err(self.syntax(next));
+            }
+            (OpName::Not, "NOT")
         } else if let Some((name, symbol)) = prefix_operator(self.sql, token) {
             self.enter(token)?;
             self.bump();
@@ -471,6 +521,19 @@ impl<'a> Parser<'a> {
     /// `a < (b OPERATOR(<) c)`, and `OPERATOR(=)` is left associative,
     /// never `%nonassoc`).
     ///
+    /// `AND` and `OR` ([`bool_operator`]) reduce what binds tighter, as any
+    /// binary operator does. Both are `BARE_LABEL` keywords, so after the
+    /// reductions, with nothing pending, the keyword is the target's label
+    /// when the token after it is the end of input, `;`, `,` or a clause
+    /// keyword ([`SELECT_CLAUSES`]), which no `a_expr` starts: the
+    /// expression ends at the keyword and the target decides
+    /// (parser/mod.rs: the label before `,`, `;` and the end; Unsupported
+    /// before a clause, M3). The oracle names the target `and` in
+    /// `SELECT 1 and`, `SELECT a AND b AND, c` and `SELECT NOT a AND`. With
+    /// an operator still pending (`SELECT a OR b AND`), or any other token
+    /// next, it is the operator, and its operand reports what does not
+    /// start an `a_expr` (`SELECT (a AND)` at the `)`).
+    ///
     /// A binary operator then `ANY`, `SOME` or `ALL` is
     /// `a_expr subquery_Op sub_type '(' ...` (each built operator is a
     /// `MathOp`, an `Op` or `OPERATOR(...)`, so a `subquery_Op`):
@@ -489,6 +552,8 @@ impl<'a> Parser<'a> {
         let (name, symbol) = if self.at_qual_op() {
             (None, "OPERATOR")
         } else if let Some((name, symbol)) = binary_operator(self.sql, token) {
+            (Some(OpName::Token(name)), symbol)
+        } else if let Some((name, symbol)) = bool_operator(token) {
             (Some(name), symbol)
         } else {
             return self.end_operators(ops, next);
@@ -497,9 +562,22 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| internal(offset, "a built operator has no precedence"))?;
         self.reduce_before(ops, rank, assoc, token)?;
         let name = match name {
+            Some(name @ (OpName::And | OpName::Or)) => {
+                if ops.pending.is_empty() && self.label_follows() {
+                    return self.end_operators(ops, next);
+                }
+                self.bump();
+                ops.pending.push(Pending {
+                    name,
+                    prefix: false,
+                    rank,
+                    offset,
+                });
+                return Ok(());
+            }
             Some(name) => {
                 self.bump();
-                OpName::Token(name)
+                name
             }
             None => OpName::Qualified(self.read_qual_op()?),
         };
@@ -517,6 +595,16 @@ impl<'a> Parser<'a> {
             offset,
         });
         Ok(())
+    }
+
+    /// Whether the token after the one at the cursor ends a target after a
+    /// `BareColLabel` and starts no `a_expr`: the end of input, `;`, `,` or
+    /// a clause keyword ([`SELECT_CLAUSES`], all reserved).
+    fn label_follows(&self) -> bool {
+        self.tokens.get(self.pos + 1).is_none_or(|t| {
+            matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
+                || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
+        })
     }
 
     /// Bison's shift-reduce choice at `token`, whose precedence is `rank`
@@ -570,7 +658,7 @@ impl<'a> Parser<'a> {
     /// `SELECT -1 at` is a label, as `SELECT 1 at` is.
     ///
     /// Every other token that may follow an `a_expr` binds less tightly
-    /// than every operator built here (`AND`, `OR`, `IS`, ...), or is `::`,
+    /// than every operator built here, or is `::`,
     /// `.`, `[`, which the operand took, so the operators reduce before it
     /// and it sees the state an operand alone leaves.
     fn end_operators(&mut self, ops: &mut Operators<'a>, next: Option<&Token>) -> Result<()> {
@@ -594,7 +682,8 @@ impl<'a> Parser<'a> {
 
     /// Reduce the operator on top of the stack over its operands: a prefix
     /// minus token folds into a constant ([`negate`]; `OPERATOR(-) 1` does
-    /// not: the oracle keeps the `A_Expr` over ival 1); anything else is an
+    /// not: the oracle keeps the `A_Expr` over ival 1); `AND`, `OR` and
+    /// `NOT` are a `BoolExpr` ([`Parser::reduce_bool`]); anything else is an
     /// `A_Expr` (`makeSimpleA_Expr(AEXPR_OP, name, lexpr, rexpr, @op)`),
     /// one node higher than its tallest operand, which past `max_depth` is
     /// RecursionLimit at the operator.
@@ -617,20 +706,47 @@ impl<'a> Parser<'a> {
                 None => return Err(internal(op.offset, "an operator lost its operand")),
             }
         };
-        let height = left_height.max(right_height) + 1;
-        if height > self.max_depth {
-            return Err(Error::RecursionLimit {
-                limit: self.max_depth,
-                offset: op.offset,
-            });
-        }
         let string = |sval: String| Node {
             node: Some(node::Node::String(PgString { sval })),
         };
         let name = match op.name {
             OpName::Token(name) => vec![string(name.to_owned())],
             OpName::Qualified(name) => name.into_iter().map(string).collect(),
+            OpName::And => {
+                let left = (left, left_height);
+                return self.reduce_bool(
+                    ops,
+                    BoolExprType::AndExpr,
+                    left,
+                    right,
+                    right_height,
+                    op.offset,
+                );
+            }
+            OpName::Or => {
+                let left = (left, left_height);
+                return self.reduce_bool(
+                    ops,
+                    BoolExprType::OrExpr,
+                    left,
+                    right,
+                    right_height,
+                    op.offset,
+                );
+            }
+            OpName::Not => {
+                let left = (None, 0);
+                return self.reduce_bool(
+                    ops,
+                    BoolExprType::NotExpr,
+                    left,
+                    right,
+                    right_height,
+                    op.offset,
+                );
+            }
         };
+        let height = self.bounded_height(left_height.max(right_height) + 1, op.offset)?;
         let expr = AExpr {
             kind: AExprKind::AexprOp.into(),
             name,
@@ -645,6 +761,72 @@ impl<'a> Parser<'a> {
             height,
         ));
         Ok(())
+    }
+
+    /// `AND`, `OR` or `NOT` (`boolop`) at byte `offset` over `left` (none
+    /// for NOT) and `right`, as gram.y's `makeAndExpr`, `makeOrExpr` and
+    /// `makeNotExpr` build it: a `left` that is a `BoolExpr` of the same
+    /// kind takes `right` as its last argument and keeps its location
+    /// (the oracle: `(a AND b) AND c` is one AND over `[a, b, c]` at the
+    /// first AND; `a AND (b AND c)` stays nested, since only the left
+    /// operand is looked at). Else a new `BoolExpr` at `offset`.
+    ///
+    /// **Height.** A `BoolExpr` is one node higher than its tallest
+    /// argument; an appended argument raises it only if it is taller than
+    /// the others, so a chain of any length is one high and is built in
+    /// place, without recursion or copying (the `Vec` push is amortized
+    /// O(1)). Past `max_depth` is RecursionLimit at the operator.
+    fn reduce_bool(
+        &mut self,
+        ops: &mut Operators<'a>,
+        boolop: BoolExprType,
+        left: (Option<Box<Node>>, usize),
+        right: Box<Node>,
+        right_height: usize,
+        offset: usize,
+    ) -> Result<()> {
+        let (left, left_height) = left;
+        let args = match left {
+            Some(mut left) => {
+                if let Some(node::Node::BoolExpr(expr)) = left.node.as_mut() {
+                    if expr.boolop == i32::from(boolop) {
+                        let height =
+                            self.bounded_height(left_height.max(right_height + 1), offset)?;
+                        expr.args.push(*right);
+                        ops.operands.push((left, height));
+                        return Ok(());
+                    }
+                }
+                vec![*left, *right]
+            }
+            None => vec![*right],
+        };
+        let height = self.bounded_height(left_height.max(right_height) + 1, offset)?;
+        let expr = BoolExpr {
+            xpr: None,
+            boolop: boolop.into(),
+            args,
+            location: offset_i32(offset)?,
+        };
+        ops.operands.push((
+            Box::new(Node {
+                node: Some(node::Node::BoolExpr(Box::new(expr))),
+            }),
+            height,
+        ));
+        Ok(())
+    }
+
+    /// `height`, or RecursionLimit at the operator at byte `offset` if it is
+    /// past `max_depth`.
+    fn bounded_height(&self, height: usize, offset: usize) -> Result<usize> {
+        if height > self.max_depth {
+            return Err(Error::RecursionLimit {
+                limit: self.max_depth,
+                offset,
+            });
+        }
+        Ok(height)
     }
 
     /// The one operand left once the expression ended, and its height in
@@ -669,8 +851,8 @@ mod tests {
     use super::super::{parse, parse_with_options, ParserOptions};
     use crate::error::Error;
     use crate::protobuf::{
-        a_const, node, AConst, AExpr, AExprKind, ColumnRef, Float, Integer, Node, ParamRef,
-        String as PgString, TypeCast, TypeName,
+        a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, Boolean, ColumnRef, Float,
+        Integer, Node, ParamRef, String as PgString, TypeCast, TypeName,
     };
 
     /// Each gram.y symbol is in one row, and each built operator has a
@@ -1307,6 +1489,259 @@ mod tests {
         unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (b)", 9);
     }
 
+    /// `makeBoolExpr(boolop, args, location)`.
+    fn boolean(boolop: BoolExprType, args: Vec<Node>, location: i32) -> Node {
+        wrap(node::Node::BoolExpr(Box::new(BoolExpr {
+            xpr: None,
+            boolop: boolop.into(),
+            args,
+            location,
+        })))
+    }
+
+    fn and(args: Vec<Node>, location: i32) -> Node {
+        boolean(BoolExprType::AndExpr, args, location)
+    }
+
+    fn or(args: Vec<Node>, location: i32) -> Node {
+        boolean(BoolExprType::OrExpr, args, location)
+    }
+
+    fn not(arg: Node, location: i32) -> Node {
+        boolean(BoolExprType::NotExpr, vec![arg], location)
+    }
+
+    /// M2d-4: `AND` and `OR` (`makeAndExpr`, `makeOrExpr`: a left operand
+    /// that is a BoolExpr of the same kind takes the right operand as one
+    /// more argument, parenthesized or not; a right one never does), and
+    /// prefix `NOT` and `NOT_LA` (`makeNotExpr`), each at its token. Each
+    /// tree is the one the oracle dumps (pg_query 6.1.1).
+    #[test]
+    fn boolean_trees_match_the_oracle_dump() {
+        let (a, b, c, d) = (
+            |at| col("a", at),
+            |at| col("b", at),
+            |at| col("c", at),
+            |at| col("d", at),
+        );
+        for (sql, want) in [
+            ("SELECT a AND b", and(vec![a(7), b(13)], 9)),
+            ("SELECT a OR b", or(vec![a(7), b(12)], 9)),
+            ("SELECT NOT a", not(a(11), 7)),
+            // One flat AND under one OR, at the first AND.
+            (
+                "SELECT a AND b AND c OR d",
+                or(vec![and(vec![a(7), b(13), c(19)], 9), d(24)], 21),
+            ),
+            ("SELECT a OR b OR c", or(vec![a(7), b(12), c(17)], 9)),
+            // Parentheses make no node, so a left AND still flattens, at its
+            // own AND; a right one stays nested.
+            ("SELECT (a AND b) AND c", and(vec![a(8), b(14), c(21)], 10)),
+            (
+                "SELECT ((a AND b)) AND c",
+                and(vec![a(9), b(15), c(23)], 11),
+            ),
+            (
+                "SELECT a AND (b AND c)",
+                and(vec![a(7), and(vec![b(14), c(20)], 16)], 9),
+            ),
+            ("SELECT (a OR b) OR c", or(vec![a(8), b(13), c(19)], 10)),
+            (
+                "SELECT a OR (b OR c)",
+                or(vec![a(7), or(vec![b(13), c(18)], 15)], 9),
+            ),
+            (
+                "SELECT a OR b OR (c OR d) OR e",
+                or(
+                    vec![a(7), b(12), or(vec![c(18), d(23)], 20), col("e", 29)],
+                    9,
+                ),
+            ),
+            // AND binds tighter than OR; an AND under an OR never flattens
+            // into it.
+            (
+                "SELECT a OR b AND c",
+                or(vec![a(7), and(vec![b(12), c(18)], 14)], 9),
+            ),
+            (
+                "SELECT a AND b OR c AND d",
+                or(
+                    vec![and(vec![a(7), b(13)], 9), and(vec![c(18), d(24)], 20)],
+                    15,
+                ),
+            ),
+            (
+                "SELECT (a AND b) OR c",
+                or(vec![and(vec![a(8), b(14)], 10), c(20)], 17),
+            ),
+            // NOT binds tighter than AND and OR, less tightly than `=`,
+            // `+` and `::`.
+            ("SELECT NOT a = b", not(bin("=", a(11), b(15), 13), 7)),
+            ("SELECT a = NOT b", bin("=", a(7), not(b(15), 11), 9)),
+            ("SELECT NOT NOT a", not(not(a(15), 11), 7)),
+            ("SELECT NOT (NOT a)", not(not(a(16), 12), 7)),
+            ("SELECT NOT a AND b", and(vec![not(a(11), 7), b(17)], 13)),
+            ("SELECT a AND NOT b", and(vec![a(7), not(b(17), 13)], 9)),
+            ("SELECT NOT a OR b", or(vec![not(a(11), 7), b(16)], 13)),
+            (
+                "SELECT NOT (a AND b) AND c",
+                and(vec![not(and(vec![a(12), b(18)], 14), 7), c(25)], 21),
+            ),
+            ("SELECT - NOT a", op("-", None, not(a(13), 9), 7)),
+            ("SELECT NOT - a", not(op("-", None, a(13), 11), 7)),
+            ("SELECT a + NOT b", bin("+", a(7), not(b(15), 11), 9)),
+            // A prefix NOT over a binary operator takes its whole right
+            // side: `a + NOT (b + c)`, `a = NOT (b = c)`.
+            (
+                "SELECT a + NOT b + c",
+                bin("+", a(7), not(bin("+", b(15), c(19), 17), 11), 9),
+            ),
+            (
+                "SELECT a = NOT b = c",
+                bin("=", a(7), not(bin("=", b(15), c(19), 17), 11), 9),
+            ),
+            (
+                "SELECT a = NOT b AND c",
+                and(vec![bin("=", a(7), not(b(15), 11), 9), c(21)], 17),
+            ),
+            (
+                "SELECT a || b and c",
+                and(vec![bin("||", a(7), b(12), 9), c(18)], 14),
+            ),
+            (
+                "SELECT 1 + not true",
+                bin(
+                    "+",
+                    int(1, 7),
+                    not(
+                        aconst(Some(a_const::Val::Boolval(Boolean { boolval: true })), 15),
+                        11,
+                    ),
+                    9,
+                ),
+            ),
+            // NOT_LA (NOT before BETWEEN, IN, LIKE, ILIKE, SIMILAR) is a
+            // prefix NOT too: `NOT_LA a_expr %prec NOT`.
+            ("SELECT NOT between", not(col("between", 11), 7)),
+            (
+                "SELECT a = NOT between",
+                bin("=", a(7), not(col("between", 15), 11), 9),
+            ),
+            (
+                "SELECT NOT between AND b",
+                and(vec![not(col("between", 11), 7), b(23)], 19),
+            ),
+            (
+                "SELECT NOT between = 1",
+                not(bin("=", col("between", 11), int(1, 21), 19), 7),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+        // `NOT like 'x'` is NOT over the typed literal `like 'x'`.
+        let Ok(Node {
+            node: Some(node::Node::BoolExpr(expr)),
+        }) = value("SELECT NOT like 'x'")
+        else {
+            panic!("SELECT NOT like 'x': no BoolExpr");
+        };
+        assert_eq!(
+            (expr.boolop(), expr.location, expr.args.len()),
+            (BoolExprType::NotExpr, 7, 1)
+        );
+        assert!(matches!(expr.args[0].node, Some(node::Node::TypeCast(_))));
+    }
+
+    /// `AND` and `OR` are `BARE_LABEL` keywords: when nothing pending binds
+    /// less tightly and the target ends right after one, it is the label
+    /// (the oracle: `SELECT 1 and`, `SELECT a AND b AND, c`,
+    /// `SELECT NOT a AND`, `SELECT a = NOT b AND`, `SELECT a AND b OR`).
+    /// `NOT` after an operand is no operator, so it is the label too.
+    #[test]
+    fn and_or_not_after_a_whole_target_are_its_label() {
+        for (sql, name, want) in [
+            ("SELECT 1 and", "and", int(1, 7)),
+            ("SELECT 1 or", "or", int(1, 7)),
+            ("SELECT 1 not", "not", int(1, 7)),
+            ("SELECT 1 AND;", "and", int(1, 7)),
+            (
+                "SELECT a AND b AND, c",
+                "and",
+                and(vec![col("a", 7), col("b", 13)], 9),
+            ),
+            ("SELECT NOT a AND", "and", not(col("a", 11), 7)),
+            (
+                "SELECT a = NOT b AND",
+                "and",
+                bin("=", col("a", 7), not(col("b", 15), 11), 9),
+            ),
+            (
+                "SELECT a AND b OR",
+                "or",
+                and(vec![col("a", 7), col("b", 13)], 9),
+            ),
+            (
+                "SELECT a AND b not",
+                "not",
+                and(vec![col("a", 7), col("b", 13)], 9),
+            ),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// The oracle rejects each one at the byte named.
+    #[test]
+    fn invalid_boolean_operator_uses_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT NOT", 10),
+            ("SELECT NOT NOT", 14),
+            ("SELECT AND a", 7),
+            ("SELECT a OR OR b", 12),
+            ("SELECT a AND AND b", 13),
+            ("SELECT a not b", 13),
+            ("SELECT (NOT)", 11),
+            ("SELECT NOT ,", 11),
+            ("SELECT not.a", 10),
+            ("SELECT NOT::int", 10),
+            ("SELECT a[NOT]", 12),
+            ("SELECT NOT in", 11),
+            ("SELECT NOT like", 15),
+            ("SELECT NOT similar", 18),
+            ("SELECT NOT a < b < c", 17),
+            // Nothing completes an operator that binds tighter than the
+            // pending OR, so no label: `a OR (b AND <end>)`.
+            ("SELECT a OR b AND", 17),
+            ("SELECT a AND NOT", 16),
+            ("SELECT (a AND)", 13),
+            ("SELECT a AND)", 12),
+            ("SELECT a AND ANY (b)", 13),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
+    /// forms (`a NOT LIKE b`, `a NOT IN (...)`, `a NOT BETWEEN ...`), `IS`
+    /// under AND or NOT (it binds tighter, so it takes their operand), and
+    /// the label `and` before a clause (M3).
+    #[test]
+    fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a NOT LIKE b", 9),
+            ("SELECT a not in (b)", 9),
+            ("SELECT a NOT BETWEEN b AND c", 9),
+            ("SELECT NOT a NOT LIKE b", 13),
+            ("SELECT a AND b NOT LIKE c", 15),
+            ("SELECT a AND b IS NULL", 15),
+            ("SELECT NOT a IS NULL", 13),
+            ("SELECT a and from t", 9),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
     /// The target's name, for `sql`'s first target.
     fn label(sql: &str) -> Result<String, Error> {
         let result = parse(sql)?;
@@ -1440,7 +1875,7 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`<`, `Op`, `AND`, `IS`, ...);
+    /// - the other operators (`IS`, `LIKE`, ...);
     /// - `MathOp sub_type` (`1 + ANY (...)`, `SOME`, `ALL`): the oracle
     ///   accepts it, so never the syntax error `ANY` is at an expression
     ///   start;
@@ -1474,7 +1909,6 @@ mod tests {
             ("SELECT a = ANY (b)", 9),
             ("SELECT a || some (b)", 9),
             ("SELECT a < b is null", 13),
-            ("SELECT a || b and c", 14),
             ("SELECT - 1 is null", 11),
             ("SELECT 1 + any(array[1])", 9),
             ("SELECT 1 * some(array[1])", 9),
@@ -1484,7 +1918,6 @@ mod tests {
             ("SELECT 1 + -2 at", 14),
             ("SELECT 1 ^ 2 collate", 13),
             ("SELECT (1 + 2 at)", 14),
-            ("SELECT 1 + not true", 11),
             ("SELECT 1 + current_date", 11),
         ] {
             unsupported_at(sql, offset);
@@ -1558,6 +1991,39 @@ mod tests {
         assert_eq!(limit("SELECT OPERATOR(s.-) a", 2), None);
         // The name's levels close at the operator: they do not add up.
         assert_eq!(limit("SELECT a OPERATOR(s.+) b OPERATOR(s.+) c", 2), None);
+        // M2d-4: a BoolExpr is one node higher than its tallest argument,
+        // and a flattened argument adds none: `a AND b AND c` is one high,
+        // `a AND (b AND c)` two. A prefix NOT opens a level and is one node.
+        assert_eq!(limit("SELECT a AND b", 0), Some(9));
+        assert_eq!(limit("SELECT a AND b", 1), None);
+        assert_eq!(limit("SELECT a AND b AND c OR d", 1), Some(21));
+        assert_eq!(limit("SELECT a AND b AND c OR d", 2), None);
+        assert_eq!(limit("SELECT a AND b AND c", 1), None);
+        assert_eq!(limit("SELECT (a AND b) AND c", 1), None);
+        assert_eq!(limit("SELECT a AND (b AND c)", 1), Some(9));
+        assert_eq!(limit("SELECT a AND (b AND c)", 2), None);
+        // Appending a taller argument raises the flat node to one above it.
+        assert_eq!(limit("SELECT a AND b AND c + d", 1), Some(15));
+        assert_eq!(limit("SELECT a AND b AND c + d", 2), None);
+        assert_eq!(limit("SELECT NOT a", 0), Some(7));
+        assert_eq!(limit("SELECT NOT a", 1), None);
+        assert_eq!(limit("SELECT NOT NOT a", 1), Some(11));
+        assert_eq!(limit("SELECT NOT NOT a", 2), None);
+        assert_eq!(limit("SELECT NOT between", 0), Some(7));
+        // 5000 terms are one flat AND, one high, built without recursion.
+        let chain = format!("SELECT a{}", " AND a".repeat(4999));
+        assert_eq!(limit(&chain, 1), None);
+        assert_eq!(limit(&chain, 0), Some(9));
+        let Ok(Node {
+            node: Some(node::Node::BoolExpr(expr)),
+        }) = value(&chain)
+        else {
+            panic!("the AND chain is no BoolExpr");
+        };
+        assert_eq!(
+            (expr.boolop(), expr.args.len(), expr.location),
+            (BoolExprType::AndExpr, 5000, 9)
+        );
 
         // The default bound: 256 `+` (257 terms) parse and drop; the 257th
         // `+` is RecursionLimit at itself.
@@ -1610,6 +2076,17 @@ mod tests {
     ///   `n` levels, one node;
     /// - `qual_paren`: `OPERATOR(s.-) (OPERATOR(s.-) (...a))`, two levels
     ///   per repeat, and one more for its part while it is read.
+    /// - `and_chain`, `or_chain`: `a AND a AND ...`, `n` terms, one flat
+    ///   BoolExpr, one high;
+    /// - `and_not_chain`: `a AND NOT a AND NOT a ...`, `n` terms, two high;
+    /// - `or_and_chain`: `a AND a OR a AND a OR ...`, `n` repeats of
+    ///   `a AND a`, one flat OR over flat ANDs, two high;
+    /// - `not_chain`: `NOT NOT ... a`, `n` prefix NOT, `n` levels and nodes;
+    /// - `not_minus_chain`: `NOT - NOT - ... a`, `n` prefix operators;
+    /// - `not_paren`: `NOT (NOT (...a))`, two levels per repeat;
+    /// - `and_paren_left`: `(((a AND a) AND a) AND a)`, `n` levels, one
+    ///   flat AND, one high;
+    /// - `and_paren_right`: `(a AND (a AND (...a)))`, `n` levels, `n` nodes.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -1641,6 +2118,19 @@ mod tests {
             "qual_binary_chain" => format!("a{}", " OPERATOR(+) a".repeat(n.saturating_sub(1))),
             "qual_name_parts" => format!("a OPERATOR({}+) a", "s.".repeat(n)),
             "qual_paren" => nest("OPERATOR(s.-) (", "a", ")", n / 2),
+            "and_chain" => format!("a{}", " AND a".repeat(n.saturating_sub(1))),
+            "or_chain" => format!("a{}", " OR a".repeat(n.saturating_sub(1))),
+            "and_not_chain" => format!("a{}", " AND NOT a".repeat(n.saturating_sub(1))),
+            "or_and_chain" => format!("a AND a{}", " OR a AND a".repeat(n.saturating_sub(1))),
+            "not_chain" => format!("{}a", "NOT ".repeat(n)),
+            "not_minus_chain" => format!(
+                "{}{}a",
+                "NOT - ".repeat(n / 2),
+                if n % 2 == 1 { "NOT " } else { "" }
+            ),
+            "not_paren" => nest("NOT (", "a", ")", n / 2),
+            "and_paren_left" => nest("(", "a", " AND a)", n),
+            "and_paren_right" => nest("(a AND ", "a", ")", n),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -1750,13 +2240,24 @@ mod tests {
             // A repeat is the operator and a `(`, two levels (its part's
             // level closes before the `(`), so 128 repeats.
             ("qual_paren", max),
+            // M2d-4: 256 prefix NOT are 256 levels and 256 nodes.
+            ("not_chain", max),
+            ("not_minus_chain", max),
+            // A repeat is a NOT and a `(`: two levels, so 128 repeats.
+            ("not_paren", max),
+            // 256 levels; the left AND flattens, so one node.
+            ("and_paren_left", max),
+            ("and_paren_right", max),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
                 "Ok",
                 "{shape} x{at_bound}"
             );
-            let past = if matches!(shape, "subscript_minus" | "minus_paren" | "qual_paren") {
+            let past = if matches!(
+                shape,
+                "subscript_minus" | "minus_paren" | "qual_paren" | "not_paren"
+            ) {
                 at_bound + 2
             } else {
                 at_bound + 1
@@ -1803,5 +2304,18 @@ mod tests {
             outcome_in_child("qual_name_parts 100000"),
             limit_at(7 + 11 + 2 * max)
         );
+        // M2d-4: the 257th prefix NOT.
+        assert_eq!(outcome_in_child("not_chain 100000"), limit_at(7 + 4 * max));
+        // A flat AND or OR has no bound on its terms: 5000 and 10^5 terms
+        // build iteratively, one or two high, and drop on the small stack.
+        for shape in ["and_chain", "or_chain", "and_not_chain", "or_and_chain"] {
+            for n in [5000, 100_000] {
+                assert_eq!(
+                    outcome_in_child(&format!("{shape} {n}")),
+                    "Ok",
+                    "{shape} x{n}"
+                );
+            }
+        }
     }
 }
