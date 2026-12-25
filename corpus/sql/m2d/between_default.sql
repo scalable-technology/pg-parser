@@ -1,0 +1,15 @@
+-- M2d review fix: DEFAULT is no operand of a BETWEEN's lower bound
+-- (corpus/negative/m2d/between_default_*), but a new a_expr inside the
+-- bound takes it, and so does the upper bound, as the oracle does.
+SELECT 1 BETWEEN (DEFAULT) AND 2;
+SELECT 1 BETWEEN CAST(DEFAULT AS int) AND 2;
+SELECT 1 BETWEEN a[DEFAULT] AND 2;
+SELECT 1 BETWEEN 1::numeric(DEFAULT) AND 2;
+SELECT 1 BETWEEN numeric(DEFAULT) 'x' AND 2;
+SELECT 1 BETWEEN - (DEFAULT) AND 2;
+SELECT 1 BETWEEN 0 + (DEFAULT) AND 2;
+SELECT 1 BETWEEN 0 AND DEFAULT;
+SELECT 1 BETWEEN 0 AND - DEFAULT;
+SELECT 1 BETWEEN 0 AND DEFAULT::int;
+SELECT 1 NOT BETWEEN SYMMETRIC 0 AND DEFAULT;
+SELECT DEFAULT BETWEEN 0 AND 1;

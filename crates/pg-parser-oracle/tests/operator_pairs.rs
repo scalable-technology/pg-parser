@@ -4,14 +4,16 @@
 //! (precedence table: `third_party/postgresql/gram.y`, the `%left` /
 //! `%nonassoc` / `%right` lines after "Precedence: lowest to highest").
 //! Each row has a stable id, a [`Shape`] and its SQL text. Later M2d slices
-//! extend this table; they never add a second one.
+//! extend this table; they never add a second one. (The review fix of M2d
+//! added 22 rows, A2: the other BETWEEN, ESCAPE and IS spellings, prefix
+//! `NOT_LA`, and more operator and quantifier mixes.)
 //!
 //! The test writes every ordered pair `(op1, op2)` of forms, op1 first in
 //! the text, as one complete statement in two variants, and parses each case
 //! with both parsers. It also writes each form alone, in two variants.
 //! [`pg_parser_oracle::classify`] (the same function `check --mode parse`
-//! uses) sorts each case into a bucket. 62 forms x (62 op2 forms + the form
-//! alone) x 2 variants = 7812 cases: 7688 pairs and 124 single forms.
+//! uses) sorts each case into a bucket. 84 forms x (84 op2 forms + the form
+//! alone) x 2 variants = 14280 cases: 14112 pairs and 168 single forms.
 //!
 //! # Shapes
 //!
@@ -91,8 +93,8 @@
 //! more keywords: `AS c`, `COLLATE c` (`any_name`) and `FROM c` are valid,
 //! `AS 1`, `COLLATE 1` and `FROM 1` are not.
 //!
-//! 62 forms x 491 keywords x 2 spellings x 2 variants = 121768 cases,
-//! 1964 a form. Every case runs (no sampling): about 6 s on a debug build
+//! 84 forms x 491 keywords x 2 spellings x 2 variants = 164976 cases,
+//! 1964 a form. Every case runs (no sampling): about 9 s on a debug build
 //! (aarch64), so no sampling rule is needed.
 //!
 //! Cases the oracle rejects stay in, unchanged: both rejecting is `equal`,
@@ -137,8 +139,41 @@
 //! that reduced past the barrier, or a label inside the list, would show
 //! as a mismatch or a fail-open.
 //!
-//! (6 ternary + 6 list forms) x 62 op2 forms x 2 variants = 1488 cases,
-//! 124 a form.
+//! (12 ternary + 12 list forms) x 84 op2 forms x 2 variants = 4032 cases,
+//! 168 a form.
+//!
+//! # Every operand kind in every operand slot (the M2d review fix)
+//!
+//! A fifth family, [`every_operand_kind_in_every_slot`]. The families above
+//! write every operand as a plain name (`a`, `b`, `c`), so none could see a
+//! slot that takes the wrong kind of operand. The review of M2d found two:
+//! `SELECT 1 BETWEEN DEFAULT AND 2` was accepted (gram.y's `b_expr` has no
+//! DEFAULT; a fail-open), and `SELECT a BETWEEN coalesce(b) AND c` was a
+//! syntax error (the oracle accepts the call; a mismatch). This family puts
+//! each operand kind ([`operand_kinds`]) in each operand slot of each form
+//! ([`operand_slots`]), one slot at a time, the other operands plain names,
+//! as one complete statement ([`case_operand`]):
+//!
+//! - **kinds**: DEFAULT, NULL, TRUE, FALSE, each constant kind (integer,
+//!   float, string, bit string, hex string, `$1`), a typed literal
+//!   `text 'x'`, `(k)`, `(DEFAULT)`, a cast `k::int`, a subscript `k[1]`,
+//!   `k.l`; each `Prefix` form over `k` (`- k`, `NOT between . k`) and
+//!   each `Postfix` form (`k IS NULL`, `k ::int`); and every kwlist.h
+//!   keyword (lower case) alone (`default`, `abort`) and in three call
+//!   shapes, `kw(k)`, `kw(k, 1)` and `kw()`. 2011 kinds.
+//! - **slots**: the left operand; each `{}` inside the form (a BETWEEN's
+//!   lower bound, an ESCAPE form's pattern, the first and the later IN
+//!   element, the ANY operand); the right operand (a BETWEEN's upper bound,
+//!   the ESCAPE operand, the AT TIME ZONE zone, a prefix or `OPERATOR`
+//!   operand); and, for a ternary form, six contexts in its first `{}`
+//!   ([`LOWER_CONTEXTS`]): after `-`, `m +`, `OPERATOR(+)` and
+//!   `m IS DISTINCT FROM`, before `::int` and `IS DOCUMENT`
+//!   (`SELECT a BETWEEN m + DEFAULT AND b`). 222 slots.
+//!
+//! No sampling: 222 slots x 2011 kinds = 446442 cases, about 23 s on a
+//! debug build (aarch64). The keyword kinds are lower case only: the
+//! keyword family above already sweeps both spellings, and the lexer folds
+//! case before the grammar sees a keyword.
 //!
 //! # The gate
 //!
@@ -155,8 +190,10 @@
 //!   `kw:total unsupported=<n>`, with the same gate and ratchet. One line
 //!   per form, so the slice that builds a form lowers that form's line.
 //! - The slot family too: `slot:<id> unsupported=<n>` per `Ternary` or
-//!   `List` form (124 cases a line) and `slot:total unsupported=<n>`. A
+//!   `List` form (168 cases a line) and `slot:total unsupported=<n>`. A
 //!   `slot:` line for a form of another shape is an error.
+//! - The operand-kind family: `operand:<id> unsupported=<n>` per form (its
+//!   slots x 2011 kinds a line) and `operand:total unsupported=<n>`.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
 //! `corpus/keyword-contexts-baseline.txt`: a count above its line fails; a
@@ -168,25 +205,44 @@
 //! regression back up to the old count is not caught. Run with
 //! `--nocapture` to see the notice and the tables.
 //!
-//! # Why the rest is Unsupported (M2d-10)
+//! # Why the rest is Unsupported (M2d-10, the review fix)
 //!
 //! Every Unsupported case must match a row of [`REASONS`]: its family,
 //! pg-parser's `Error::Unsupported` context, the token it stopped at (in
 //! upper case) and the oracle's verdict. A case no row explains fails the
 //! test, so a new kind of Unsupported cannot hide under a baseline line.
-//! At M2d-10 (2017 cases, all three families):
+//! At the review fix, the first four families (2847 cases):
 //!
 //! | Family | Stops at | Example | Cases | Oracle accepts | Why it is not built or not proven Syntax |
 //! | --- | --- | --- | --- | --- | --- |
-//! | `kw` | `FROM` `WHERE` `HAVING` `INTO` `LIMIT` `OFFSET` | `SELECT a + b from c` | 744 | 744 | the SELECT clauses are M3 |
-//! | `kw` | `GROUP` `ORDER` `WINDOW` `FETCH` `FOR` `UNION` `INTERSECT` `EXCEPT` | `SELECT a + b group c` | 992 | 0 | the oracle wants `GROUP BY`, `ORDER BY`, a window name and `AS`, ...; proving that needs each clause's grammar (M3), and `after_target` reads one token past the keyword |
-//! | `kw` | `OPERATOR` after a whole target | `SELECT a + b operator c` | 76 | 0 | `OPERATOR` with no `(` is a syntax error at the next token; `after_target` leaves every operator-start keyword Unsupported |
-//! | `kw` | `OPERATOR` after a nonassociative form's right operand | `SELECT a < b operator` | 96 | 0 | the reported item "an operator keyword after a nonassociative operator" (`a < b like`): the reduce cannot tell a syntax error from grammar not built |
-//! | pairs | `(` after a postfix or list form | `SELECT a IS NULL (- b)` | 105 | 0 | `after_target` does not know which form ended the target; after a name or a type a `(` starts a call or a modifier list (M2e) |
-//! | `slot` | `ALL` in a BETWEEN lower bound | `SELECT a BETWEEN b < ALL (c) AND d` | 4 | 0 | the reported item `SELECT - ALL`: b_expr has no subquery_Op, and `ALL` at an expression start is Unsupported |
+//! | `kw` | `FROM` `WHERE` `HAVING` `INTO` `LIMIT` `OFFSET` | `SELECT a + b from c` | 1008 | 1008 | the SELECT clauses are M3 |
+//! | `kw` | `GROUP` `ORDER` `WINDOW` `FETCH` `FOR` `UNION` `INTERSECT` `EXCEPT` | `SELECT a + b group c` | 1344 | 0 | the oracle wants `GROUP BY`, `ORDER BY`, a window name and `AS`, ...; proving that needs each clause's grammar (M3), and `after_target` reads one token past the keyword |
+//! | `kw` | `OPERATOR` after a whole target | `SELECT a + b operator c` | 106 | 0 | `OPERATOR` with no `(` is a syntax error at the next token; `after_target` leaves every operator-start keyword Unsupported |
+//! | `kw` | `OPERATOR` after a nonassociative form's right operand | `SELECT a < b operator` | 124 | 0 | the reported item "an operator keyword after a nonassociative operator" (`a < b like`): the reduce cannot tell a syntax error from grammar not built |
+//! | pairs | `(` after a postfix or list form | `SELECT a IS NULL (- b)` | 216 | 0 | `after_target` does not know which form ended the target; after a name or a type a `(` starts a call or a modifier list (M2e) |
+//! | pairs | `.` after `NOT_LA BETWEEN` | `SELECT a IS NULL NOT between . b` | 37 | 0 | `NOT` before `between` is `NOT_LA`, so the BETWEEN form starts and its lower bound starts at `.`, which an expression start leaves Unsupported |
+//! | `slot` | `ALL` in a BETWEEN lower bound | `SELECT a BETWEEN b < ALL (c) AND d` | 12 | 0 | the reported item `SELECT - ALL`: b_expr has no subquery_Op, and `ALL` at an expression start is Unsupported |
 //!
-//! No case stops at a subquery, a row, `IS JSON`, a function call or
-//! `ARRAY`: the form table writes none of them.
+//! The operand-kind family (293786 of its 446442 cases; the test prints a
+//! count per row). Almost all are a call or a construct of a later
+//! milestone; the rest is where pg-parser does not yet prove the oracle's
+//! syntax error, always Unsupported, never accepted:
+//!
+//! | Stops at | Example | Oracle accepts | Why |
+//! | --- | --- | --- | --- |
+//! | a call's `(` | `SELECT abort(k) + a` | both | function calls are M2e |
+//! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN coalesce(k) AND b`, `SELECT a IN (between(k), b)` | both | a call (M2e); after a keyword that is no function name the oracle rejects, which needs the call grammar to prove |
+//! | a SQL value function | `SELECT current_date + a` | both | M2e |
+//! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
+//! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
+//! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
+//! | `,` of a row after `NOT` | `SELECT not(k, 1) + a` | both | `NOT (k, 1)` is a row (M2e) |
+//! | the operator of a `List` form before `(select` | `SELECT a IN (select)` | both | a subquery (M3) |
+//! | `::` after `SYMMETRIC` | `SELECT a BETWEEN asymmetric::int AND b` | no | the lower bound starts at `::` |
+//! | a binary operator after `NOT` | `SELECT not / a` | no | an operator token at an expression start |
+//!
+//! No case of the first four families stops at a subquery, a row, `IS
+//! JSON`, a function call or `ARRAY`: the form table writes none of them.
 //!
 //! # What the oracle showed (pg_query 6.1.1)
 //!
@@ -196,8 +252,9 @@
 //! syntax errors; `SELECT a IS NULL IS NULL`, `SELECT - a IS NULL` and
 //! `SELECT a = ANY (b) = c` are accepted. The per-shape-pair table this test
 //! prints (`--nocapture`) has the oracle's accept and reject counts for
-//! every pair class, and per shape for the single forms. Of the 7688 pairs
-//! the oracle accepts 7276 and rejects 412; it accepts all 124 single forms.
+//! every pair class, and per shape for the single forms. Of the 14112 pairs
+//! the oracle accepts 13241 and rejects 871; it accepts all 168 single
+//! forms.
 //!
 //! At M2d-0 (main 4f818de, no operators in pg-parser) the sweep gave
 //! equal=4 both-reject=6 unsupported=7802 mismatch=0 fail-open=0 depth=0
@@ -223,6 +280,7 @@ struct Reason {
 }
 
 const AFTER_TARGET: &str = "token after a target";
+const AFTER_OPERAND: &str = "token after an operand";
 
 /// Every reason a case of this test may be Unsupported (M2d-10). A case
 /// that matches no row fails the test.
@@ -278,6 +336,207 @@ const REASONS: &[Reason] = &[
         oracle_ok: false,
         label: "ALL in a BETWEEN lower bound",
     },
+    Reason {
+        family: Family::Pairs,
+        context: "expression",
+        tokens: &["."],
+        oracle_ok: false,
+        label: ". after NOT_LA BETWEEN",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "function call",
+        tokens: &["("],
+        oracle_ok: true,
+        label: "a call (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "function call",
+        tokens: &["("],
+        oracle_ok: false,
+        label: "a call, rejected around it",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_TARGET,
+        tokens: &["("],
+        oracle_ok: true,
+        label: "( after a whole target, a call (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_TARGET,
+        tokens: &["("],
+        oracle_ok: false,
+        label: "( after a whole target, no function name",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_OPERAND,
+        tokens: &["("],
+        oracle_ok: true,
+        label: "( in a lower bound, a call (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_OPERAND,
+        tokens: &["("],
+        oracle_ok: false,
+        label: "( in a lower bound, no function name",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: VALUE_FUNCTIONS,
+        oracle_ok: true,
+        label: "a SQL value function (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: VALUE_FUNCTIONS,
+        oracle_ok: false,
+        label: "a SQL value function, then a call",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: &[
+            "ALL", "DISTINCT", "FROM", "HAVING", "LIMIT", "OFFSET", "WHERE",
+        ],
+        oracle_ok: true,
+        label: "SELECT ALL, DISTINCT or a clause first (M3)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: OTHER_STARTS,
+        oracle_ok: false,
+        label: "a reserved keyword that starts another construct",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_TARGET,
+        tokens: &["AND", "OR", "BETWEEN", "LIKE", "ILIKE"],
+        oracle_ok: true,
+        label: "a label keyword before a clause (M3)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: AFTER_TARGET,
+        tokens: &["AND", "OR", "BETWEEN", "LIKE", "ILIKE"],
+        oracle_ok: false,
+        label: "a label keyword before a clause keyword, then a name",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "token inside parentheses",
+        tokens: &[","],
+        oracle_ok: true,
+        label: "a row after NOT (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "token inside parentheses",
+        tokens: &[","],
+        oracle_ok: false,
+        label: "a row after NOT, rejected around it",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "token inside parentheses",
+        tokens: &["("],
+        oracle_ok: true,
+        label: "( in a list element, a call (M2e)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "token inside parentheses",
+        tokens: &["("],
+        oracle_ok: false,
+        label: "( in a list element, no function name",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "a subquery after IN or ANY",
+        tokens: SUBQUERY_OPS,
+        oracle_ok: true,
+        label: "a subquery, `a IN (select)` (M3)",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "a subquery after IN or ANY",
+        tokens: SUBQUERY_OPS,
+        oracle_ok: false,
+        label: "a subquery start, `a IN (select())`",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: &["::"],
+        oracle_ok: false,
+        label: ":: after SYMMETRIC or ASYMMETRIC",
+    },
+    Reason {
+        family: Family::Operands,
+        context: "expression",
+        tokens: &["/", "%", "^", "<", ">", "=", "<=", ">=", "<>", "!="],
+        oracle_ok: false,
+        label: "a binary operator after NOT",
+    },
+];
+
+/// The first token of each `List` form, where pg-parser reports a
+/// subquery after IN or ANY.
+const SUBQUERY_OPS: &[&str] = &[
+    "IN", "NOT", "=", "<", "<>", ">=", "LIKE", "ILIKE", "OPERATOR",
+];
+
+/// The SQL value functions of gram.y's `func_expr_common_subexpr` that
+/// are reserved keywords: `SELECT current_date + a`.
+const VALUE_FUNCTIONS: &[&str] = &[
+    "CURRENT_CATALOG",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_SCHEMA",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "SESSION_USER",
+    "SYSTEM_USER",
+    "USER",
+];
+
+/// The reserved keywords that start no operand here but another construct
+/// (a clause, a subquery, `ARRAY`, `CASE`, ...), so pg-parser does not yet
+/// prove the syntax error the oracle gives.
+const OTHER_STARTS: &[&str] = &[
+    "ALL",
+    "ARRAY",
+    "CASE",
+    "DISTINCT",
+    "EXCEPT",
+    "FETCH",
+    "FOR",
+    "FROM",
+    "GROUP",
+    "HAVING",
+    "INTERSECT",
+    "INTO",
+    "LIMIT",
+    "OFFSET",
+    "ORDER",
+    "SELECT",
+    "TABLE",
+    "UNION",
+    "UNIQUE",
+    "VARIADIC",
+    "WHERE",
+    "WINDOW",
+    "WITH",
 ];
 
 /// The row of [`REASONS`] that explains an Unsupported case, if one does.
@@ -462,6 +721,22 @@ const FORMS: &[Form] = &[
     form("between-asymmetric", Ternary, "BETWEEN ASYMMETRIC {} AND"),
     form("like-escape", Ternary, "LIKE {} ESCAPE"),
     form("similar-escape", Ternary, "SIMILAR TO {} ESCAPE"),
+    // The review fix of M2d (A2): the rest of BETWEEN's and ESCAPE's
+    // spellings.
+    form(
+        "not-between-symmetric",
+        Ternary,
+        "NOT BETWEEN SYMMETRIC {} AND",
+    ),
+    form(
+        "not-between-asymmetric",
+        Ternary,
+        "NOT BETWEEN ASYMMETRIC {} AND",
+    ),
+    form("ilike-escape", Ternary, "ILIKE {} ESCAPE"),
+    form("not-like-escape", Ternary, "NOT LIKE {} ESCAPE"),
+    form("not-ilike-escape", Ternary, "NOT ILIKE {} ESCAPE"),
+    form("not-similar-escape", Ternary, "NOT SIMILAR TO {} ESCAPE"),
     // Postfix. `::int` was built in M2c; it is here so later slices test
     // mixes with casts.
     form("is-null", Postfix, "IS NULL"),
@@ -477,6 +752,16 @@ const FORMS: &[Form] = &[
     form("is-normalized", Postfix, "IS NORMALIZED"),
     form("is-nfc-normalized", Postfix, "IS NFC NORMALIZED"),
     form("is-not-nfkd-normalized", Postfix, "IS NOT NFKD NORMALIZED"),
+    // The review fix of M2d (A2): the other IS spellings.
+    form("is-not-false", Postfix, "IS NOT FALSE"),
+    form("is-not-document", Postfix, "IS NOT DOCUMENT"),
+    form("is-not-normalized", Postfix, "IS NOT NORMALIZED"),
+    form("is-nfd-normalized", Postfix, "IS NFD NORMALIZED"),
+    form("is-nfkc-normalized", Postfix, "IS NFKC NORMALIZED"),
+    form("is-nfkd-normalized", Postfix, "IS NFKD NORMALIZED"),
+    form("is-not-nfc-normalized", Postfix, "IS NOT NFC NORMALIZED"),
+    form("is-not-nfd-normalized", Postfix, "IS NOT NFD NORMALIZED"),
+    form("is-not-nfkc-normalized", Postfix, "IS NOT NFKC NORMALIZED"),
     form("collate", Postfix, "COLLATE \"C\""),
     form("at-local", Postfix, "AT LOCAL"),
     form("cast", Postfix, "::int"),
@@ -486,6 +771,10 @@ const FORMS: &[Form] = &[
     form("not", Prefix, "NOT"),
     form("prefix-tilde", Prefix, "~"),
     form("operator-minus", Prefix, "OPERATOR(pg_catalog.-)"),
+    // `NOT` before `BETWEEN` is scan.l's `NOT_LA` (parser.c's lookahead),
+    // and gram.y has `NOT_LA a_expr %prec NOT`: BETWEEN is a col_name
+    // keyword, so `between . a` is a column reference (review fix, A2).
+    form("not-la", Prefix, "NOT between ."),
     // List and array: operands inside their own parentheses.
     form("in", List, "IN ({}, {})"),
     form("not-in", List, "NOT IN ({})"),
@@ -493,6 +782,13 @@ const FORMS: &[Form] = &[
     form("lt-all", List, "< ALL ({})"),
     form("like-any", List, "LIKE ANY ({})"),
     form("eq-some", List, "= SOME ({})"),
+    // The review fix of M2d (A2): more operator and quantifier mixes.
+    form("ilike-any", List, "ILIKE ANY ({})"),
+    form("not-like-all", List, "NOT LIKE ALL ({})"),
+    form("not-ilike-all", List, "NOT ILIKE ALL ({})"),
+    form("ne-all", List, "<> ALL ({})"),
+    form("gt-some", List, ">= SOME ({})"),
+    form("operator-some", List, "OPERATOR(pg_catalog.=) SOME ({})"),
 ];
 
 /// The two ways a pair is written. See the module doc.
@@ -940,9 +1236,17 @@ enum Family {
     /// An operator inside a ternary or list form's slot: `slot:<id>` and
     /// `slot:total`, for the `Ternary` and `List` forms only.
     Slots,
+    /// Each operand kind in each operand slot of a form: `operand:<id>` and
+    /// `operand:total`.
+    Operands,
 }
 
-const FAMILIES: [Family; 3] = [Family::Pairs, Family::Keywords, Family::Slots];
+const FAMILIES: [Family; 4] = [
+    Family::Pairs,
+    Family::Keywords,
+    Family::Slots,
+    Family::Operands,
+];
 
 impl Family {
     /// The baseline key of a form id (or of `total`) in this family.
@@ -951,6 +1255,7 @@ impl Family {
             Family::Pairs => id.to_owned(),
             Family::Keywords => format!("kw:{id}"),
             Family::Slots => format!("slot:{id}"),
+            Family::Operands => format!("operand:{id}"),
         }
     }
 
@@ -960,6 +1265,8 @@ impl Family {
             (Family::Keywords, id)
         } else if let Some(id) = key.strip_prefix("slot:") {
             (Family::Slots, id)
+        } else if let Some(id) = key.strip_prefix("operand:") {
+            (Family::Operands, id)
         } else {
             (Family::Pairs, key)
         }
@@ -970,6 +1277,7 @@ impl Family {
             Family::Pairs => 0,
             Family::Keywords => 1,
             Family::Slots => 2,
+            Family::Operands => 3,
         }
     }
 
@@ -987,6 +1295,7 @@ struct Baseline {
     pairs: Vec<usize>,
     keywords: Vec<usize>,
     slots: Vec<usize>,
+    operands: Vec<usize>,
 }
 
 /// The baseline file: `<op1-id> unsupported=<n>` per form, then
@@ -996,12 +1305,13 @@ struct Baseline {
 /// appear (a `slot:` line only for a `Ternary` form), and each `total` must
 /// be the sum of its family's lines.
 fn parse_baseline(text: &str) -> Result<Baseline, String> {
-    let mut counts: [Vec<Option<usize>>; 3] = [
+    let mut counts: [Vec<Option<usize>>; 4] = [
+        vec![None; FORMS.len()],
         vec![None; FORMS.len()],
         vec![None; FORMS.len()],
         vec![None; FORMS.len()],
     ];
-    let mut totals: [Option<usize>; 3] = [None, None, None];
+    let mut totals: [Option<usize>; 4] = [None; 4];
     for (no, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1040,7 +1350,7 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
             return Err(format!("{BASELINE_PATH}:{}: {key} appears twice", no + 1));
         }
     }
-    let mut pinned: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut pinned: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for family in FAMILIES {
         let f = family.index();
         let lines: Vec<usize> = counts[f]
@@ -1065,11 +1375,12 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
         }
         pinned[f] = lines;
     }
-    let [pairs, keywords, slots] = pinned;
+    let [pairs, keywords, slots, operands] = pinned;
     Ok(Baseline {
         pairs,
         keywords,
         slots,
+        operands,
     })
 }
 
@@ -1212,6 +1523,293 @@ fn print_slot_tables(tally: &SlotTally) {
     }
 }
 
+/// What an operand kind of the operand-kind family is. See the module doc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindClass {
+    /// [`VALUE_KINDS`]: DEFAULT, the constants, a typed literal, a
+    /// parenthesis, a cast, a subscript, a qualified name.
+    Value,
+    /// A [`Shape::Prefix`] form over `k`.
+    Prefix,
+    /// A [`Shape::Postfix`] form over `k`.
+    Postfix,
+    /// A kwlist.h keyword alone, as a name: `abort`, `default`.
+    Keyword,
+    /// A call shape of a kwlist.h keyword: `kw(k)`, `kw(k, 1)`, `kw()`.
+    Call,
+}
+
+const KIND_CLASSES: [KindClass; 5] = [
+    KindClass::Value,
+    KindClass::Prefix,
+    KindClass::Postfix,
+    KindClass::Keyword,
+    KindClass::Call,
+];
+
+/// One operand kind: an id for the failure lines, its class and its text.
+struct OperandKind {
+    id: String,
+    class: KindClass,
+    text: String,
+}
+
+/// The operand kinds that are no form and no call. Their own names are
+/// `k` and `l`, so a case reads apart from the form's `a`, `b`, ...
+const VALUE_KINDS: &[(&str, &str)] = &[
+    ("default", "DEFAULT"),
+    ("null", "NULL"),
+    ("true", "TRUE"),
+    ("false", "FALSE"),
+    ("integer", "1"),
+    ("float", "1.5"),
+    ("string", "'x'"),
+    ("bit-string", "B'101'"),
+    ("hex-string", "X'1F'"),
+    ("param", "$1"),
+    ("typed-literal", "text 'x'"),
+    ("paren", "(k)"),
+    ("paren-default", "(DEFAULT)"),
+    ("cast", "k::int"),
+    ("subscript", "k[1]"),
+    ("qualified", "k.l"),
+];
+
+/// The call shapes, `{}` the keyword.
+const CALL_SHAPES: [&str; 3] = ["{}(k)", "{}(k, 1)", "{}()"];
+
+/// Every operand kind: [`VALUE_KINDS`], each prefix and postfix form of
+/// [`FORMS`] over `k`, and every kwlist.h keyword (lower case) alone and
+/// in the three [`CALL_SHAPES`].
+fn operand_kinds() -> Vec<OperandKind> {
+    let mut kinds: Vec<OperandKind> = VALUE_KINDS
+        .iter()
+        .map(|(id, text)| OperandKind {
+            id: (*id).to_owned(),
+            class: KindClass::Value,
+            text: (*text).to_owned(),
+        })
+        .collect();
+    for f in FORMS {
+        let (class, text) = match f.shape {
+            Shape::Prefix => (KindClass::Prefix, format!("{} k", f.text)),
+            Shape::Postfix => (KindClass::Postfix, format!("k {}", f.text)),
+            _ => continue,
+        };
+        kinds.push(OperandKind {
+            id: f.id.to_owned(),
+            class,
+            text,
+        });
+    }
+    for (kw, _) in kwlist_keywords() {
+        kinds.push(OperandKind {
+            id: kw.clone(),
+            class: KindClass::Keyword,
+            text: kw.clone(),
+        });
+        for shape in CALL_SHAPES {
+            let text = shape.replace("{}", &kw);
+            kinds.push(OperandKind {
+                id: text.clone(),
+                class: KindClass::Call,
+                text,
+            });
+        }
+    }
+    kinds
+}
+
+/// The contexts a kind takes inside a ternary form's slot, `{}` the kind:
+/// in a BETWEEN's lower bound (gram.y's `b_expr`), after a prefix operator,
+/// a binary operator, `OPERATOR(+)` or `IS DISTINCT FROM`, and before a
+/// cast or `IS DOCUMENT`.
+const LOWER_CONTEXTS: [&str; 6] = [
+    "- {}",
+    "m + {}",
+    "OPERATOR(+) {}",
+    "m IS DISTINCT FROM {}",
+    "{}::int",
+    "{} IS DOCUMENT",
+];
+
+/// Where the operand-kind family puts the kind in a form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperandSlot {
+    /// The left operand.
+    Left,
+    /// The `n`th `{}` inside the form: BETWEEN's lower bound, the pattern
+    /// of an ESCAPE form, an IN element, the ANY operand.
+    Inside(usize),
+    /// The right operand: a BETWEEN's upper bound, the ESCAPE operand, the
+    /// AT TIME ZONE zone, a prefix or `OPERATOR` operand.
+    Right,
+    /// The first `{}` of a ternary form, in the [`LOWER_CONTEXTS`] entry.
+    Lower(usize),
+}
+
+const SLOT_LABELS: [&str; 4] = ["left", "inside", "right", "lower"];
+
+impl OperandSlot {
+    fn label_index(self) -> usize {
+        match self {
+            OperandSlot::Left => 0,
+            OperandSlot::Inside(_) => 1,
+            OperandSlot::Right => 2,
+            OperandSlot::Lower(_) => 3,
+        }
+    }
+}
+
+/// Every operand slot of `form`, in text order, then the lower-bound
+/// contexts of a ternary form.
+fn operand_slots(form: &Form) -> Vec<OperandSlot> {
+    let mut slots = Vec::new();
+    if form.shape.takes_left() {
+        slots.push(OperandSlot::Left);
+    }
+    slots.extend((0..form.text.matches("{}").count()).map(OperandSlot::Inside));
+    if form.shape.takes_right() {
+        slots.push(OperandSlot::Right);
+    }
+    if form.shape == Shape::Ternary {
+        slots.extend((0..LOWER_CONTEXTS.len()).map(OperandSlot::Lower));
+    }
+    slots
+}
+
+/// The statement for `kind` in `slot` of `form`: the form's single
+/// expression ([`single_expr`]) with `kind` in place of one operand name.
+fn case_operand(form: &Form, slot: OperandSlot, kind: &str) -> String {
+    let mut names = Names(0);
+    let operand = |here: bool, names: &mut Names| {
+        if here {
+            kind.to_owned()
+        } else {
+            names.next()
+        }
+    };
+    let mut x = String::new();
+    if form.shape.takes_left() {
+        x.push_str(&operand(slot == OperandSlot::Left, &mut names));
+        x.push(' ');
+    }
+    let mut parts = form.text.split("{}");
+    x.push_str(parts.next().unwrap_or_default());
+    for (i, rest) in parts.enumerate() {
+        match slot {
+            OperandSlot::Lower(c) if i == 0 => {
+                x.push_str(&LOWER_CONTEXTS[c].replace("{}", kind));
+            }
+            _ => x.push_str(&operand(slot == OperandSlot::Inside(i), &mut names)),
+        }
+        x.push_str(rest);
+    }
+    if form.shape.takes_right() {
+        x.push(' ');
+        x.push_str(&operand(slot == OperandSlot::Right, &mut names));
+    }
+    format!("SELECT {x}")
+}
+
+/// Every count of the operand-kind family: per form (the `operand:`
+/// baseline lines), and per kind class and slot.
+struct OperandTally {
+    by_form: Vec<Counts>,
+    /// `[kind class][slot]`, in [`KIND_CLASSES`] and [`SLOT_LABELS`] order,
+    /// with the oracle accepts among them.
+    by_class: [[Counts; 4]; 5],
+    oracle_ok_by_class: [[usize; 4]; 5],
+    /// One line per failing case, for the failure message.
+    failures: Vec<String>,
+}
+
+impl OperandTally {
+    fn new() -> Self {
+        OperandTally {
+            by_form: vec![Counts::default(); FORMS.len()],
+            by_class: [[Counts::default(); 4]; 5],
+            oracle_ok_by_class: [[0; 4]; 5],
+            failures: Vec::new(),
+        }
+    }
+
+    /// Count one case: `kind` in `slot` of form `op`.
+    fn record(
+        &mut self,
+        op: usize,
+        kind: &OperandKind,
+        slot: OperandSlot,
+        sql: &str,
+        oracle_ok: bool,
+        o: &Outcome,
+    ) {
+        self.by_form[op].add(oracle_ok, o);
+        let class = kind.class;
+        let c = KIND_CLASSES
+            .iter()
+            .position(|&x| x == class)
+            .unwrap_or_else(|| panic!("{class:?} not in KIND_CLASSES"));
+        let s = slot.label_index();
+        self.by_class[c][s].add(oracle_ok, o);
+        if oracle_ok {
+            self.oracle_ok_by_class[c][s] += 1;
+        }
+        if let Some(d) = failure_detail(o) {
+            self.failures.push(format!(
+                "operand:{} {slot:?} {} {sql:?}: {d}",
+                FORMS[op].id, kind.id
+            ));
+        }
+    }
+}
+
+/// Cases per `operand:` baseline line of `form`: every kind in every slot.
+fn per_form_operand(form: &Form, kinds: usize) -> usize {
+    operand_slots(form).len() * kinds
+}
+
+fn run_operand_sweep() -> (OperandTally, Reasons) {
+    let kinds = operand_kinds();
+    let mut tally = OperandTally::new();
+    let mut reasons = Reasons::new();
+    for (i, form) in FORMS.iter().enumerate() {
+        for slot in operand_slots(form) {
+            for kind in &kinds {
+                let sql = case_operand(form, slot, &kind.text);
+                let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
+                let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
+                let outcome = classify(&sql, &oracle, &pure);
+                tally.record(i, kind, slot, &sql, oracle.is_ok(), &outcome);
+                reasons.record(Family::Operands, &sql, oracle.is_ok(), &pure);
+            }
+        }
+    }
+    (tally, reasons)
+}
+
+fn print_operand_tables(tally: &OperandTally) {
+    header("operand: form");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        row(&Family::Operands.key(form.id), c);
+    }
+    row("operand:total", &sum_counts(&tally.by_form));
+    println!();
+    println!("per kind class and slot: cases, oracle accepts");
+    header("operand: class");
+    for (c, class) in KIND_CLASSES.iter().enumerate() {
+        for (s, slot) in SLOT_LABELS.iter().enumerate() {
+            let counts = &tally.by_class[c][s];
+            let label = format!(
+                "{class:?}/{slot} ok={}/{}",
+                tally.oracle_ok_by_class[c][s],
+                counts.total()
+            );
+            row(&label, counts);
+        }
+    }
+}
+
 fn print_keyword_tables(tally: &KwTally) {
     header("kw: form");
     for (form, c) in FORMS.iter().zip(&tally.by_form) {
@@ -1313,7 +1911,7 @@ fn form_table_is_well_formed() {
             f.id
         );
         assert!(
-            f.id != "total" && !f.id.contains(' ') && !f.id.starts_with("kw:"),
+            f.id != "total" && !f.id.contains(' ') && !f.id.contains(':'),
             "form id {:?} cannot be a baseline id",
             f.id
         );
@@ -1665,7 +2263,7 @@ fn slot_cases_compose_as_documented() {
         );
     }
     let slotted = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
-    assert_eq!(slotted, 12, "the ternary and list forms");
+    assert_eq!(slotted, 24, "the ternary and list forms");
 }
 
 /// The slot family: every form inside every ternary or list form's slot,
@@ -1716,6 +2314,164 @@ fn every_form_inside_every_ternary_slot() {
     reasons.check(Family::Slots);
 }
 
+/// The operand cases compose as the module doc says.
+#[test]
+fn operand_cases_compose_as_documented() {
+    let by_id = |id: &str| {
+        FORMS
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("no form {id}"))
+    };
+    let cases = [
+        ("plus", OperandSlot::Left, "DEFAULT", "SELECT DEFAULT + a"),
+        ("plus", OperandSlot::Right, "k[1]", "SELECT a + k[1]"),
+        (
+            "between",
+            OperandSlot::Inside(0),
+            "DEFAULT",
+            "SELECT a BETWEEN DEFAULT AND b",
+        ),
+        (
+            "between",
+            OperandSlot::Right,
+            "DEFAULT",
+            "SELECT a BETWEEN b AND DEFAULT",
+        ),
+        (
+            "not-between-symmetric",
+            OperandSlot::Lower(1),
+            "coalesce(k)",
+            "SELECT a NOT BETWEEN SYMMETRIC m + coalesce(k) AND b",
+        ),
+        (
+            "between",
+            OperandSlot::Lower(4),
+            "k IS NULL",
+            "SELECT a BETWEEN k IS NULL::int AND b",
+        ),
+        ("in", OperandSlot::Inside(0), "1.5", "SELECT a IN (1.5, b)"),
+        ("in", OperandSlot::Inside(1), "$1", "SELECT a IN (b, $1)"),
+        (
+            "eq-any",
+            OperandSlot::Inside(0),
+            "k.l",
+            "SELECT a = ANY (k.l)",
+        ),
+        (
+            "like-escape",
+            OperandSlot::Right,
+            "'x'",
+            "SELECT a LIKE b ESCAPE 'x'",
+        ),
+        (
+            "at-time-zone",
+            OperandSlot::Right,
+            "row()",
+            "SELECT a AT TIME ZONE row()",
+        ),
+        ("neg", OperandSlot::Right, "NULL", "SELECT - NULL"),
+        (
+            "operator-minus",
+            OperandSlot::Right,
+            "TRUE",
+            "SELECT OPERATOR(pg_catalog.-) TRUE",
+        ),
+        (
+            "cast",
+            OperandSlot::Left,
+            "text 'x'",
+            "SELECT text 'x' ::int",
+        ),
+    ];
+    for (id, slot, kind, sql) in cases {
+        assert_eq!(case_operand(by_id(id), slot, kind), sql, "{id} {slot:?}");
+    }
+    assert_eq!(
+        operand_slots(by_id("between")),
+        [
+            vec![
+                OperandSlot::Left,
+                OperandSlot::Inside(0),
+                OperandSlot::Right
+            ],
+            (0..LOWER_CONTEXTS.len()).map(OperandSlot::Lower).collect(),
+        ]
+        .concat()
+    );
+    assert_eq!(
+        operand_slots(by_id("in")),
+        [
+            OperandSlot::Left,
+            OperandSlot::Inside(0),
+            OperandSlot::Inside(1)
+        ]
+    );
+    assert_eq!(operand_slots(by_id("is-null")), [OperandSlot::Left]);
+    assert_eq!(operand_slots(by_id("not")), [OperandSlot::Right]);
+    let kinds = operand_kinds();
+    let calls = kinds.iter().filter(|k| k.class == KindClass::Call).count();
+    assert_eq!(calls, KEYWORD_COUNT * CALL_SHAPES.len(), "call kinds");
+    let keywords = kinds
+        .iter()
+        .filter(|k| k.class == KindClass::Keyword)
+        .count();
+    assert_eq!(keywords, KEYWORD_COUNT, "keyword kinds");
+    for (class, shape) in [(KindClass::Prefix, Prefix), (KindClass::Postfix, Postfix)] {
+        let n = kinds.iter().filter(|k| k.class == class).count();
+        let forms = FORMS.iter().filter(|f| f.shape == shape).count();
+        assert_eq!(n, forms, "{class:?} kinds");
+    }
+    assert!(kinds.iter().any(|k| k.text == "DEFAULT"));
+    assert!(kinds.iter().any(|k| k.text == "coalesce(k, 1)"));
+}
+
+/// The operand-kind family: every operand kind in every operand slot of
+/// every form, gated by the `operand:` baseline lines.
+#[test]
+fn every_operand_kind_in_every_slot() {
+    let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
+    let started = std::time::Instant::now();
+    let (tally, reasons) = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(s, run_operand_sweep)
+            .expect("start the sweep thread")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    });
+    println!("operand sweep: {:?}", started.elapsed());
+    print_operand_tables(&tally);
+
+    let kinds = operand_kinds().len();
+    let want: usize = FORMS.iter().map(|f| per_form_operand(f, kinds)).sum();
+    let total = sum_counts(&tally.by_form);
+    assert_eq!(total.total(), want, "cases generated");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        assert_eq!(
+            c.total(),
+            per_form_operand(form, kinds),
+            "operand:{}: one case per kind and slot",
+            form.id
+        );
+    }
+
+    match gate(
+        Family::Operands,
+        &tally.by_form,
+        &tally.failures,
+        &baseline.operands,
+    ) {
+        Ok(notices) => {
+            for n in notices {
+                println!("{n}");
+            }
+        }
+        Err(failures) => panic!("operand-kind gate failed:\n{}", failures.join("\n")),
+    }
+    reasons.check(Family::Operands);
+}
+
 /// The first form a family covers.
 fn first_covered(family: Family) -> &'static Form {
     FORMS
@@ -1754,6 +2510,7 @@ fn baseline_parser_is_strict() {
             pairs: vec![1; FORMS.len()],
             keywords: vec![1; FORMS.len()],
             slots,
+            operands: vec![1; FORMS.len()],
         })
     );
     for family in FAMILIES {
@@ -1831,10 +2588,21 @@ fn gate_is_a_ratchet() {
         true,
         &Outcome::Unsupported,
     );
+    let kinds = operand_kinds();
+    let mut operands = OperandTally::new();
+    operands.record(
+        0,
+        &kinds[0],
+        OperandSlot::Left,
+        "SELECT DEFAULT + a",
+        true,
+        &Outcome::Unsupported,
+    );
     for (family, at, by_form, failures) in [
         (Family::Pairs, 0, &pairs.by_op1, &pairs.failures),
         (Family::Keywords, 0, &keywords.by_form, &keywords.failures),
         (Family::Slots, between, &slots.by_form, &slots.failures),
+        (Family::Operands, 0, &operands.by_form, &operands.failures),
     ] {
         let mut lower = vec![0; FORMS.len()];
         assert!(
@@ -1883,6 +2651,8 @@ fn gate_fails_on_every_failure_bucket() {
         .iter()
         .position(|f| f.id == "between")
         .unwrap_or_else(|| panic!("no form between"));
+    let kinds = operand_kinds();
+    assert_eq!(kinds[0].text, "DEFAULT");
     for outcome in [
         differs,
         open,
@@ -1923,6 +2693,26 @@ fn gate_fails_on_every_failure_bucket() {
             .expect_err("a slot failure bucket must fail the gate");
         assert!(
             err.iter().any(|e| e.contains("slot:between")),
+            "{outcome:?}: {err:?}"
+        );
+        let mut operand = OperandTally::new();
+        operand.record(
+            between,
+            &kinds[0],
+            OperandSlot::Inside(0),
+            "SELECT a BETWEEN DEFAULT AND b",
+            false,
+            &outcome,
+        );
+        let err = gate(
+            Family::Operands,
+            &operand.by_form,
+            &operand.failures,
+            &generous,
+        )
+        .expect_err("an operand failure bucket must fail the gate");
+        assert!(
+            err.iter().any(|e| e.contains("operand:between")),
             "{outcome:?}: {err:?}"
         );
     }

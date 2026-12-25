@@ -117,7 +117,7 @@ fn seed_negatives_are_syntax_errors_in_both() {
         ("negative/m2", 10),
         ("negative/m2b", 40),
         ("negative/m2c", 90),
-        ("negative/m2d", 109),
+        ("negative/m2d", 117),
     ] {
         let found: Vec<PathBuf> = fs::read_dir(corpus(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"))
