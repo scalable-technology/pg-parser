@@ -1389,7 +1389,7 @@ mod tests {
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
-            ("SELECT 1 collate \"C\"", 9),
+            ("SELECT 1 collate \"C\" + f(1)", 24),
             ("SELECT 1 not in (SELECT b)", 9),
             ("SELECT 1 in (SELECT 1)", 9),
             ("SELECT 1 not in (SELECT b, c)", 9),

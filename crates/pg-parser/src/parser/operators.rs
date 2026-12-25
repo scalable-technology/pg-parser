@@ -37,9 +37,12 @@
 //! ([`Parser::in_step`], [`Parser::sub_step`]): the `(` is a barrier on
 //! the stack ([`Open`]), each element is read by this same loop, and the
 //! form is built at its `)` ([`Parser::close_step`]). A subquery after IN
-//! or `sub_type` is M3, Unsupported ([`Parser::select_follows`]). Every
-//! other operator keyword (`COLLATE`, `AT`, ...) is not built: it ends the
-//! expression where it stands (see [`Parser::end_operators`]).
+//! or `sub_type` is M3, Unsupported ([`Parser::select_follows`]).
+//! **(M2d-9):** `a COLLATE any_name`, `a AT TIME ZONE b` and `a AT LOCAL`
+//! ([`Parser::collate_or_at_step`]): COLLATE and AT LOCAL are postfix forms
+//! at their rows, AT TIME ZONE a left associative binary operator at AT's.
+//! `OPERATOR` with no `(` after it is the one operator keyword not built:
+//! it ends the expression where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -73,7 +76,7 @@ use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
-    CoercionForm, FuncCall, List, Node, NullTest, NullTestType, String as PgString,
+    CoercionForm, CollateClause, FuncCall, List, Node, NullTest, NullTestType, String as PgString,
     Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
 };
 
@@ -257,23 +260,15 @@ fn test_keyword(token: &Token) -> Option<&'static str> {
 
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
 /// as the left operand of a larger one, and is not built: `qual_Op`'s
-/// `OPERATOR` (with no `(` after it), `AT TIME ZONE` / `AT LOCAL` and
-/// `COLLATE`; see [`Parser::end_operators`]. (`AND` and `OR` are built:
-/// [`bool_operator`]; the IS forms: [`test_keyword`]; the pattern
-/// operators and `NOT_LA` before them: [`pattern_keyword`]; `ESCAPE`:
-/// [`Parser::escape_step`]; `BETWEEN` and `NOT_LA` before it:
-/// [`Parser::between_step`]; `IN` and `NOT_LA` before it:
-/// [`Parser::in_step`].)
+/// `OPERATOR` (with no `(` after it); see [`Parser::end_operators`].
+/// (`AND` and `OR` are built: [`bool_operator`]; the IS forms:
+/// [`test_keyword`]; the pattern operators and `NOT_LA` before them:
+/// [`pattern_keyword`]; `ESCAPE`: [`Parser::escape_step`]; `BETWEEN` and
+/// `NOT_LA` before it: [`Parser::between_step`]; `IN` and `NOT_LA` before
+/// it: [`Parser::in_step`]; `COLLATE`, `AT TIME ZONE` and `AT LOCAL`:
+/// [`Parser::collate_or_at_step`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
-    let TokenKind::Keyword { token: id, .. } = token.kind else {
-        return None;
-    };
-    Some(match id {
-        PgToken::Operator => "OPERATOR",
-        PgToken::At => "AT",
-        PgToken::Collate => "COLLATE",
-        _ => return None,
-    })
+    is_keyword(token, PgToken::Operator).then_some("OPERATOR")
 }
 
 /// The pattern operator keyword at `token`, if it is one (M2d-6): its kind
@@ -415,6 +410,8 @@ enum OpName<'a> {
     Between(Between),
     /// An IN list or an ANY operand before its `)` (M2d-8).
     Open(Open),
+    /// `a_expr AT TIME ZONE a_expr` (M2d-9): a `FuncCall` of `timezone`.
+    AtTimeZone,
 }
 
 /// A postfix IS form ([`Parser::read_is_form`]), with `IS NOT` folded into
@@ -521,6 +518,29 @@ fn negate(operand: &mut Node, location: i32) -> bool {
         }
         _ => false,
     }
+}
+
+/// A `String` node of `sval`.
+fn string_node(sval: String) -> Node {
+    Node {
+        node: Some(node::Node::String(PgString { sval })),
+    }
+}
+
+/// gram.y's `makeFuncCall(SystemFuncName("timezone"), args,
+/// COERCE_SQL_SYNTAX, location)` of `AT TIME ZONE` (`list_make2($5, $1)`,
+/// the zone first, at the `AT`) and `AT LOCAL` (`list_make1($1)`, at -1).
+fn timezone_call(args: Vec<Node>, location: i32) -> node::Node {
+    node::Node::FuncCall(Box::new(FuncCall {
+        funcname: vec![
+            string_node("pg_catalog".to_owned()),
+            string_node("timezone".to_owned()),
+        ],
+        args,
+        funcformat: CoercionForm::CoerceSqlSyntax.into(),
+        location,
+        ..FuncCall::default()
+    }))
 }
 
 /// `no` after `IS NOT`, else `yes`.
@@ -646,7 +666,20 @@ impl<'a> Parser<'a> {
     /// keyword step lost one to three levels (`(a LIKE (a LIKE ...))` 351
     /// to 349, the BETWEEN lower-bound nest 354 to 351): a larger
     /// [`Parser::after_operand`] frame at the innermost level only, not
-    /// per level.
+    /// per level. M2d-9, the same way, one probe run at the base commit and
+    /// on the branch: 368 `(` levels around `1` (367 around `a`) on both,
+    /// so 710 bytes a level and about 178 KiB for 256, unchanged. On the
+    /// branch: 361 for `((a COLLATE c) COLLATE c ...)` and for
+    /// `(a COLLATE c || (a COLLATE c || ...))`, 362 for
+    /// `((a AT LOCAL) AT LOCAL ...)`, 355 for
+    /// `a AT TIME ZONE (a AT TIME ZONE (...))` and 354 for
+    /// `(a AT TIME ZONE (...) COLLATE c)`; the tree bound stops the last at
+    /// 128 and the others at 256. Both forms are read on this loop's stack
+    /// and open no level. Building the
+    /// AT TIME ZONE call in [`Parser::reduce`] cost `(a LIKE (a LIKE ...))`
+    /// six levels (350 to 344): `reduce` is under every reduction at the
+    /// innermost level. In its own frame ([`Parser::reduce_at_time_zone`])
+    /// the nest is 349, one level from the base's 350.
     #[inline(never)]
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
         let mut ops = self.start_operators();
@@ -839,8 +872,9 @@ impl<'a> Parser<'a> {
     /// `a < (b OPERATOR(<) c)`, and `OPERATOR(=)` is left associative,
     /// never `%nonassoc`).
     ///
-    /// `IS`, `ISNULL` and `NOTNULL` are [`Parser::test_step`]'s; after a
-    /// postfix form the token after it is read here again. `LIKE`, `ILIKE`,
+    /// `IS`, `ISNULL` and `NOTNULL` are [`Parser::test_step`]'s, `COLLATE`
+    /// and `AT` [`Parser::collate_or_at_step`]'s (M2d-9); after a postfix
+    /// form the token after it is read here again. `LIKE`, `ILIKE`,
     /// `SIMILAR` and `NOT_LA` before one are [`Parser::pattern_step`]'s,
     /// `ESCAPE` is [`Parser::escape_step`]'s (M2d-6); `NOT_LA` before
     /// anything else (`IN`, `BETWEEN`) ends the expression.
@@ -891,6 +925,12 @@ impl<'a> Parser<'a> {
             };
             if let Some(symbol) = test_keyword(token) {
                 if !self.test_step(ops, token, symbol)? {
+                    return Ok(());
+                }
+                continue;
+            }
+            if is_keyword(token, PgToken::Collate) || is_keyword(token, PgToken::At) {
+                if !self.collate_or_at_step(ops, token)? {
                     return Ok(());
                 }
                 continue;
@@ -1590,6 +1630,107 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `COLLATE` or `AT` at `token` (the cursor) after an operand (M2d-9).
+    /// Whether a postfix form was built and the token after it is read as
+    /// after an operand (the caller's loop), as [`Parser::test_step`]'s.
+    ///
+    /// gram.y: `a_expr COLLATE any_name` (the rule's precedence is
+    /// `COLLATE`'s, its last terminal), `a_expr AT TIME ZONE a_expr %prec
+    /// AT` and `a_expr AT LOCAL %prec AT`, with `%left AT` below `%left
+    /// COLLATE` below `%right UMINUS`, all above `'^'`. b_expr has none of
+    /// them, so in a BETWEEN's lower bound the keyword is the oracle's
+    /// syntax error at it (`a BETWEEN b COLLATE "C" AND d`). Else what
+    /// binds tighter reduces first: only a prefix `+` or `-` (`- a COLLATE
+    /// c` is `(- a) COLLATE c`), and a pending `AT TIME ZONE` before `AT`
+    /// (left associative: `a AT TIME ZONE b AT LOCAL` is over the first
+    /// one). Everything else pending stays, and the form takes the operand
+    /// on top (`a + b COLLATE c`, `~ a AT LOCAL`, `a AT TIME ZONE b
+    /// COLLATE c`, `x LIKE a ESCAPE b COLLATE c`). Then the token after
+    /// the keyword decides:
+    ///
+    /// - after `COLLATE`, a `ColId` starts the `any_name`
+    ///   ([`Parser::parse_any_name`]): `makeNode(CollateClause)` with `arg`
+    ///   the operand, `collname` the names (`"C"` is `C`, `pg_catalog.
+    ///   "default"` two names, `Foo` `foo`) and `location` the `COLLATE`;
+    /// - after `AT`, `TIME` must take `ZONE` (the oracle rejects `SELECT a
+    ///   AT TIME` at the end and `SELECT a AT TIME x` at `x`), and the
+    ///   operator waits at AT's row for its zone, an `a_expr` (`a AT TIME
+    ///   ZONE b + c` is `(a AT TIME ZONE b) + c`); `LOCAL` is
+    ///   `makeFuncCall(SystemFuncName("timezone"), list_make1($1),
+    ///   COERCE_SQL_SYNTAX, -1)` over the operand;
+    /// - else no rule takes the keyword as an operator. `AT` and `COLLATE`
+    ///   are `BARE_LABEL` keywords, so with nothing pending and the target
+    ///   ending right after the keyword ([`Parser::label_follows`]) it is
+    ///   the target's label (the oracle names the target `at` in
+    ///   `SELECT 1 at`, `SELECT -1 at` and `SELECT a COLLATE c at`, and
+    ///   `collate` in `SELECT 1 collate, 2`). With an operator pending, the
+    ///   keyword was shifted inside its right operand, so the token after
+    ///   it is the oracle's syntax error (`SELECT 1 + 2 at` and `SELECT a
+    ///   AT TIME ZONE b collate` at the end, `SELECT a COLLATE 'x'` at the
+    ///   string, `SELECT a COLLATE select` at `select`, `SELECT a AT ZONE
+    ///   b` at `ZONE`, `SELECT (1 at)` at the `)`).
+    ///
+    /// Each postfix form is an `a_expr`, no `c_expr` ([`Parser::push_form`]:
+    /// `a COLLATE c::text` casts the whole form, `a COLLATE "C"[1]` and
+    /// `a AT LOCAL.b` are the oracle's syntax error at the `[` and the `.`).
+    /// It is one node higher than its operand; `AT TIME ZONE` one higher
+    /// than its taller operand ([`Parser::reduce`]). None opens a nesting
+    /// level: PostgreSQL reduces a postfix form at once, and the left
+    /// associative `AT TIME ZONE` before the next one, so neither holds
+    /// its parser stack.
+    #[inline(never)]
+    fn collate_or_at_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<bool> {
+        if ops.lower_bound {
+            return Err(self.syntax(Some(token)));
+        }
+        let collate = is_keyword(token, PgToken::Collate);
+        let symbol = if collate { "COLLATE" } else { "AT" };
+        let (rank, assoc) = precedence(symbol)
+            .ok_or_else(|| internal(token.span.start, "COLLATE or AT has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        let offset = token.span.start;
+        let next = self.tokens.get(self.pos + 1);
+        let collname = if collate && next.is_some_and(|t| is_col_id(&t.kind)) {
+            self.bump();
+            Some(self.parse_any_name()?)
+        } else if !collate && next.is_some_and(|t| is_keyword(t, PgToken::Time)) {
+            let zone = self.tokens.get(self.pos + 2);
+            if !zone.is_some_and(|t| is_keyword(t, PgToken::Zone)) {
+                return Err(self.syntax(zone));
+            }
+            self.pos += 3;
+            ops.pending.push(Pending {
+                name: OpName::AtTimeZone,
+                prefix: false,
+                rank,
+                offset,
+            });
+            return Ok(false);
+        } else if !collate && next.is_some_and(|t| is_keyword(t, PgToken::Local)) {
+            self.pos += 2;
+            None
+        } else {
+            if ops.pending.is_empty() && self.label_follows() {
+                self.end_operators(ops, Some(token))?;
+                return Ok(false);
+            }
+            return Err(self.syntax(next));
+        };
+        let Some((arg, height)) = ops.operands.pop() else {
+            return Err(internal(offset, "COLLATE or AT lost its operand"));
+        };
+        let height = self.bounded_height(height + 1, offset)?;
+        let form = match collname {
+            Some(names) => node::Node::CollateClause(Box::new(CollateClause {
+                arg: Some(arg),
+                collname: names.into_iter().map(string_node).collect(),
+                location: offset_i32(offset)?,
+            })),
+            None => timezone_call(vec![*arg], -1),
+        };
+        self.push_form(ops, Box::new(Node { node: Some(form) }), height)
+    }
+
     /// In a BETWEEN's lower bound (M2d-7), the IS form at the cursor
     /// (`symbol` is [`test_keyword`]'s) must be one gram.y's `b_expr` has:
     /// `IS [NOT] DISTINCT FROM` or `IS [NOT] DOCUMENT`. Any other is the
@@ -1733,22 +1874,19 @@ impl<'a> Parser<'a> {
     /// The end of the expression, at `next` (no operator token): reduce
     /// every pending operator.
     ///
-    /// An operator keyword ([`continuing_keyword`]) that binds tighter than
-    /// a pending operator takes that operator's right operand, as Bison
-    /// shifts it there: it is Unsupported at the keyword, never the
-    /// target's bare label nor a token after a whole expression. AT and
-    /// COLLATE bind tighter than every binary operator built here
-    /// (`a_expr AT TIME ZONE a_expr`, `a_expr AT LOCAL`,
-    /// `a_expr COLLATE any_name`): the oracle rejects `SELECT 1 + 2 at`,
-    /// `SELECT 1 + -2 collate` and `SELECT ~ a at` at the end of input and
-    /// accepts `SELECT 1 + 2 at local`. `LIKE`, `ILIKE`, `SIMILAR`,
-    /// `BETWEEN`, `IN`, `NOT_LA` and `OPERATOR` bind tighter than the
-    /// comparisons and less tightly than `Op`: the oracle makes
-    /// `SELECT a < b like c` a `<` over the LIKE, rejects `SELECT a < b like`
-    /// and `SELECT a < b operator` at the end of input, and makes `like` and
-    /// `operator` the label of `SELECT a || b like` and
-    /// `SELECT a || b operator`. UMINUS binds tighter than all of them, so
-    /// `SELECT -1 at` is a label, as `SELECT 1 at` is.
+    /// An operator keyword ([`continuing_keyword`]: `OPERATOR` with no `(`
+    /// after it) that binds tighter than a pending operator takes that
+    /// operator's right operand, as Bison shifts it there: it is
+    /// Unsupported at the keyword, never the target's bare label nor a
+    /// token after a whole expression. `OPERATOR` binds tighter than the
+    /// comparisons and less tightly than `Op`: the oracle rejects
+    /// `SELECT a < b operator` at the end of input and makes `operator`
+    /// the label of `SELECT a || b operator`. (M2d-1 had this rule for AT
+    /// and COLLATE too; M2d-9 built both, and
+    /// [`Parser::collate_or_at_step`] decides each case it covered: the
+    /// oracle rejects `SELECT 1 + 2 at` at the end and accepts
+    /// `SELECT 1 + 2 at local`. The LIKE family, BETWEEN, IN and `NOT_LA`
+    /// decide it in their own steps.)
     ///
     /// Every other token that may follow an `a_expr` binds less tightly
     /// than every operator built here, or is `::`,
@@ -1761,8 +1899,8 @@ impl<'a> Parser<'a> {
     /// `close_paren` (parser/expr.rs): the end, `;`, `]` and what
     /// [`ends_expression`] names are the oracle's syntax error at it
     /// (`a IN (1`, `a IN (b c)`, `a IN (1 'x')`, `a = ANY (b c)`); any other
-    /// token may continue the element with grammar not built (`COLLATE`,
-    /// `AT`, a call's `(`), so it is Unsupported.
+    /// token may continue the element with grammar not built (a call's
+    /// `(`), so it is Unsupported.
     fn end_operators(&mut self, ops: &mut Operators<'a>, next: Option<&Token>) -> Result<()> {
         if ops.lists > 0 {
             return Err(match next {
@@ -1855,6 +1993,10 @@ impl<'a> Parser<'a> {
                     "a pattern operator, BETWEEN or list reduced as a plain one",
                 ))
             }
+            OpName::AtTimeZone => {
+                let left = (left, left_height);
+                return self.reduce_at_time_zone(ops, left, (right, right_height), op.offset);
+            }
             OpName::And => {
                 let left = (left, left_height);
                 return self.reduce_bool(
@@ -1903,6 +2045,31 @@ impl<'a> Parser<'a> {
             }),
             height,
         ));
+        Ok(())
+    }
+
+    /// `a_expr AT TIME ZONE a_expr` at byte `offset` (M2d-9) over `left`
+    /// and the zone `right`, each with its height: `makeFuncCall(
+    /// SystemFuncName("timezone"), list_make2($5, $1), COERCE_SQL_SYNTAX,
+    /// @2)`, one node higher than its taller operand. Past `max_depth` is
+    /// RecursionLimit at the `AT`. Its own frame, so [`Parser::reduce`],
+    /// which is on the stack under every reduction, stays as small as it
+    /// was.
+    #[inline(never)]
+    fn reduce_at_time_zone(
+        &mut self,
+        ops: &mut Operators<'a>,
+        left: (Option<Box<Node>>, usize),
+        right: (Box<Node>, usize),
+        offset: usize,
+    ) -> Result<()> {
+        let ((Some(left), left_height), (right, right_height)) = (left, right) else {
+            return Err(internal(offset, "AT TIME ZONE lost its operand"));
+        };
+        let height = self.bounded_height(left_height.max(right_height) + 1, offset)?;
+        let call = timezone_call(vec![*right, *left], offset_i32(offset)?);
+        ops.operands
+            .push((Box::new(Node { node: Some(call) }), height));
         Ok(())
     }
 
@@ -2117,9 +2284,9 @@ mod tests {
     use crate::error::Error;
     use crate::protobuf::{
         a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, Boolean,
-        BooleanTest, CoercionForm, ColumnRef, Float, FuncCall, Integer, List, Node, NullTest,
-        NullTestType, ParamRef, String as PgString, TypeCast, TypeName, XmlExpr, XmlExprOp,
-        XmlOptionType,
+        BooleanTest, CoercionForm, CollateClause, ColumnRef, Float, FuncCall, Integer, List, Node,
+        NullTest, NullTestType, ParamRef, String as PgString, TypeCast, TypeName, XmlExpr,
+        XmlExprOp, XmlOptionType,
     };
 
     /// Each gram.y symbol is in one row, and each built operator has a
@@ -4650,10 +4817,10 @@ mod tests {
         }
     }
 
-    /// What M2d-7 does not build stays Unsupported: `COLLATE` and
-    /// `AT TIME ZONE` on the upper bound (they bind tighter, so they take
-    /// it), an operator over `ANY` and a subquery after a whole BETWEEN
-    /// (M3; M2d-8 built `= ANY (d)`, which this pinned first), a label
+    /// What M2d-7 does not build stays Unsupported: an operator over `ANY`
+    /// and a subquery after a whole BETWEEN (M3; M2d-8 built `= ANY (d)`
+    /// and M2d-9 `COLLATE` and `AT TIME ZONE` on the upper bound, which
+    /// this pinned first), a label
     /// before a clause (M3) and a function call in a bound (M2e). `ALL`
     /// after an operator in the lower bound is the oracle's syntax error,
     /// as `SOME` and `ANY` are, but an operand that starts with `ALL` is
@@ -4662,9 +4829,6 @@ mod tests {
     #[test]
     fn unbuilt_between_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a BETWEEN b AND c COLLATE \"C\"", 25),
-            ("SELECT a BETWEEN b AND c collate", 25),
-            ("SELECT a BETWEEN b AND c AT TIME ZONE d", 25),
             ("SELECT a BETWEEN b AND c = ANY (SELECT d)", 25),
             ("SELECT a between from t", 9),
             ("SELECT a BETWEEN b(1) AND c", 18),
@@ -5185,20 +5349,19 @@ mod tests {
     /// What M2d-8 does not build stays Unsupported: `SIMILAR TO ALL` and
     /// `ALL` after a non-subquery_Op (an operand that starts with `ALL` is
     /// Unsupported, parser/expr.rs), and in a list or an ANY operand a
-    /// token after an element that may continue it (COLLATE, AT, a call's
-    /// `(`) or that `parse_operand` does not build (a row).
+    /// token after an element that may continue it (a call's `(`) or that
+    /// `parse_operand` does not build (a row). (M2d-9 built the COLLATE
+    /// and AT forms these pinned first: see
+    /// [`collate_and_at_trees_match_the_oracle_dump`].)
     #[test]
     fn unbuilt_in_and_any_neighbors_stay_unsupported() {
         for (sql, offset) in [
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
-            ("SELECT a IN (b COLLATE \"C\")", 15),
-            ("SELECT a IN (b at time zone c)", 15),
             ("SELECT a IN (f(1))", 14),
-            ("SELECT a = ANY (b COLLATE \"C\")", 18),
             ("SELECT a = ANY ((b, c))", 18),
             ("SELECT 1 + any(array[1])", 15),
-            ("SELECT a IN (b) COLLATE \"C\"", 16),
+            ("SELECT a IN (b) COLLATE \"C\" + f(1)", 31),
             // A `(` after an element, as after a parenthesis (`close_paren`):
             // the oracle rejects these two at the `(`, but a `(` after a
             // name is a call (M2e).
@@ -5207,6 +5370,356 @@ mod tests {
             ("SELECT a in from t", 9),
         ] {
             unsupported_at(sql, offset);
+        }
+    }
+
+    /// `makeNode(CollateClause)`: `arg`, `collname` (one `String` a name),
+    /// `location` at the `COLLATE`.
+    fn collate(arg: Node, names: &[&str], location: i32) -> Node {
+        wrap(node::Node::CollateClause(Box::new(CollateClause {
+            arg: Some(Box::new(arg)),
+            collname: names
+                .iter()
+                .map(|name| {
+                    wrap(node::Node::String(PgString {
+                        sval: (*name).to_owned(),
+                    }))
+                })
+                .collect(),
+            location,
+        })))
+    }
+
+    /// `makeFuncCall(SystemFuncName("timezone"), args, COERCE_SQL_SYNTAX,
+    /// location)`.
+    fn timezone(args: Vec<Node>, location: i32) -> Node {
+        wrap(node::Node::FuncCall(Box::new(FuncCall {
+            funcname: ["pg_catalog", "timezone"]
+                .iter()
+                .map(|s| {
+                    wrap(node::Node::String(PgString {
+                        sval: (*s).to_owned(),
+                    }))
+                })
+                .collect(),
+            args,
+            funcformat: CoercionForm::CoerceSqlSyntax.into(),
+            location,
+            ..FuncCall::default()
+        })))
+    }
+
+    /// `a AT TIME ZONE zone` at the `AT`: the zone is the first argument.
+    fn at_tz(arg: Node, zone: Node, location: i32) -> Node {
+        timezone(vec![zone, arg], location)
+    }
+
+    /// `a AT LOCAL`: one argument, at -1.
+    fn at_local(arg: Node) -> Node {
+        timezone(vec![arg], -1)
+    }
+
+    /// M2d-9: `a_expr COLLATE any_name`, `a_expr AT TIME ZONE a_expr` and
+    /// `a_expr AT LOCAL`, and how they mix, each tree as the oracle dumps
+    /// it. `collname` is `any_name`'s values (`ColId`, then `attr_name`s,
+    /// which take any keyword); `%left AT` is below `%left COLLATE`, both
+    /// above `'^'` and below UMINUS and `::`.
+    #[test]
+    fn collate_and_at_trees_match_the_oracle_dump() {
+        let c = |name: &str, at: i32| col(name, at);
+        let null = NullTestType::IsNull;
+        for (sql, want) in [
+            ("SELECT a COLLATE \"C\"", collate(c("a", 7), &["C"], 9)),
+            (
+                "SELECT a COLLATE pg_catalog.\"default\"",
+                collate(c("a", 7), &["pg_catalog", "default"], 9),
+            ),
+            // ColId: IDENT (downcased), unreserved and col_name keywords.
+            ("SELECT a COLLATE Foo", collate(c("a", 7), &["foo"], 9)),
+            ("SELECT a COLLATE abort", collate(c("a", 7), &["abort"], 9)),
+            (
+                "SELECT a COLLATE coalesce",
+                collate(c("a", 7), &["coalesce"], 9),
+            ),
+            ("SELECT a COLLATE time", collate(c("a", 7), &["time"], 9)),
+            ("SELECT a COLLATE nulls", collate(c("a", 7), &["nulls"], 9)),
+            // attr_name is a ColLabel: any keyword.
+            (
+                "SELECT a COLLATE c.select",
+                collate(c("a", 7), &["c", "select"], 9),
+            ),
+            (
+                "SELECT a COLLATE c.left.e",
+                collate(c("a", 7), &["c", "left", "e"], 9),
+            ),
+            ("SELECT a COLLATE c .d", collate(c("a", 7), &["c", "d"], 9)),
+            (
+                "SELECT a COLLATE \"C\".f",
+                collate(c("a", 7), &["C", "f"], 9),
+            ),
+            // COLLATE binds tighter than every binary operator built, and
+            // less tightly than a prefix minus and `::`.
+            (
+                "SELECT a + b COLLATE c",
+                bin("+", c("a", 7), collate(c("b", 11), &["c"], 13), 9),
+            ),
+            (
+                "SELECT a ^ b COLLATE c",
+                bin("^", c("a", 7), collate(c("b", 11), &["c"], 13), 9),
+            ),
+            (
+                "SELECT a::int COLLATE c",
+                collate(int4_cast(c("a", 7), 10, 8), &["c"], 14),
+            ),
+            (
+                "SELECT a COLLATE c::int",
+                int4_cast(collate(c("a", 7), &["c"], 9), 20, 18),
+            ),
+            (
+                "SELECT - a COLLATE c",
+                collate(op("-", None, c("a", 9), 7), &["c"], 11),
+            ),
+            (
+                "SELECT NOT a COLLATE c",
+                not(collate(c("a", 11), &["c"], 13), 7),
+            ),
+            (
+                "SELECT a COLLATE b COLLATE c",
+                collate(collate(c("a", 7), &["b"], 9), &["c"], 19),
+            ),
+            // AT TIME ZONE: the zone first, at the AT; left associative.
+            (
+                "SELECT a AT TIME ZONE 'UTC'",
+                at_tz(c("a", 7), sval("UTC", 22), 9),
+            ),
+            ("SELECT a AT LOCAL", at_local(c("a", 7))),
+            (
+                "SELECT a AT TIME ZONE b AT TIME ZONE c",
+                at_tz(at_tz(c("a", 7), c("b", 22), 9), c("c", 37), 24),
+            ),
+            (
+                "SELECT a AT TIME ZONE b + c",
+                bin("+", at_tz(c("a", 7), c("b", 22), 9), c("c", 26), 24),
+            ),
+            (
+                "SELECT a AT TIME ZONE b ^ c",
+                bin("^", at_tz(c("a", 7), c("b", 22), 9), c("c", 26), 24),
+            ),
+            (
+                "SELECT a ^ b AT TIME ZONE c",
+                bin("^", c("a", 7), at_tz(c("b", 11), c("c", 26), 13), 9),
+            ),
+            (
+                "SELECT a < b at time zone c",
+                bin("<", c("a", 7), at_tz(c("b", 11), c("c", 26), 13), 9),
+            ),
+            (
+                "SELECT - a AT TIME ZONE b",
+                at_tz(op("-", None, c("a", 9), 7), c("b", 24), 11),
+            ),
+            (
+                "SELECT a AT TIME ZONE - b",
+                at_tz(c("a", 7), op("-", None, c("b", 24), 22), 9),
+            ),
+            (
+                "SELECT a AT TIME ZONE NOT b + c",
+                at_tz(c("a", 7), not(bin("+", c("b", 26), c("c", 30), 28), 22), 9),
+            ),
+            (
+                "SELECT a AT TIME ZONE int '1'",
+                at_tz(c("a", 7), int4_cast(sval("1", 26), 22, -1), 9),
+            ),
+            // COLLATE binds inside the zone; AT LOCAL is postfix at AT's
+            // row, so a pending AT TIME ZONE reduces before it.
+            (
+                "SELECT a AT TIME ZONE b COLLATE c",
+                at_tz(c("a", 7), collate(c("b", 22), &["c"], 24), 9),
+            ),
+            (
+                "SELECT a COLLATE c AT TIME ZONE d",
+                at_tz(collate(c("a", 7), &["c"], 9), c("d", 32), 19),
+            ),
+            (
+                "SELECT a AT TIME ZONE b AT LOCAL",
+                at_local(at_tz(c("a", 7), c("b", 22), 9)),
+            ),
+            ("SELECT a AT LOCAL AT LOCAL", at_local(at_local(c("a", 7)))),
+            (
+                "SELECT a AT LOCAL COLLATE c",
+                collate(at_local(c("a", 7)), &["c"], 18),
+            ),
+            (
+                "SELECT a COLLATE c AT LOCAL",
+                at_local(collate(c("a", 7), &["c"], 9)),
+            ),
+            (
+                "SELECT a + b AT LOCAL",
+                bin("+", c("a", 7), at_local(c("b", 11)), 9),
+            ),
+            (
+                "SELECT 1 + 2 at local",
+                bin("+", int(1, 7), at_local(int(2, 11)), 9),
+            ),
+            ("SELECT - a AT LOCAL", at_local(op("-", None, c("a", 9), 7))),
+            (
+                "SELECT a AT LOCAL::int",
+                int4_cast(at_local(c("a", 7)), 19, 17),
+            ),
+            // After a postfix form, an IN list and an ANY form; on
+            // BETWEEN's upper bound (an a_expr) and in parentheses in its
+            // lower bound; in a list element; in a LIKE's escape.
+            (
+                "SELECT a IS NULL COLLATE c",
+                collate(null_test(c("a", 7), null, 9), &["c"], 17),
+            ),
+            (
+                "SELECT a IS NULL AT TIME ZONE b",
+                at_tz(null_test(c("a", 7), null, 9), c("b", 30), 17),
+            ),
+            (
+                "SELECT a IN (b) AT LOCAL",
+                at_local(in_list("=", c("a", 7), vec![c("b", 13)], 9)),
+            ),
+            (
+                "SELECT a IN (b) COLLATE \"C\"",
+                collate(in_list("=", c("a", 7), vec![c("b", 13)], 9), &["C"], 16),
+            ),
+            (
+                "SELECT a = ANY (b) COLLATE c",
+                collate(any(&["="], c("a", 7), c("b", 16), 9), &["c"], 19),
+            ),
+            (
+                "SELECT a BETWEEN b AND c COLLATE d",
+                btw(c("a", 7), c("b", 17), collate(c("c", 23), &["d"], 25), 9),
+            ),
+            (
+                "SELECT a BETWEEN b AND c AT LOCAL",
+                btw(c("a", 7), c("b", 17), at_local(c("c", 23)), 9),
+            ),
+            (
+                "SELECT a BETWEEN (b COLLATE c) AND d",
+                btw(c("a", 7), collate(c("b", 18), &["c"], 20), c("d", 35), 9),
+            ),
+            (
+                "SELECT a IN (b COLLATE c, d AT LOCAL)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![collate(c("b", 13), &["c"], 15), at_local(c("d", 26))],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a = ANY (b AT TIME ZONE c)",
+                any(&["="], c("a", 7), at_tz(c("b", 16), c("c", 31), 18), 9),
+            ),
+            (
+                "SELECT a LIKE b COLLATE c",
+                like(c("a", 7), collate(c("b", 14), &["c"], 16), 9),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c COLLATE d",
+                like_escape_tree(c("a", 7), c("b", 14), collate(c("c", 23), &["d"], 25), 9),
+            ),
+            (
+                "SELECT a COLLATE c LIKE b",
+                like(collate(c("a", 7), &["c"], 9), c("b", 24), 19),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// AT and COLLATE are `BARE_LABEL` keywords: with nothing pending and
+    /// the target ending after the keyword, it is the target's label (the
+    /// oracle names the target `at` in `SELECT 1 at`, `SELECT -1 at` and
+    /// `SELECT a AT TIME ZONE b at`). `LOCAL`, `TIME` and `ZONE` are labels
+    /// after an operand as any `BARE_LABEL` keyword is.
+    #[test]
+    fn collate_and_at_after_a_whole_target_are_its_label() {
+        for (sql, name) in [
+            ("SELECT 1 at", "at"),
+            ("SELECT 1 AT;", "at"),
+            ("SELECT 1 collate", "collate"),
+            ("SELECT 1 at, 2", "at"),
+            ("SELECT 1 collate, 2", "collate"),
+            ("SELECT -1 at", "at"),
+            ("SELECT -a collate", "collate"),
+            ("SELECT (1 + 2) at", "at"),
+            ("SELECT a COLLATE c at", "at"),
+            ("SELECT a COLLATE c collate", "collate"),
+            ("SELECT a AT LOCAL at", "at"),
+            ("SELECT a AT LOCAL collate", "collate"),
+            ("SELECT a AT TIME ZONE b at", "at"),
+            ("SELECT a IS NULL at", "at"),
+            ("SELECT a IS NULL collate", "collate"),
+            ("SELECT a = ANY (b) at", "at"),
+            ("SELECT a COLLATE c AS d", "d"),
+            ("SELECT 1 local", "local"),
+            ("SELECT 1 time", "time"),
+            ("SELECT 1 zone", "zone"),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+        }
+        assert_eq!(value("SELECT -1 at"), Ok(int(-1, 7)));
+        assert_eq!(
+            value("SELECT a AT TIME ZONE b at"),
+            Ok(at_tz(col("a", 7), col("b", 22), 9))
+        );
+    }
+
+    /// The oracle rejects each one at the byte named.
+    #[test]
+    fn invalid_collate_and_at_uses_are_syntax_errors() {
+        for (sql, offset) in [
+            // AT takes TIME ZONE or LOCAL.
+            ("SELECT a AT TIME", 16),
+            ("SELECT a AT TIME x", 17),
+            ("SELECT a AT ZONE b", 12),
+            ("SELECT a AT TIME ZONE", 21),
+            ("SELECT 1 at x", 12),
+            // COLLATE takes an any_name: a ColId, then `.` attr_name.
+            ("SELECT a COLLATE 'x'", 17),
+            ("SELECT 1 collate 1", 17),
+            ("SELECT a COLLATE left", 17),
+            ("SELECT a COLLATE select", 17),
+            ("SELECT a COLLATE nulls first", 17),
+            ("SELECT a COLLATE without time", 17),
+            ("SELECT a COLLATE format json", 17),
+            ("SELECT a COLLATE c.", 19),
+            ("SELECT a COLLATE \"C\".*", 21),
+            ("SELECT a COLLATE c.nulls first", 19),
+            // A whole form is no c_expr: no indirection after it.
+            ("SELECT a COLLATE \"C\"[1]", 20),
+            ("SELECT a AT LOCAL[1]", 17),
+            ("SELECT a AT LOCAL.b", 17),
+            // With an operator pending, AT and COLLATE bind tighter and
+            // take its right operand: no label, so the token after the
+            // keyword is the error.
+            ("SELECT 1 + 2 at", 15),
+            ("SELECT 1 + 2 collate", 20),
+            ("SELECT 1 + -2 at", 16),
+            ("SELECT 1 ^ 2 collate", 20),
+            ("SELECT a < b at", 15),
+            ("SELECT ~ a at", 13),
+            ("SELECT ~ a collate", 18),
+            ("SELECT a || b collate", 21),
+            ("SELECT a = b at", 15),
+            ("SELECT a AND b at", 17),
+            ("SELECT a AT TIME ZONE b collate", 31),
+            ("SELECT a BETWEEN b AND c collate", 32),
+            // No label outside a target.
+            ("SELECT (1 at)", 12),
+            ("SELECT (1 collate)", 17),
+            ("SELECT (1 + 2 at)", 16),
+            ("SELECT a IN (b at, c)", 17),
+            ("SELECT a IN (b collate)", 22),
+            ("SELECT a[1 collate]", 18),
+            ("SELECT CAST(1 at AS int)", 17),
+            // ANY starts no a_expr, and AT TIME ZONE is no subquery_Op.
+            ("SELECT a AT TIME ZONE ANY (b)", 22),
+        ] {
+            syntax_at(sql, offset);
         }
     }
 
@@ -5343,33 +5856,25 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`AT TIME ZONE`, ...; M2d-6 built `LIKE`,
-    ///   `ILIKE` and `SIMILAR TO`, M2d-7 `BETWEEN`, M2d-8 the IN lists,
-    ///   which these pinned first), and IN over a subquery (M3);
+    /// - IN over a subquery (M3; M2d-6 built `LIKE`, `ILIKE` and
+    ///   `SIMILAR TO`, M2d-7 `BETWEEN`, M2d-8 the IN lists, M2d-9
+    ///   `AT TIME ZONE`, `AT LOCAL` and `COLLATE`, which these pinned
+    ///   first: see [`collate_and_at_trees_match_the_oracle_dump`] and
+    ///   [`invalid_collate_and_at_uses_are_syntax_errors`]);
     /// - `MathOp sub_type` over a subquery (`a = ANY (SELECT b)`, M3; M2d-8
     ///   built `'(' a_expr ')'`): the oracle accepts it, so never the
     ///   syntax error `ANY` is at an expression start;
-    /// - `AT` or `COLLATE` after a binary operator's right operand: both
-    ///   bind tighter than every arithmetic operator, so they extend that
-    ///   operand, never end the target. The oracle rejects
-    ///   `SELECT 1 + 2 at` (and accepts `SELECT 1 + 2 at local`), though
-    ///   `SELECT 1 at` and `SELECT -1 at` are an alias.
-    /// - (M2d-2) an operator keyword that binds tighter than a pending
-    ///   operator: it takes that operator's right operand, so it is never
-    ///   a label (the oracle rejects `SELECT a < b operator`, `a < b in`,
-    ///   `~ a at`, `~ a collate` at the end).
+    /// - (M2d-2) `OPERATOR` with no `(` after it when it binds tighter than
+    ///   a pending operator: it takes that operator's right operand, so it
+    ///   is never a label (the oracle rejects `SELECT a < b operator` at
+    ///   the end).
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
             ("SELECT a < b in (SELECT c)", 13),
             ("SELECT a < b not in (SELECT c)", 13),
             ("SELECT a < b in (VALUES (c))", 13),
-            ("SELECT a < b at time zone c", 13),
             ("SELECT a < b operator", 13),
-            ("SELECT a < b at", 13),
-            ("SELECT ~ a at", 11),
-            ("SELECT ~ a collate", 11),
-            ("SELECT a || b collate", 14),
             ("SELECT a = ANY (SELECT b)", 9),
             ("SELECT a || some (TABLE b)", 9),
             ("SELECT a < b not in ((SELECT c))", 13),
@@ -5379,18 +5884,9 @@ mod tests {
             ("SELECT 1 + any(array[1])", 15),
             ("SELECT 1 * some(array[1])", 16),
             ("SELECT 1 - all(array[1])", 15),
-            ("SELECT 1 + 2 at", 13),
-            ("SELECT 1 + 2 at local", 13),
-            ("SELECT 1 + -2 at", 14),
-            ("SELECT 1 ^ 2 collate", 13),
-            ("SELECT (1 + 2 at)", 14),
             ("SELECT 1 + current_date", 11),
         ] {
             unsupported_at(sql, offset);
-        }
-        // With no binary operator, `AT` and `COLLATE` are the alias.
-        for sql in ["SELECT -1 at", "SELECT -a collate", "SELECT (1 + 2) at"] {
-            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -5579,6 +6075,28 @@ mod tests {
             (BoolExprType::AndExpr, 5000, 9)
         );
 
+        // M2d-9: a CollateClause and a timezone FuncCall are one node over
+        // their operand (AT TIME ZONE over its taller one), at the COLLATE
+        // or the AT; none opens a level (`- a COLLATE c` at 0 levels left
+        // is the minus's limit, not COLLATE's).
+        assert_eq!(limit("SELECT a COLLATE c", 0), Some(9));
+        assert_eq!(limit("SELECT a COLLATE c", 1), None);
+        assert_eq!(limit("SELECT a COLLATE c COLLATE d", 1), Some(19));
+        assert_eq!(limit("SELECT a COLLATE c COLLATE d", 2), None);
+        assert_eq!(limit("SELECT a COLLATE c.d.e", 1), None);
+        assert_eq!(limit("SELECT a AT LOCAL", 0), Some(9));
+        assert_eq!(limit("SELECT a AT LOCAL", 1), None);
+        assert_eq!(limit("SELECT a AT TIME ZONE b", 0), Some(9));
+        assert_eq!(limit("SELECT a AT TIME ZONE b", 1), None);
+        assert_eq!(limit("SELECT a AT TIME ZONE b AT TIME ZONE c", 1), Some(24));
+        assert_eq!(limit("SELECT a AT TIME ZONE b AT TIME ZONE c", 2), None);
+        assert_eq!(limit("SELECT a AT TIME ZONE b COLLATE c", 1), Some(9));
+        assert_eq!(limit("SELECT a AT TIME ZONE b COLLATE c", 2), None);
+        assert_eq!(limit("SELECT a + b COLLATE c", 1), Some(9));
+        assert_eq!(limit("SELECT - a COLLATE c", 0), Some(7));
+        assert_eq!(limit("SELECT - a COLLATE c", 1), Some(11));
+        assert_eq!(limit("SELECT - a COLLATE c", 2), None);
+
         // The default bound: 256 `+` (257 terms) parse and drop; the 257th
         // `+` is RecursionLimit at itself.
         let max = ParserOptions::default().max_depth;
@@ -5686,6 +6204,23 @@ mod tests {
     ///   each (and the first IN's List);
     /// - `in_list`, `in_list_minus`: `a IN (1, 1, ...)` and
     ///   `a IN (-a, -a, ...)`, `n` elements in one flat List.
+    /// - `collate_chain`, `at_local_chain`: `a COLLATE c COLLATE c ...` and
+    ///   `a AT LOCAL AT LOCAL ...` (M2d-9), `n` postfix forms, `n` nodes,
+    ///   no level;
+    /// - `at_tz_chain`: `a AT TIME ZONE a AT TIME ZONE a ...`, `n` terms,
+    ///   left associative, `n - 1` nodes;
+    /// - `paren_collate`: `((a COLLATE c) COLLATE c ...)`, `n` levels, `n`
+    ///   nodes;
+    /// - `zone_paren_nest`: `a AT TIME ZONE (a AT TIME ZONE (...a))`, the
+    ///   next level in the zone: `n` levels, `n` nodes;
+    /// - `paren_zone_collate`: `(a AT TIME ZONE (...a) COLLATE c)`, the
+    ///   next level in a collated zone: one level and two nodes a repeat;
+    /// - `zone_not_chain`: `a AT TIME ZONE NOT a AT TIME ZONE NOT ... a`,
+    ///   `n` repeats on the explicit stack: one level (the NOT) and two
+    ///   nodes a repeat;
+    /// - `typmod_collate`: `a COLLATE c::t(a COLLATE c::t(...a))`, a cast
+    ///   over a CollateClause whose modifier holds the next one: one level
+    ///   a repeat, as `typmod_is_null`.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -5756,6 +6291,14 @@ mod tests {
             "any_chain" => format!("a{}", " = ANY (a)".repeat(n)),
             "in_list" => format!("a IN (1{})", ", 1".repeat(n.saturating_sub(1))),
             "in_list_minus" => format!("a IN (-a{})", ", -a".repeat(n.saturating_sub(1))),
+            "collate_chain" => format!("a{}", " COLLATE c".repeat(n)),
+            "at_local_chain" => format!("a{}", " AT LOCAL".repeat(n)),
+            "at_tz_chain" => format!("a{}", " AT TIME ZONE a".repeat(n.saturating_sub(1))),
+            "paren_collate" => nest("(", "a", " COLLATE c)", n),
+            "zone_paren_nest" => nest("a AT TIME ZONE (", "a", ")", n),
+            "paren_zone_collate" => nest("(a AT TIME ZONE ", "a", " COLLATE c)", n),
+            "zone_not_chain" => format!("{}a", "a AT TIME ZONE NOT ".repeat(n)),
+            "typmod_collate" => nest("a COLLATE c::t(", "a", ")", n),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -5913,6 +6456,20 @@ mod tests {
             // n IN forms are n + 1 high (the first one's List), n ANY n.
             ("in_chain", max - 1),
             ("any_chain", max),
+            // M2d-9: 256 postfix forms are 256 high.
+            ("collate_chain", max),
+            ("at_local_chain", max),
+            // 257 terms are 256 AT TIME ZONE, 256 high.
+            ("at_tz_chain", max + 1),
+            // 256 levels, 256 nodes.
+            ("paren_collate", max),
+            ("zone_paren_nest", max),
+            // Two nodes a level (the FuncCall and the CollateClause), so 128.
+            ("paren_zone_collate", max / 2),
+            // Two nodes a repeat (the NOT and the FuncCall), so 128.
+            ("zone_not_chain", max / 2),
+            // n repeats are n levels and n + 1 high, as typmod_is_null.
+            ("typmod_collate", max - 1),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
@@ -5985,6 +6542,16 @@ mod tests {
         assert_eq!(
             outcome_in_child("isnull_chain 100000"),
             limit_at(7 + 2 + 7 * max)
+        );
+        // M2d-9: the 257th COLLATE and the 257th AT TIME ZONE (their
+        // height).
+        assert_eq!(
+            outcome_in_child("collate_chain 100000"),
+            limit_at(7 + 2 + 10 * max)
+        );
+        assert_eq!(
+            outcome_in_child("at_tz_chain 100000"),
+            limit_at(7 + 2 + 15 * max)
         );
         // A flat AND or OR has no bound on its terms: 5000 and 10^5 terms
         // build iteratively, one or two high, and drop on the small stack.
