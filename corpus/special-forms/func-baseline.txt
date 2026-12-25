@@ -37,8 +37,8 @@ alone:call-within-group unsupported=0
 alone:call-within-filter unsupported=0
 alone:total unsupported=2
 
-# Family op: the form as an operand in each of the 222 operand slots of the M2d
-# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
 op:call-empty unsupported=0
 op:call-arg unsupported=0
 op:call-qualified unsupported=0
@@ -57,13 +57,13 @@ op:call-order-using unsupported=0
 op:call-order-using-operator unsupported=0
 op:call-filter unsupported=0
 op:call-filter-args unsupported=0
-op:call-filter-over unsupported=228
+op:call-filter-over unsupported=235
 op:call-within-group unsupported=0
 op:call-within-filter unsupported=0
-op:total unsupported=228
+op:total unsupported=235
 
-# Family operand: each of the 2011 operand kinds in each {} slot of the form =
-# slots x 2011 cases per line.
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
 operand:call-empty unsupported=0
 operand:call-arg unsupported=112
 operand:call-qualified unsupported=112
@@ -82,10 +82,10 @@ operand:call-order-using unsupported=226
 operand:call-order-using-operator unsupported=226
 operand:call-filter unsupported=112
 operand:call-filter-args unsupported=338
-operand:call-filter-over unsupported=1659
+operand:call-filter-over unsupported=1666
 operand:call-within-group unsupported=112
 operand:call-within-filter unsupported=336
-operand:total unsupported=5141
+operand:total unsupported=5148
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

@@ -1,5 +1,5 @@
 # Unsupported cases per op1 form of crates/pg-parser-oracle/tests/operator_pairs.rs
-# (84 op2 forms, plus the form alone, x 2 variants = 170 cases per line). A ratchet:
+# (91 op2 forms, plus the form alone, x 2 variants = 184 cases per line). A ratchet:
 # a count above its line fails the test; a count below it passes with a notice.
 # Lower the line (and its total) in the slice that makes the cases parse.
 plus unsupported=0
@@ -65,6 +65,13 @@ is-nfkd-normalized unsupported=7
 is-not-nfc-normalized unsupported=7
 is-not-nfd-normalized unsupported=7
 is-not-nfkc-normalized unsupported=7
+is-json unsupported=7
+is-not-json unsupported=7
+is-json-value unsupported=7
+is-json-array unsupported=7
+is-json-with-unique unsupported=7
+is-json-object-unique-keys unsupported=7
+is-not-json-scalar-without-unique unsupported=7
 collate unsupported=7
 at-local unsupported=7
 cast unsupported=1
@@ -86,7 +93,7 @@ not-ilike-all unsupported=7
 ne-all unsupported=7
 gt-some unsupported=7
 operator-some unsupported=7
-total unsupported=253
+total unsupported=302
 
 # The keyword family (M2d-1b): each form's single expression, then each of the
 # 491 kwlist.h keywords, lower and upper case, bare and completed = 1964 cases per line.
@@ -153,6 +160,13 @@ kw:is-nfkd-normalized unsupported=30
 kw:is-not-nfc-normalized unsupported=30
 kw:is-not-nfd-normalized unsupported=30
 kw:is-not-nfkc-normalized unsupported=30
+kw:is-json unsupported=30
+kw:is-not-json unsupported=30
+kw:is-json-value unsupported=30
+kw:is-json-array unsupported=30
+kw:is-json-with-unique unsupported=30
+kw:is-json-object-unique-keys unsupported=30
+kw:is-not-json-scalar-without-unique unsupported=30
 kw:collate unsupported=30
 kw:at-local unsupported=30
 kw:cast unsupported=30
@@ -174,10 +188,10 @@ kw:not-ilike-all unsupported=30
 kw:ne-all unsupported=30
 kw:gt-some unsupported=30
 kw:operator-some unsupported=30
-kw:total unsupported=2582
+kw:total unsupported=2792
 
 # The slot family (M2d-7): each ternary form with each form's single expression
-# in its inside slot, plain and in parentheses = 168 cases per line. M2d-8 added
+# in its inside slot, plain and in parentheses = 182 cases per line. M2d-8 added
 # the list forms: the slot is the IN list's first element or the ANY operand.
 slot:between unsupported=2
 slot:not-between unsupported=2
@@ -273,6 +287,13 @@ operand:is-nfkd-normalized unsupported=112
 operand:is-not-nfc-normalized unsupported=112
 operand:is-not-nfd-normalized unsupported=112
 operand:is-not-nfkc-normalized unsupported=112
+operand:is-json unsupported=112
+operand:is-not-json unsupported=112
+operand:is-json-value unsupported=112
+operand:is-json-array unsupported=112
+operand:is-json-with-unique unsupported=112
+operand:is-json-object-unique-keys unsupported=112
+operand:is-not-json-scalar-without-unique unsupported=112
 operand:collate unsupported=112
 operand:at-local unsupported=112
 operand:cast unsupported=112
@@ -294,4 +315,4 @@ operand:not-ilike-all unsupported=236
 operand:ne-all unsupported=238
 operand:gt-some unsupported=238
 operand:operator-some unsupported=236
-operand:total unsupported=26740
+operand:total unsupported=27524

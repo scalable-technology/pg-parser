@@ -23,8 +23,8 @@ alone:subquery-empty unsupported=0
 alone:subquery-star unsupported=0
 alone:total unsupported=0
 
-# Family op: the form as an operand in each of the 222 operand slots of the M2d
-# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
 op:scalar-subquery unsupported=0
 op:subquery-subscript unsupported=0
 op:exists unsupported=1
@@ -43,8 +43,8 @@ op:subquery-empty unsupported=0
 op:subquery-star unsupported=0
 op:total unsupported=50
 
-# Family operand: each of the 2011 operand kinds in each {} slot of the form =
-# slots x 2011 cases per line.
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
 operand:scalar-subquery unsupported=97
 operand:subquery-subscript unsupported=97
 operand:exists unsupported=97
