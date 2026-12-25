@@ -1,0 +1,60 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/json.rs
+# (lane M2e-10 to M2e-12: parser/json.rs), swept by tests/special_forms.rs.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:json-object unsupported=2
+alone:json-array unsupported=2
+alone:json-scalar unsupported=2
+alone:json-parse unsupported=2
+alone:json-serialize unsupported=2
+alone:json-value unsupported=2
+alone:json-query unsupported=2
+alone:json-exists unsupported=2
+alone:json-arrayagg unsupported=2
+alone:is-json unsupported=2
+alone:total unsupported=20
+
+# Family op: the form as an operand in each of the 222 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+op:json-object unsupported=228
+op:json-array unsupported=228
+op:json-scalar unsupported=228
+op:json-parse unsupported=228
+op:json-serialize unsupported=228
+op:json-value unsupported=228
+op:json-query unsupported=228
+op:json-exists unsupported=228
+op:json-arrayagg unsupported=228
+op:is-json unsupported=172
+op:total unsupported=2224
+
+# Family operand: each of the 2011 operand kinds in each {} slot of the form =
+# slots x 2011 cases per line.
+operand:json-object unsupported=2011
+operand:json-array unsupported=2011
+operand:json-scalar unsupported=2011
+operand:json-parse unsupported=2011
+operand:json-serialize unsupported=2011
+operand:json-value unsupported=2011
+operand:json-query unsupported=2011
+operand:json-exists unsupported=2011
+operand:json-arrayagg unsupported=2011
+operand:is-json unsupported=1756
+operand:total unsupported=19855
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:json-object unsupported=1964
+kw:json-array unsupported=1964
+kw:json-scalar unsupported=1964
+kw:json-parse unsupported=1964
+kw:json-serialize unsupported=1964
+kw:json-value unsupported=1964
+kw:json-query unsupported=1964
+kw:json-exists unsupported=1964
+kw:json-arrayagg unsupported=1964
+kw:is-json unsupported=1964
+kw:total unsupported=19640

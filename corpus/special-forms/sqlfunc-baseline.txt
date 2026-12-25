@@ -1,0 +1,52 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/sqlfunc.rs
+# (lane M2e-6: parser/sqlfunc.rs), swept by tests/special_forms.rs.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:extract unsupported=2
+alone:substring-from-for unsupported=2
+alone:substring-similar unsupported=2
+alone:trim-both unsupported=2
+alone:position unsupported=2
+alone:overlay unsupported=2
+alone:normalize unsupported=2
+alone:treat unsupported=2
+alone:total unsupported=16
+
+# Family op: the form as an operand in each of the 222 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+op:extract unsupported=228
+op:substring-from-for unsupported=228
+op:substring-similar unsupported=227
+op:trim-both unsupported=227
+op:position unsupported=227
+op:overlay unsupported=228
+op:normalize unsupported=228
+op:treat unsupported=228
+op:total unsupported=1821
+
+# Family operand: each of the 2011 operand kinds in each {} slot of the form =
+# slots x 2011 cases per line.
+operand:extract unsupported=2011
+operand:substring-from-for unsupported=2011
+operand:substring-similar unsupported=2011
+operand:trim-both unsupported=2011
+operand:position unsupported=2011
+operand:overlay unsupported=2011
+operand:normalize unsupported=2011
+operand:treat unsupported=2011
+operand:total unsupported=16088
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:extract unsupported=1964
+kw:substring-from-for unsupported=1964
+kw:substring-similar unsupported=1964
+kw:trim-both unsupported=1964
+kw:position unsupported=1964
+kw:overlay unsupported=1964
+kw:normalize unsupported=1964
+kw:treat unsupported=1964
+kw:total unsupported=15712
