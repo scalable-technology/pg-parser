@@ -33,11 +33,11 @@ operand:scalar-subquery unsupported=2011
 operand:subquery-subscript unsupported=2011
 operand:exists unsupported=2011
 operand:array-subquery unsupported=2011
-operand:in-subquery unsupported=1756
-operand:not-in-subquery unsupported=1756
-operand:any-subquery unsupported=1757
-operand:all-subquery unsupported=1757
-operand:total unsupported=15070
+operand:in-subquery unsupported=1754
+operand:not-in-subquery unsupported=1754
+operand:any-subquery unsupported=1756
+operand:all-subquery unsupported=1756
+operand:total unsupported=15064
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

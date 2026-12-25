@@ -21,20 +21,20 @@ alone:total unsupported=16
 # operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
 op:case-searched unsupported=0
 op:case-simple unsupported=0
-op:coalesce unsupported=228
-op:nullif unsupported=228
-op:greatest unsupported=228
+op:coalesce unsupported=227
+op:nullif unsupported=227
+op:greatest unsupported=227
 op:current-date unsupported=227
-op:current-time-precision unsupported=228
+op:current-time-precision unsupported=227
 op:collation-for unsupported=228
-op:grouping unsupported=228
-op:merge-action unsupported=228
-op:total unsupported=1823
+op:grouping unsupported=227
+op:merge-action unsupported=227
+op:total unsupported=1817
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
-operand:case-searched unsupported=1327
-operand:case-simple unsupported=3982
+operand:case-searched unsupported=275
+operand:case-simple unsupported=825
 operand:coalesce unsupported=2011
 operand:nullif unsupported=2011
 operand:greatest unsupported=2011
@@ -43,7 +43,7 @@ operand:current-time-precision unsupported=0
 operand:collation-for unsupported=2011
 operand:grouping unsupported=2011
 operand:merge-action unsupported=0
-operand:total unsupported=15364
+operand:total unsupported=11155
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

@@ -18,16 +18,16 @@ alone:total unsupported=18
 
 # Family op: the form as an operand in each of the 222 operand slots of the M2d
 # operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
-op:xmlconcat unsupported=228
+op:xmlconcat unsupported=227
 op:xmlelement unsupported=227
 op:xmlelement-attributes unsupported=227
 op:xmlforest unsupported=228
 op:xmlparse unsupported=227
 op:xmlpi unsupported=227
-op:xmlroot unsupported=228
+op:xmlroot unsupported=227
 op:xmlserialize unsupported=227
 op:xmlexists unsupported=228
-op:total unsupported=2047
+op:total unsupported=2045
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.

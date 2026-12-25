@@ -20,16 +20,16 @@ alone:total unsupported=20
 # Family op: the form as an operand in each of the 222 operand slots of the M2d
 # operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
 op:json-object unsupported=228
-op:json-array unsupported=228
-op:json-scalar unsupported=228
-op:json-parse unsupported=228
-op:json-serialize unsupported=228
-op:json-value unsupported=228
-op:json-query unsupported=228
-op:json-exists unsupported=228
-op:json-arrayagg unsupported=228
+op:json-array unsupported=227
+op:json-scalar unsupported=227
+op:json-parse unsupported=227
+op:json-serialize unsupported=227
+op:json-value unsupported=227
+op:json-query unsupported=227
+op:json-exists unsupported=227
+op:json-arrayagg unsupported=227
 op:is-json unsupported=172
-op:total unsupported=2224
+op:total unsupported=2216
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
@@ -42,8 +42,8 @@ operand:json-value unsupported=2011
 operand:json-query unsupported=2011
 operand:json-exists unsupported=2011
 operand:json-arrayagg unsupported=2011
-operand:is-json unsupported=1756
-operand:total unsupported=19855
+operand:is-json unsupported=1754
+operand:total unsupported=19853
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

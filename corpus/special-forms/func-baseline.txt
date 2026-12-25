@@ -38,16 +38,16 @@ op:total unsupported=1368
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
 operand:call-empty unsupported=0
-operand:call-arg unsupported=279
-operand:call-qualified unsupported=279
+operand:call-arg unsupported=271
+operand:call-qualified unsupported=271
 operand:call-star unsupported=0
-operand:call-named unsupported=1771
+operand:call-named unsupported=1768
 operand:call-variadic unsupported=2011
 operand:call-distinct unsupported=2011
-operand:call-order-by unsupported=1769
-operand:call-filter-over unsupported=1769
+operand:call-order-by unsupported=1766
+operand:call-filter-over unsupported=1766
 operand:call-within-group unsupported=2011
-operand:total unsupported=11900
+operand:total unsupported=11875
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

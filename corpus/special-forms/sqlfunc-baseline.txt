@@ -23,9 +23,9 @@ op:substring-similar unsupported=227
 op:trim-both unsupported=227
 op:position unsupported=227
 op:overlay unsupported=228
-op:normalize unsupported=228
+op:normalize unsupported=227
 op:treat unsupported=228
-op:total unsupported=1821
+op:total unsupported=1820
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
