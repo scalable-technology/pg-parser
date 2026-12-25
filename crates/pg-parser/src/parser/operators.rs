@@ -9,21 +9,30 @@
 //! the postfix `::` and indirection after it, which bind tighter than every
 //! operator here.
 //!
-//! **Built (M2d-1):** binary `+ - * / % ^` and prefix `+` and `-`. Every
-//! other operator token ends the expression where it stands, so what comes
-//! after it is decided as before this slice (Unsupported, or a syntax error
-//! where one is proven).
+//! **Built (M2d-1):** binary `+ - * / % ^` and prefix `+` and `-`.
+//! **(M2d-2):** the comparisons `< > = <= >= <>` (and `!=`, which scan.l
+//! returns as `NOT_EQUALS`, so its name is `<>`), and every other operator
+//! token, gram.y's `Op` (`||`, `->>`, `@>`, `~`, ...), binary
+//! (`a_expr qual_Op a_expr %prec Op`) and prefix (`qual_Op a_expr
+//! %prec Op`). PostgreSQL 17 has no postfix operator: the oracle rejects
+//! `SELECT a ~` and `SELECT a !` at the end of input. `OPERATOR(...)` and
+//! every operator keyword (`AND`, `IS`, `LIKE`, ...) are not built: they
+//! end the expression where they stand (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
 //! operator token, the pending operator on top is reduced while its level is
 //! higher, or equal and left associative; equal and `%nonassoc` is a syntax
-//! error at the token. Only an operand recurses (parentheses, `CAST`, type
-//! modifiers, subscripts), each through [`Parser::enter`].
+//! error at the token ([`Parser::reduce_before`]): the oracle rejects
+//! `SELECT a < b < c` at the second `<` and `SELECT a <= b > c` at the `>`.
+//! The rule is the row's, so every `%nonassoc` level gets it. Only an
+//! operand recurses (parentheses, `CAST`, type modifiers, subscripts), each
+//! through [`Parser::enter`].
 //!
 //! **Depth.** A prefix operator opens a nesting level ([`Parser::enter`])
 //! and closes it when it is reduced, as a `(` does: PostgreSQL's parser
-//! stack holds each one, so `- - ... - 1` is bounded like `((...(1)))`. An
+//! stack holds each one, so `- - ... - 1` and `~ ~ ... ~ a` are bounded
+//! like `((...(1)))`. An
 //! `A_Expr` is one node higher than its tallest operand
 //! ([`Parser::height`]), and one higher than `max_depth` is
 //! [`Error::RecursionLimit`] at its operator token. So `1 + 1 + ...` past
@@ -139,55 +148,96 @@ fn precedence(symbol: &str) -> Option<(usize, Associativity)> {
     })
 }
 
-/// The binary operators built so far, at `token`: the `A_Expr` name and
-/// the gram.y symbol (`a_expr '+' a_expr`, ...). scan.l returns a lone
-/// `+ - * / % ^` as the character itself, and anything longer (`+*`, `**`)
-/// as `Op`, which is not built.
-fn binary_operator(sql: &str, token: &Token) -> Option<(&'static str, &'static str)> {
+/// The binary operator at `token`, if it is one: the `A_Expr` name and the
+/// gram.y symbol. scan.l returns a lone `+ - * / % ^ < > =` as the
+/// character itself, `<=`, `>=`, `<>` and `!=` as `LESS_EQUALS`,
+/// `GREATER_EQUALS` and `NOT_EQUALS` (whose name is always `<>`: the oracle
+/// gives `SELECT a != b` the name `<>`), and any other operator run as `Op`,
+/// whose name is its text (`||`, `!=-` in `a!=-1`, `@-` in `a@-1`; the
+/// lexer already trimmed the run as scan.l does). Every operator token is
+/// a binary operator: `a_expr qual_Op a_expr` takes any `Op`.
+fn binary_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
     if token.kind != TokenKind::Operator {
         return None;
     }
-    Some(match token.text(sql) {
+    let text = token.text(sql);
+    Some(match text {
         "+" => ("+", "'+'"),
         "-" => ("-", "'-'"),
         "*" => ("*", "'*'"),
         "/" => ("/", "'/'"),
         "%" => ("%", "'%'"),
         "^" => ("^", "'^'"),
-        _ => return None,
+        "<" => ("<", "'<'"),
+        ">" => (">", "'>'"),
+        "=" => ("=", "'='"),
+        "<=" => ("<=", "LESS_EQUALS"),
+        ">=" => (">=", "GREATER_EQUALS"),
+        "<>" | "!=" => ("<>", "NOT_EQUALS"),
+        _ => (text, "Op"),
     })
 }
 
-/// The prefix operators built so far, at `token`: the `A_Expr` name of
-/// `'+' a_expr %prec UMINUS` and `'-' a_expr %prec UMINUS`.
-fn prefix_operator(sql: &str, token: &Token) -> Option<&'static str> {
-    if token.kind != TokenKind::Operator {
-        return None;
-    }
-    match token.text(sql) {
-        "+" => Some("+"),
-        "-" => Some("-"),
+/// The prefix operator at `token`, if it is one: the `A_Expr` name and the
+/// `%prec` of its rule, `'+' a_expr %prec UMINUS`, `'-' a_expr %prec
+/// UMINUS` and `qual_Op a_expr %prec Op` (any `Op`: `~ a`, `@ - 1`). No
+/// other operator token starts an `a_expr`.
+fn prefix_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
+    match binary_operator(sql, token)? {
+        (name @ ("+" | "-"), _) => Some((name, "UMINUS")),
+        (name, "Op") => Some((name, "Op")),
         _ => None,
     }
 }
 
+/// The gram.y symbol of an operator keyword that may follow an `a_expr`
+/// as the left operand of a larger one: `a_expr AND a_expr`, `OR`, `IS
+/// ...`, `ISNULL`, `NOTNULL`, `BETWEEN`, `IN_P`, `LIKE`, `ILIKE`, `SIMILAR
+/// TO`, `NOT_LA` (`NOT LIKE`, `NOT IN`, ...), `qual_Op`'s `OPERATOR`,
+/// `AT TIME ZONE` / `AT LOCAL` and `COLLATE`. None is built; see
+/// [`Parser::end_operators`]. (`ESCAPE` follows only the pattern of `LIKE`
+/// or `SIMILAR TO`, never an operator's right operand, so it is not here.)
+fn continuing_keyword(token: &Token) -> Option<&'static str> {
+    let TokenKind::Keyword { token: id, .. } = token.kind else {
+        return None;
+    };
+    Some(match id {
+        PgToken::And => "AND",
+        PgToken::Or => "OR",
+        PgToken::Is => "IS",
+        PgToken::Isnull => "ISNULL",
+        PgToken::Notnull => "NOTNULL",
+        PgToken::Between => "BETWEEN",
+        PgToken::InP => "IN_P",
+        PgToken::Like => "LIKE",
+        PgToken::Ilike => "ILIKE",
+        PgToken::Similar => "SIMILAR",
+        PgToken::NotLa => "NOT_LA",
+        PgToken::Operator => "OPERATOR",
+        PgToken::At => "AT",
+        PgToken::Collate => "COLLATE",
+        _ => return None,
+    })
+}
+
 /// An operator read and not reduced yet.
 #[derive(Clone, Copy)]
-struct Pending {
+struct Pending<'a> {
     /// The `A_Expr` name.
-    name: &'static str,
-    /// `'+' a_expr` or `'-' a_expr`; else a binary operator.
+    name: &'a str,
+    /// A prefix operator (`'+' a_expr`, `'-' a_expr`, `qual_Op a_expr`);
+    /// else a binary operator.
     prefix: bool,
     /// Its rank in [`PRECEDENCE`]: the token's for a binary operator,
-    /// `UMINUS` for a prefix one.
+    /// its rule's `%prec` (`UMINUS`, `Op`) for a prefix one.
     rank: usize,
     assoc: Associativity,
     /// The byte offset of its token: the `A_Expr`'s location.
     offset: usize,
 }
 
-impl Pending {
-    fn new(name: &'static str, symbol: &str, prefix: bool, offset: usize) -> Option<Self> {
+impl<'a> Pending<'a> {
+    fn new(name: &'a str, symbol: &str, prefix: bool, offset: usize) -> Option<Self> {
         let (rank, assoc) = precedence(symbol)?;
         Some(Self {
             name,
@@ -201,11 +251,9 @@ impl Pending {
 
 /// The state of one [`Parser::parse_expr`], on the heap: the operands read,
 /// each with its height, and the operators not reduced yet.
-struct Operators {
+struct Operators<'a> {
     operands: Vec<(Box<Node>, usize)>,
-    pending: Vec<Pending>,
-    /// A binary operator was read (see [`Parser::end_operators`]).
-    binary: bool,
+    pending: Vec<Pending<'a>>,
     /// The expression ended.
     done: bool,
     /// The error that ends the parse, once one happened.
@@ -243,7 +291,7 @@ fn negate(operand: &mut Node, location: i32) -> bool {
     }
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     /// An `a_expr`: operands ([`Parser::parse_operand`]) joined by the
     /// operators built so far (see the module docs). Sets
     /// [`Parser::height`].
@@ -269,11 +317,10 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
-    fn start_operators(&self) -> Box<Operators> {
+    fn start_operators(&self) -> Box<Operators<'a>> {
         Box::new(Operators {
             operands: Vec::new(),
             pending: Vec::new(),
-            binary: false,
             done: false,
             error: None,
         })
@@ -283,16 +330,19 @@ impl Parser<'_> {
     /// nesting level. Whether an operand is to be read next: false once the
     /// expression ended or failed.
     #[inline(never)]
-    fn operator_step(&mut self, ops: &mut Operators) -> bool {
+    fn operator_step(&mut self, ops: &mut Operators<'a>) -> bool {
         if ops.done || ops.error.is_some() {
             return false;
         }
         while let Some(token) = self.peek() {
-            let Some(name) = prefix_operator(self.sql, token) else {
+            let Some((name, symbol)) = prefix_operator(self.sql, token) else {
                 break;
             };
-            let Some(op) = Pending::new(name, "UMINUS", true, token.span.start) else {
-                ops.error = Some(internal(token.span.start, "UMINUS has no precedence"));
+            let Some(op) = Pending::new(name, symbol, true, token.span.start) else {
+                ops.error = Some(internal(
+                    token.span.start,
+                    "a prefix rule has no precedence",
+                ));
                 return false;
             };
             if let Err(e) = self.enter(token) {
@@ -308,7 +358,7 @@ impl Parser<'_> {
     /// Add `operand` (just parsed, so [`Parser::height`] is its height),
     /// then read the binary operator after it, or end the expression.
     #[inline(never)]
-    fn push_operand(&mut self, ops: &mut Operators, operand: Result<Box<Node>>) {
+    fn push_operand(&mut self, ops: &mut Operators<'a>, operand: Result<Box<Node>>) {
         let result = match operand {
             Ok(operand) => {
                 ops.operands.push((operand, self.height));
@@ -322,16 +372,19 @@ impl Parser<'_> {
     }
 
     /// The token after an operand: a binary operator reduces what binds
-    /// tighter than it, then waits for its right operand; anything else
-    /// ends the expression ([`Parser::end_operators`]).
+    /// tighter than it ([`Parser::reduce_before`]), then waits for its right
+    /// operand; anything else ends the expression
+    /// ([`Parser::end_operators`]).
     ///
     /// A binary operator then `ANY`, `SOME` or `ALL` is
     /// `a_expr subquery_Op sub_type '(' ...` (each built operator is a
-    /// `MathOp`, so a `subquery_Op`): `SELECT 1 + ANY (ARRAY[1])` is valid,
-    /// not built, so Unsupported at the operator. (`ANY` and `SOME` start
-    /// no `a_expr`: after a prefix operator they are the syntax error of
-    /// [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
-    fn after_operand(&mut self, ops: &mut Operators) -> Result<()> {
+    /// `MathOp` or an `Op`, so a `subquery_Op`): `SELECT 1 + ANY (ARRAY[1])`
+    /// and `SELECT a = ANY (b)` are valid, not built, so Unsupported at the
+    /// operator, after the reductions (a `%nonassoc` error comes first:
+    /// `a < b < ANY (c)` is rejected at the second `<`). (`ANY` and `SOME`
+    /// start no `a_expr`: after a prefix operator they are the syntax error
+    /// of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
+    fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
         let next = self.peek();
         let Some(token) = next else {
             return self.end_operators(ops, None);
@@ -342,6 +395,7 @@ impl Parser<'_> {
         let offset = token.span.start;
         let incoming = Pending::new(name, symbol, false, offset)
             .ok_or_else(|| internal(offset, "a built operator has no precedence"))?;
+        self.reduce_before(ops, incoming.rank, incoming.assoc, token)?;
         if self.tokens.get(self.pos + 1).is_some_and(|t| {
             is_keyword(t, PgToken::Any)
                 || is_keyword(t, PgToken::Some)
@@ -349,14 +403,31 @@ impl Parser<'_> {
         }) {
             return Err(self.unsupported(token, "an operator over ANY, SOME or ALL"));
         }
+        ops.pending.push(incoming);
+        self.bump();
+        Ok(())
+    }
+
+    /// Bison's shift-reduce choice at `token`, whose precedence is `rank`
+    /// and `assoc`, after an operand: reduce each pending operator that
+    /// binds tighter (its rank is higher, or equal and the level is left
+    /// associative). Equal and `%nonassoc` is a syntax error at `token`.
+    /// What is still pending binds less tightly: `token` takes the operand.
+    fn reduce_before(
+        &mut self,
+        ops: &mut Operators<'a>,
+        rank: usize,
+        assoc: Associativity,
+        token: &Token,
+    ) -> Result<()> {
         while let Some(top) = ops.pending.last() {
-            let reduce = match top.rank.cmp(&incoming.rank) {
+            let reduce = match top.rank.cmp(&rank) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => match incoming.assoc {
+                std::cmp::Ordering::Equal => match assoc {
                     Left => true,
                     Right => false,
-                    NonAssoc => return Err(self.syntax(next)),
+                    NonAssoc => return Err(self.syntax(Some(token))),
                 },
             };
             if !reduce {
@@ -364,31 +435,43 @@ impl Parser<'_> {
             }
             self.reduce(ops)?;
         }
-        ops.pending.push(incoming);
-        ops.binary = true;
-        self.bump();
         Ok(())
     }
 
-    /// The end of the expression, at `next` (no built operator): reduce
+    /// The end of the expression, at `next` (no operator token): reduce
     /// every pending operator.
     ///
-    /// `AT` and `COLLATE` after a binary operator's right operand are
-    /// Unsupported at that keyword. Both bind tighter than every operator
-    /// built here (`a_expr AT TIME ZONE a_expr`, `a_expr AT LOCAL`,
-    /// `a_expr COLLATE any_name`), so the right operand takes them and they
-    /// can never be the target's bare label: the oracle rejects
-    /// `SELECT 1 + 2 at` and `SELECT 1 + -2 collate` at the end of input
-    /// and accepts `SELECT 1 + 2 at local`. With prefix operators only, the
-    /// prefix reduces first (UMINUS binds tighter than both), and
-    /// `SELECT -1 at` is a label, as `SELECT 1 at` is. Every other token
-    /// that may follow an `a_expr` binds less tightly than `+` (or is
-    /// `::`, `.`, `[`, which the operand took), so the operators reduce
-    /// before it and it sees the state an operand alone leaves.
-    fn end_operators(&mut self, ops: &mut Operators, next: Option<&Token>) -> Result<()> {
+    /// An operator keyword ([`continuing_keyword`]) that binds tighter than
+    /// a pending operator takes that operator's right operand, as Bison
+    /// shifts it there: it is Unsupported at the keyword, never the
+    /// target's bare label nor a token after a whole expression. AT and
+    /// COLLATE bind tighter than every binary operator built here
+    /// (`a_expr AT TIME ZONE a_expr`, `a_expr AT LOCAL`,
+    /// `a_expr COLLATE any_name`): the oracle rejects `SELECT 1 + 2 at`,
+    /// `SELECT 1 + -2 collate` and `SELECT ~ a at` at the end of input and
+    /// accepts `SELECT 1 + 2 at local`. `LIKE`, `ILIKE`, `SIMILAR`,
+    /// `BETWEEN`, `IN`, `NOT_LA` and `OPERATOR` bind tighter than the
+    /// comparisons and less tightly than `Op`: the oracle makes
+    /// `SELECT a < b like c` a `<` over the LIKE, rejects `SELECT a < b like`
+    /// and `SELECT a < b operator` at the end of input, and makes `like` and
+    /// `operator` the label of `SELECT a || b like` and
+    /// `SELECT a || b operator`. UMINUS binds tighter than all of them, so
+    /// `SELECT -1 at` is a label, as `SELECT 1 at` is.
+    ///
+    /// Every other token that may follow an `a_expr` binds less tightly
+    /// than every operator built here (`AND`, `OR`, `IS`, ...), or is `::`,
+    /// `.`, `[`, which the operand took, so the operators reduce before it
+    /// and it sees the state an operand alone leaves.
+    fn end_operators(&mut self, ops: &mut Operators<'a>, next: Option<&Token>) -> Result<()> {
         if let Some(t) = next {
-            if ops.binary && (is_keyword(t, PgToken::At) || is_keyword(t, PgToken::Collate)) {
-                return Err(self.unsupported(t, "AT or COLLATE after an operator"));
+            if let Some(symbol) = continuing_keyword(t) {
+                let (rank, assoc) = precedence(symbol).ok_or_else(|| {
+                    internal(t.span.start, "an operator keyword has no precedence")
+                })?;
+                self.reduce_before(ops, rank, assoc, t)?;
+                if !ops.pending.is_empty() {
+                    return Err(self.unsupported(t, "an operator keyword after an operator"));
+                }
             }
         }
         while !ops.pending.is_empty() {
@@ -403,7 +486,7 @@ impl Parser<'_> {
     /// `A_Expr` (`makeSimpleA_Expr(AEXPR_OP, name, lexpr, rexpr, @op)`),
     /// one node higher than its tallest operand, which past `max_depth` is
     /// RecursionLimit at the operator.
-    fn reduce(&mut self, ops: &mut Operators) -> Result<()> {
+    fn reduce(&mut self, ops: &mut Operators<'a>) -> Result<()> {
         let (Some(op), Some((mut right, right_height))) = (ops.pending.pop(), ops.operands.pop())
         else {
             return Err(internal(self.sql.len(), "an operator lost its operand"));
@@ -452,7 +535,7 @@ impl Parser<'_> {
     /// The one operand left once the expression ended, and its height in
     /// [`Parser::height`]; or the error.
     #[inline(never)]
-    fn finish_operators(&mut self, ops: &mut Operators) -> Result<Box<Node>> {
+    fn finish_operators(&mut self, ops: &mut Operators<'a>) -> Result<Box<Node>> {
         if let Some(e) = ops.error.take() {
             return Err(e);
         }
@@ -497,6 +580,66 @@ mod tests {
             assert_eq!(rank(symbol).1, super::Associativity::Left, "{symbol}");
         }
         assert_eq!(rank("UMINUS").1, super::Associativity::Right);
+        // M2d-2: the comparisons are one %nonassoc level, below `Op`, which
+        // is left associative and below `+`.
+        let comparisons = [
+            "'<'",
+            "'>'",
+            "'='",
+            "LESS_EQUALS",
+            "GREATER_EQUALS",
+            "NOT_EQUALS",
+        ];
+        for symbol in comparisons {
+            assert_eq!(rank(symbol), rank("'<'"), "{symbol}");
+        }
+        assert_eq!(rank("'<'").1, super::Associativity::NonAssoc);
+        assert_eq!(rank("Op").1, super::Associativity::Left);
+        for (low, high) in [("'<'", "Op"), ("Op", "'+'"), ("LIKE", "Op")] {
+            assert!(rank(low).0 < rank(high).0, "{low} {high}");
+        }
+    }
+
+    /// Each operator token is one gram.y symbol: scan.l's own characters,
+    /// the two-character comparisons, `!=` as `NOT_EQUALS` named `<>`, and
+    /// every other run as `Op`, named by its text. Only `+`, `-` and `Op`
+    /// are prefix operators.
+    #[test]
+    fn operator_tokens_map_to_gram_y_symbols() {
+        let token = |sql: &str| {
+            let tokens = super::super::base_tokens(sql).expect("lex").tokens;
+            assert_eq!(tokens.len(), 1, "{sql}");
+            tokens.into_iter().next().expect("one token")
+        };
+        for (text, name, symbol, prefix) in [
+            ("+", "+", "'+'", Some("UMINUS")),
+            ("-", "-", "'-'", Some("UMINUS")),
+            ("*", "*", "'*'", None),
+            ("<", "<", "'<'", None),
+            (">", ">", "'>'", None),
+            ("=", "=", "'='", None),
+            ("<=", "<=", "LESS_EQUALS", None),
+            (">=", ">=", "GREATER_EQUALS", None),
+            ("<>", "<>", "NOT_EQUALS", None),
+            ("!=", "<>", "NOT_EQUALS", None),
+            ("||", "||", "Op", Some("Op")),
+            ("~", "~", "Op", Some("Op")),
+            ("->>", "->>", "Op", Some("Op")),
+            ("!=-", "!=-", "Op", Some("Op")),
+            ("<=>", "<=>", "Op", Some("Op")),
+        ] {
+            let t = token(text);
+            assert_eq!(
+                super::binary_operator(text, &t),
+                Some((name, symbol)),
+                "{text}"
+            );
+            assert_eq!(
+                super::prefix_operator(text, &t),
+                prefix.map(|p| (name, p)),
+                "{text}"
+            );
+        }
     }
 
     /// The value of the first target of `sql`'s first statement.
@@ -697,6 +840,168 @@ mod tests {
         }
     }
 
+    /// M2d-2: the comparisons and `Op`, binary and prefix. Each tree is the
+    /// one the oracle dumps (pg_query 6.1.1).
+    #[test]
+    fn comparison_and_op_trees_match_the_oracle_dump() {
+        for (sql, want) in [
+            ("SELECT a < b", bin("<", col("a", 7), col("b", 11), 9)),
+            ("SELECT a > b", bin(">", col("a", 7), col("b", 11), 9)),
+            ("SELECT a = b", bin("=", col("a", 7), col("b", 11), 9)),
+            ("SELECT a <= b", bin("<=", col("a", 7), col("b", 12), 9)),
+            ("SELECT a >= b", bin(">=", col("a", 7), col("b", 12), 9)),
+            ("SELECT a <> b", bin("<>", col("a", 7), col("b", 12), 9)),
+            // NOT_EQUALS: `!=` is named `<>`.
+            ("SELECT a != b", bin("<>", col("a", 7), col("b", 12), 9)),
+            ("SELECT a<>b", bin("<>", col("a", 7), col("b", 10), 8)),
+            // Op: the name is the token's text.
+            ("SELECT a || b", bin("||", col("a", 7), col("b", 12), 9)),
+            (
+                "SELECT a ->> 'k'",
+                bin("->>", col("a", 7), sval("k", 13), 9),
+            ),
+            ("SELECT a->>'k'", bin("->>", col("a", 7), sval("k", 11), 8)),
+            ("SELECT a @> b", bin("@>", col("a", 7), col("b", 12), 9)),
+            // scan.l keeps a trailing `-` in a run that has a non-SQL
+            // operator character (`!`, `@`), and trims it otherwise.
+            ("SELECT a!=-1", bin("!=-", col("a", 7), int(1, 11), 8)),
+            ("SELECT a@-1", bin("@-", col("a", 7), int(1, 10), 8)),
+            ("SELECT a>=-1", bin(">=", col("a", 7), int(-1, 10), 8)),
+            ("SELECT a=-1", bin("=", col("a", 7), int(-1, 9), 8)),
+            ("SELECT a<-1", bin("<", col("a", 7), int(-1, 9), 8)),
+            // A prefix Op: `qual_Op a_expr`, never folded.
+            ("SELECT ~ a", op("~", None, col("a", 9), 7)),
+            ("SELECT @ - 1", op("@", None, int(-1, 9), 7)),
+            ("SELECT ~ 1", op("~", None, int(1, 9), 7)),
+            // `+` binds tighter than Op, Op tighter than `=`.
+            (
+                "SELECT a || b + c",
+                bin(
+                    "||",
+                    col("a", 7),
+                    bin("+", col("b", 12), col("c", 16), 14),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a = b || c",
+                bin(
+                    "=",
+                    col("a", 7),
+                    bin("||", col("b", 11), col("c", 16), 13),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a || b = c",
+                bin(
+                    "=",
+                    bin("||", col("a", 7), col("b", 12), 9),
+                    col("c", 16),
+                    14,
+                ),
+            ),
+            // Op is left associative.
+            (
+                "SELECT a || b ->> c",
+                bin(
+                    "->>",
+                    bin("||", col("a", 7), col("b", 12), 9),
+                    col("c", 18),
+                    14,
+                ),
+            ),
+            // A prefix Op is `%prec Op`: it reduces before another Op (left
+            // associative), not before `+`; UMINUS reduces before both.
+            (
+                "SELECT ~ a || b",
+                bin("||", op("~", None, col("a", 9), 7), col("b", 14), 11),
+            ),
+            (
+                "SELECT ~ a + b",
+                op("~", None, bin("+", col("a", 9), col("b", 13), 11), 7),
+            ),
+            (
+                "SELECT - a || b",
+                bin("||", op("-", None, col("a", 9), 7), col("b", 14), 11),
+            ),
+            (
+                "SELECT a || ~ b || c",
+                bin(
+                    "||",
+                    bin("||", col("a", 7), op("~", None, col("b", 14), 12), 9),
+                    col("c", 19),
+                    16,
+                ),
+            ),
+            (
+                "SELECT a < ~ b",
+                bin("<", col("a", 7), op("~", None, col("b", 13), 11), 9),
+            ),
+            // Mixed prefix operators: the innermost minus folds.
+            (
+                "SELECT ~ - ~ - 1",
+                op(
+                    "~",
+                    None,
+                    op("-", None, op("~", None, int(-1, 13), 11), 9),
+                    7,
+                ),
+            ),
+            (
+                "SELECT a ~ ~ b",
+                bin("~", col("a", 7), op("~", None, col("b", 13), 11), 9),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// The target's name, for `sql`'s first target.
+    fn label(sql: &str) -> Result<String, Error> {
+        let result = parse(sql)?;
+        let stmt = result
+            .protobuf
+            .stmts
+            .into_iter()
+            .next()
+            .expect("a statement");
+        let Some(node::Node::SelectStmt(select)) = stmt.stmt.and_then(|s| s.node) else {
+            panic!("{sql:?}: not a SELECT");
+        };
+        let Some(node::Node::ResTarget(target)) =
+            select.target_list.into_iter().next().and_then(|t| t.node)
+        else {
+            panic!("{sql:?}: no target");
+        };
+        Ok(target.name)
+    }
+
+    /// A keyword that binds less tightly than every pending operator ends
+    /// the expression, and may be its label: the oracle names the target
+    /// `like` in `SELECT a || b like` (Op binds tighter than LIKE),
+    /// `operator` in `SELECT a || b operator` (one level, left
+    /// associative), `not` in `SELECT a < b not` and `escape` in
+    /// `SELECT a < b escape`.
+    #[test]
+    fn keywords_that_bind_less_tightly_end_the_expression() {
+        for (sql, name) in [
+            ("SELECT a || b like", "like"),
+            ("SELECT a || b operator", "operator"),
+            ("SELECT ~ a like", "like"),
+            ("SELECT a < b not", "not"),
+            ("SELECT a < b escape", "escape"),
+            ("SELECT a < b x", "x"),
+            ("SELECT a < b as x", "x"),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+        }
+        assert_eq!(
+            value("SELECT a || b like"),
+            Ok(bin("||", col("a", 7), col("b", 12), 9))
+        );
+    }
+
     /// Every position that takes an `a_expr` takes the operators: the
     /// oracle accepts `SELECT (1+2)`, `a[1+2]`, `a[1+2:3-1]`,
     /// `CAST(1+2 AS int)`, `1::numeric(1+2)`, `1::bit(1+2)`,
@@ -762,6 +1067,23 @@ mod tests {
             ("SELECT (1 + 2", 13),
             ("SELECT - any(array[1])", 9),
             ("SELECT 1 + 2 3", 13),
+            // M2d-2: two comparisons at one %nonassoc level, at the second.
+            ("SELECT a < b < c", 13),
+            ("SELECT a = b = c", 13),
+            ("SELECT a <= b > c", 14),
+            ("SELECT a <> b != c", 14),
+            ("SELECT a < b + c < d", 17),
+            ("SELECT (a > b >= c)", 14),
+            ("SELECT a[a = b = c]", 15),
+            // The %nonassoc error comes before `subquery_Op sub_type`.
+            ("SELECT a >= b >= ANY (c)", 14),
+            ("SELECT a = b = any(c)", 13),
+            // No postfix operators in PostgreSQL 17.
+            ("SELECT a ~", 10),
+            ("SELECT a !", 10),
+            ("SELECT a || b ||", 16),
+            ("SELECT ~", 8),
+            ("SELECT ~ )", 9),
         ] {
             syntax_at(sql, offset);
         }
@@ -777,13 +1099,33 @@ mod tests {
     ///   operand, never end the target. The oracle rejects
     ///   `SELECT 1 + 2 at` (and accepts `SELECT 1 + 2 at local`), though
     ///   `SELECT 1 at` and `SELECT -1 at` are an alias.
+    /// - (M2d-2) an operator keyword that binds tighter than a pending
+    ///   operator: it takes that operator's right operand, so it is never
+    ///   a label (the oracle rejects `SELECT a < b like`, `a < b operator`,
+    ///   `a < b in`, `a < b between`, `~ a at`, `~ a collate` at the end).
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT 1 < 2", 9),
-            ("SELECT 1 + 2 < 3", 13),
-            ("SELECT 1 || 2", 9),
-            ("SELECT 1 +* 2", 9),
+            ("SELECT a < b like c", 13),
+            ("SELECT a < b like", 13),
+            ("SELECT a < b like, 1", 13),
+            ("SELECT (a < b like)", 14),
+            ("SELECT a < b ilike c", 13),
+            ("SELECT a < b similar to c", 13),
+            ("SELECT a < b not like c", 13),
+            ("SELECT a < b in (c)", 13),
+            ("SELECT a < b in", 13),
+            ("SELECT a < b between", 13),
+            ("SELECT a < b operator", 13),
+            ("SELECT a < b operator(pg_catalog.+) c", 13),
+            ("SELECT a < b at", 13),
+            ("SELECT ~ a at", 11),
+            ("SELECT ~ a collate", 11),
+            ("SELECT a || b collate", 14),
+            ("SELECT a = ANY (b)", 9),
+            ("SELECT a || some (b)", 9),
+            ("SELECT a < b is null", 13),
+            ("SELECT a || b and c", 14),
             ("SELECT - 1 is null", 11),
             ("SELECT 1 + any(array[1])", 9),
             ("SELECT 1 * some(array[1])", 9),
@@ -840,6 +1182,16 @@ mod tests {
         // tree is two high.
         assert_eq!(limit("SELECT 1 + -a", 1), Some(9));
         assert_eq!(limit("SELECT 1 + -a", 2), None);
+        // M2d-2: a comparison or an Op is one node; a prefix Op opens a
+        // level and is one node.
+        assert_eq!(limit("SELECT a < b", 0), Some(9));
+        assert_eq!(limit("SELECT a < b", 1), None);
+        assert_eq!(limit("SELECT a || b || c", 1), Some(14));
+        assert_eq!(limit("SELECT a || b || c", 2), None);
+        assert_eq!(limit("SELECT ~ a", 0), Some(7));
+        assert_eq!(limit("SELECT ~ a", 1), None);
+        assert_eq!(limit("SELECT ~ ~ a", 1), Some(9));
+        assert_eq!(limit("SELECT ~ ~ a", 2), None);
 
         // The default bound: 256 `+` (257 terms) parse and drop; the 257th
         // `+` is RecursionLimit at itself.
@@ -879,7 +1231,12 @@ mod tests {
     /// - `casts_plus_chain`: `1::a + 1::a + ...`, `n` terms;
     /// - `mixed_chain`: `1 + 2 * 3 ^ 4 - ...`, `n` repeats of `+ 2 * 3 ^ 4`
     ///   after `1`;
-    /// - `times_minus_chain`: `a * -a * -a ...`, `n` terms.
+    /// - `times_minus_chain`: `a * -a * -a ...`, `n` terms;
+    /// - `tilde_chain`: `~ ~ ... a`, `n` prefix Op, `n` levels and nodes;
+    /// - `tilde_minus_chain`: `~ - ~ - ... 1`, `n` prefix operators;
+    /// - `concat_chain`: `a || a || ...`, `n` terms, a left-deep tree;
+    /// - `concat_tilde_chain`: `a || ~a || ~a ...`, `n` terms;
+    /// - `paren_cmp`: `(a < (a < (...)))`, `n` levels, `n` nodes.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -898,6 +1255,15 @@ mod tests {
             "casts_plus_chain" => format!("1::a{}", " + 1::a".repeat(n.saturating_sub(1))),
             "mixed_chain" => format!("1{}", " + 2 * 3 ^ 4".repeat(n)),
             "times_minus_chain" => format!("a{}", " * -a".repeat(n.saturating_sub(1))),
+            "tilde_chain" => format!("{}a", "~ ".repeat(n)),
+            "tilde_minus_chain" => format!(
+                "{}{}1",
+                "~ - ".repeat(n / 2),
+                if n % 2 == 1 { "~ " } else { "" }
+            ),
+            "concat_chain" => format!("a{}", " || a".repeat(n.saturating_sub(1))),
+            "concat_tilde_chain" => format!("a{}", " || ~a".repeat(n.saturating_sub(1))),
+            "paren_cmp" => nest("(a < ", "a", ")", n),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -990,6 +1356,14 @@ mod tests {
             // A repeat adds one `+` level on the left spine.
             ("mixed_chain", max - 2),
             ("times_minus_chain", max),
+            // M2d-2: 256 prefix Op are 256 levels and 256 nodes.
+            ("tilde_chain", max),
+            ("tilde_minus_chain", max),
+            // 257 terms are 256 `||`, 256 high.
+            ("concat_chain", max + 1),
+            // Each `~a` is one high and reduces before the next `||`.
+            ("concat_tilde_chain", max),
+            ("paren_cmp", max),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
@@ -1018,6 +1392,16 @@ mod tests {
         assert_eq!(
             outcome_in_child("minus_chain 100000"),
             limit_at(7 + 2 * max)
+        );
+        // The 10^5 prefix Op chain stops at its 257th `~`; the `||` chain
+        // at its 257th `||`.
+        assert_eq!(
+            outcome_in_child("tilde_chain 100000"),
+            limit_at(7 + 2 * max)
+        );
+        assert_eq!(
+            outcome_in_child("concat_chain 100000"),
+            limit_at(7 + 5 * max + 2)
         );
     }
 }
