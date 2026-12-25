@@ -1,0 +1,1 @@
+SELECT exists(1);

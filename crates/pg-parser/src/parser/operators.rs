@@ -37,7 +37,8 @@
 //! ([`Parser::in_step`], [`Parser::sub_step`]): the `(` is a barrier on
 //! the stack ([`Open`]), each element is read by this same loop, and the
 //! form is built at its `)` ([`Parser::close_step`]). A subquery after IN
-//! or `sub_type` is M3, Unsupported ([`Parser::select_follows`]).
+//! or `sub_type` is a SubLink (M2e-8, [`Parser::open_list`],
+//! [`Parser::push_subquery`]; parser/sublink.rs).
 //! **(M2d-9):** `a COLLATE any_name`, `a AT TIME ZONE b` and `a AT LOCAL`
 //! ([`Parser::collate_or_at_step`]): COLLATE and AT LOCAL are postfix forms
 //! at their rows, AT TIME ZONE a left associative binary operator at AT's.
@@ -71,13 +72,14 @@
 
 use super::expr::ends_expression;
 use super::names::is_col_id;
+use super::sublink::{bare_select, starts_select, sublink};
 use super::{internal, is_keyword, offset_i32, Parser, SELECT_CLAUSES};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
     CoercionForm, CollateClause, FuncCall, List, Node, NullTest, NullTestType, String as PgString,
-    Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
+    SubLinkType, Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
 };
 
 /// How the operators of one level group (`%left`, `%right`, `%nonassoc`).
@@ -376,6 +378,18 @@ struct Open {
     /// [`Operators::operands`]' length when it opened: its elements are
     /// the operands from here on, and its left operand is the one below.
     start: usize,
+    /// The byte offset of the token right after its `(`: a lone element
+    /// that is a whole `select_with_parens` starting there makes the form
+    /// a SubLink ([`Parser::build_open`], M2e-8).
+    first: usize,
+}
+
+/// An IN or ANY whose `(` starts a `select_with_parens` (M2e-8), its
+/// operator at byte `offset`: [`Parser::operator_step`] reads the subquery
+/// next, and [`Parser::push_subquery`] builds the SubLink.
+struct Subquery {
+    kind: OpenKind,
+    offset: usize,
 }
 
 /// What an [`Open`] builds at its `)`.
@@ -493,6 +507,9 @@ struct Operators<'a> {
     /// `OVERLAPS` was read after a row, at this byte offset: its right row
     /// is read next ([`Parser::operator_step`]).
     overlaps: Option<usize>,
+    /// An IN or ANY before a subquery: the subquery is read next
+    /// ([`Parser::operator_step`], M2e-8).
+    subquery: Option<Subquery>,
 }
 
 /// gram.y's `doNegate` over the operand of a prefix minus at `location`:
@@ -709,6 +726,7 @@ impl<'a> Parser<'a> {
             lists: 0,
             operand_start: 0,
             overlaps: None,
+            subquery: None,
         })
     }
 
@@ -734,6 +752,12 @@ impl<'a> Parser<'a> {
             let operand = self.parse_typecasts(form);
             self.push_operand(ops, operand);
         }
+        // The subquery after IN or ANY (M2e-8), in its own frame, so the
+        // frame of this one (on the recursion of the two above) does not
+        // grow.
+        if ops.subquery.is_some() {
+            self.read_subqueries(ops);
+        }
         if ops.done || ops.error.is_some() {
             return false;
         }
@@ -748,6 +772,26 @@ impl<'a> Parser<'a> {
         }
         ops.operand_start = self.pos;
         true
+    }
+
+    /// The subquery waiting after IN or ANY ([`Operators::subquery`],
+    /// M2e-8), read as the row after OVERLAPS is, then any cast or other
+    /// subquery that waits after its form, until none does
+    /// (`a IN (SELECT 1) IN (SELECT 2)`, `a IN (SELECT 1)::int IN
+    /// (SELECT 2)`).
+    #[inline(never)]
+    fn read_subqueries(&mut self, ops: &mut Operators<'a>) {
+        loop {
+            if let Some(subquery) = ops.subquery.take() {
+                let select = self.parse_subquery_operand();
+                self.push_subquery(ops, subquery, select);
+            } else if let Some(form) = ops.recast.take() {
+                let operand = self.parse_typecasts(form);
+                self.push_operand(ops, operand);
+            } else {
+                break;
+            }
+        }
     }
 
     /// One prefix operator at `token` (the cursor), opening its nesting
@@ -795,7 +839,12 @@ impl<'a> Parser<'a> {
             // DISTINCT FROM DEFAULT AND c` at DEFAULT). Every operand of the
             // lower bound starts here; a parenthesis, a subscript and a type
             // modifier are a new `a_expr` (`a BETWEEN (DEFAULT) AND b`).
-            if ops.lower_bound && is_keyword(token, PgToken::Default) {
+            // `UNIQUE (...)` is an a_expr rule too (M2e-8): the oracle rejects
+            // `a BETWEEN UNIQUE (SELECT 1) AND c` and `a BETWEEN b + UNIQUE
+            // (SELECT 1) AND c` at UNIQUE.
+            if ops.lower_bound
+                && (is_keyword(token, PgToken::Default) || is_keyword(token, PgToken::Unique))
+            {
                 return Err(self.syntax(Some(token)));
             }
             ops.more = false;
@@ -1298,8 +1347,9 @@ impl<'a> Parser<'a> {
 
     /// The `(` of an IN list or an ANY operand at the cursor, for the
     /// operator at `op`: the oracle's syntax error at any other token (or
-    /// the end). A subquery after it ([`Parser::select_follows`]) is M3,
-    /// Unsupported at `op`. Else it opens a nesting level at the `(`
+    /// the end). A subquery right after it ([`Parser::select_follows`]) is
+    /// the `select_with_parens` (M2e-8): [`Parser::operator_step`] reads it
+    /// next ([`Operators::subquery`]). Else it opens a nesting level at the `(`
     /// ([`Parser::enter`]), as a parenthesis does (PostgreSQL's parser
     /// stack holds it until the `)`), and waits on the stack as an
     /// [`Open`] barrier; the loop reads the first element next.
@@ -1319,14 +1369,28 @@ impl<'a> Parser<'a> {
             return Err(self.syntax(open));
         };
         if self.select_follows() {
-            return Err(self.unsupported(op, "a subquery after IN or ANY"));
+            // One more level than the subquery's own `(` opens, closed when
+            // its form is built ([`Parser::subquery_form`]): a level of
+            // `1 IN (SELECT 1 IN (SELECT ...))` costs about 1660 bytes of
+            // stack (M2e-8, measured: 157 levels parse and drop on a
+            // 256 KiB debug thread with the bound lifted), more than the
+            // 1000 a level that `max_depth` levels allow, so it counts as
+            // two (D-c).
+            self.enter(op)?;
+            ops.subquery = Some(Subquery {
+                kind,
+                offset: op.span.start,
+            });
+            return Ok(());
         }
         self.enter(open)?;
         self.bump();
+        let first = self.peek().map_or(self.sql.len(), |t| t.span.start);
         ops.pending.push(Pending {
             name: OpName::Open(Open {
                 kind,
                 start: ops.operands.len(),
+                first,
             }),
             prefix: false,
             rank,
@@ -1336,41 +1400,105 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Whether a `select_with_parens` starts at the `(` at the cursor:
-    /// `'(' select_no_parens ')' | '(' select_with_parens ')'`, so one or
-    /// more `(`, then a token that starts a `select_no_parens`: `SELECT`,
-    /// `TABLE`, `WITH` (`WITH_LA` before `ordinality` or `time`, a CTE
-    /// name), or `VALUES` before `(` (`values_clause`; `VALUES` is a
-    /// col_name keyword, so before any other token it is a column: the
-    /// oracle makes `a IN (values)` and `a IN (values.x)` a list and
-    /// `a IN (VALUES (1))` a SubLink). Each of the others is reserved and
-    /// starts no `a_expr`, so the input holds a subquery wherever the
-    /// parentheses close (`a IN ((SELECT 1), 2)`, `a IN ((SELECT 1) UNION
-    /// (SELECT 2))`), or is invalid; Unsupported is right either way.
-    ///
-    /// Each IN or ANY scans only the `(` run right after it, so the scans
-    /// of a nest do not overlap: linear in the input.
+    /// Whether a `select_no_parens` starts right after the `(` at the
+    /// cursor ([`starts_select`]: `SELECT`, `TABLE`, `WITH`, `WITH_LA`, or
+    /// `VALUES (`), so the `(` is a `select_with_parens`' own: none of
+    /// those starts an `a_expr` (the oracle makes `a IN (values)` and
+    /// `a IN (values.x)` a list, `a IN (VALUES (1))` a SubLink). With more
+    /// `(` first (`a IN ((SELECT 1))`) the list opens, and
+    /// [`Parser::build_open`] decides at its `)`: Bison shifts the inner
+    /// `select_with_parens`' `)` into the outer one only when nothing else
+    /// is in it (`a IN ((SELECT 1), 2)` is a list).
     fn select_follows(&self) -> bool {
-        let mut at = self.pos;
-        while self
-            .tokens
-            .get(at)
-            .is_some_and(|t| t.kind == TokenKind::LParen)
-        {
-            at += 1;
+        starts_select(self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2))
+    }
+
+    /// The `select` (or its error; its height is [`Parser::height`]) after
+    /// the IN or ANY `subquery` (M2e-8): the SubLink over the operand on
+    /// top ([`Parser::subquery_link`]), a postfix form
+    /// ([`Parser::push_form`]: `a IN (SELECT 1)::int` casts the whole
+    /// form, `a IN (SELECT 1)[1]` and `.b` are the oracle's syntax error),
+    /// then the token after it, as after an operand.
+    #[inline(never)]
+    fn push_subquery(
+        &mut self,
+        ops: &mut Operators<'a>,
+        subquery: Subquery,
+        select: Result<Box<Node>>,
+    ) {
+        if let Err(e) = self.subquery_form(ops, subquery, select) {
+            ops.error = Some(e);
         }
-        let Some(&TokenKind::Keyword { token: id, .. }) = self.tokens.get(at).map(|t| &t.kind)
-        else {
-            return false;
+    }
+
+    fn subquery_form(
+        &mut self,
+        ops: &mut Operators<'a>,
+        subquery: Subquery,
+        select: Result<Box<Node>>,
+    ) -> Result<()> {
+        let select = (select?, self.height);
+        // The level [`Parser::open_list`] opened at the operator.
+        self.leave();
+        let Some(left) = ops.operands.pop() else {
+            return Err(internal(
+                subquery.offset,
+                "a subquery lost its left operand",
+            ));
         };
-        match id {
-            PgToken::Select | PgToken::Table | PgToken::With | PgToken::WithLa => true,
-            PgToken::Values => self
-                .tokens
-                .get(at + 1)
-                .is_some_and(|t| t.kind == TokenKind::LParen),
-            _ => false,
+        let (form, height) = self.subquery_link(subquery.kind, left, select, subquery.offset)?;
+        if self.push_form(ops, form, height)? {
+            self.after_operand(ops)?;
         }
+        Ok(())
+    }
+
+    /// The SubLink of IN or ANY (`kind`, the operator at byte `offset`)
+    /// over `left` and the subquery's `select`, each with its height, as
+    /// gram.y builds it: IN is `ANY_SUBLINK` with `testexpr` `$1`, no
+    /// `operName`, at `@2`, and NOT IN `makeNotExpr` over it at `@2` (the
+    /// `NOT`); `subquery_Op sub_type select_with_parens` is `ANY_SUBLINK`
+    /// or `ALL_SUBLINK` with `operName` the operator's name, at `@2`. One
+    /// node higher than the taller of `left` and `select` (the NOT one
+    /// more), RecursionLimit at the operator past `max_depth`.
+    #[inline(never)]
+    fn subquery_link(
+        &self,
+        kind: OpenKind,
+        (left, left_height): (Box<Node>, usize),
+        (select, select_height): (Box<Node>, usize),
+        offset: usize,
+    ) -> Result<(Box<Node>, usize)> {
+        let location = offset_i32(offset)?;
+        let height = self.bounded_height(left_height.max(select_height) + 1, offset)?;
+        let string = |sval: String| Node {
+            node: Some(node::Node::String(PgString { sval })),
+        };
+        let (link_type, oper_name, negated) = match kind {
+            OpenKind::In { negated } => (SubLinkType::AnySublink, Vec::new(), negated),
+            OpenKind::Sub { name, all } => {
+                let link_type = if all {
+                    SubLinkType::AllSublink
+                } else {
+                    SubLinkType::AnySublink
+                };
+                (link_type, name.into_iter().map(string).collect(), false)
+            }
+        };
+        let link = sublink(link_type, Some(left), oper_name, select, location);
+        if !negated {
+            return Ok((link, height));
+        }
+        let height = self.bounded_height(height + 1, offset)?;
+        let not = Box::new(Node {
+            node: Some(node::Node::BoolExpr(Box::new(BoolExpr {
+                xpr: None,
+                boolop: BoolExprType::NotExpr.into(),
+                args: vec![*link],
+                location,
+            }))),
+        });
+        Ok((not, height))
     }
 
     /// `,` or `)` at `token` (the cursor) after an element, with an IN list
@@ -1438,10 +1566,25 @@ impl<'a> Parser<'a> {
         if open.start == 0 || open.start > ops.operands.len() {
             return Err(internal(offset, "a list lost its operands"));
         }
-        let elements = ops.operands.split_off(open.start);
+        let mut elements = ops.operands.split_off(open.start);
         let Some((left, left_height)) = ops.operands.pop() else {
             return Err(internal(offset, "a list lost its left operand"));
         };
+        // One element that is a whole `select_with_parens` starting right
+        // after the `(`: the `(` is that one's too, so the form is a
+        // SubLink (M2e-8; the oracle: `a IN ((SELECT 1))`, `a = ANY
+        // (((SELECT 1)))`). Its SelectStmt is one lower than its SubLink.
+        if let [(element, height)] = elements.as_mut_slice() {
+            let first = offset_i32(open.first)?;
+            if let Some((subselect, location)) = bare_select(element) {
+                if *location == first {
+                    if let Some(select) = subselect.take() {
+                        let select = (select, height.saturating_sub(1));
+                        return self.subquery_link(open.kind, (left, left_height), select, offset);
+                    }
+                }
+            }
+        }
         let string = |sval: String| Node {
             node: Some(node::Node::String(PgString { sval })),
         };
@@ -1562,11 +1705,18 @@ impl<'a> Parser<'a> {
 
     /// Whether the token after the one at the cursor ends a target after a
     /// `BareColLabel` and starts no `a_expr`: the end of input, `;`, `,` or
-    /// a clause keyword ([`SELECT_CLAUSES`], all reserved).
+    /// a clause keyword ([`SELECT_CLAUSES`], all reserved); and a
+    /// subquery's `)` when this expression is a target of that subquery,
+    /// at the depth its targets start at ([`Parser::subquery`], M2e-8: the
+    /// oracle names the target `and` in `SELECT (SELECT 1 and)` and in
+    /// `(SELECT a < b and)`, and rejects `(SELECT (1 and))` and
+    /// `(SELECT a OR b and)` at the `)`). Every nested expression is a
+    /// nesting level deeper.
     fn label_follows(&self) -> bool {
         self.tokens.get(self.pos + 1).is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
+                || (t.kind == TokenKind::RParen && self.subquery == Some(self.depth))
         })
     }
 
@@ -3021,8 +3171,8 @@ mod tests {
         }
         // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
         // built the `'(' a_expr ')'` form these pinned first).
-        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1)", 9);
-        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b)", 9);
+        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1 FROM t)", 35);
+        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t)", 46);
     }
 
     /// `makeBoolExpr(boolop, args, location)`.
@@ -3267,12 +3417,12 @@ mod tests {
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a not in (SELECT b)", 9),
-            ("SELECT a NOT IN ((SELECT b))", 9),
-            ("SELECT NOT a NOT IN (SELECT b)", 13),
-            ("SELECT a AND b NOT IN (SELECT c)", 15),
-            ("SELECT a AND b IN (VALUES (c))", 15),
-            ("SELECT NOT a IN (TABLE b)", 13),
+            ("SELECT a not in (SELECT b FROM t)", 26),
+            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
+            ("SELECT NOT a NOT IN (SELECT b FROM t)", 30),
+            ("SELECT a AND b NOT IN (SELECT c FROM t)", 32),
+            ("SELECT a AND b IN (VALUES (c))", 19),
+            ("SELECT NOT a IN (TABLE b)", 17),
             ("SELECT a and from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -4093,14 +4243,14 @@ mod tests {
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a LIKE ANY (SELECT b)", 9),
-            ("SELECT a NOT LIKE ALL (SELECT b)", 9),
-            ("SELECT a ILIKE SOME (SELECT b)", 9),
-            ("SELECT a NOT ILIKE ANY (SELECT b)", 9),
-            ("SELECT a < b LIKE ANY (SELECT c)", 13),
-            ("SELECT a NOT IN (SELECT b)", 9),
-            ("SELECT a NOT IN ((SELECT b))", 9),
-            ("SELECT a LIKE b AND c NOT IN (SELECT d)", 22),
+            ("SELECT a LIKE ANY (SELECT b FROM t)", 28),
+            ("SELECT a NOT LIKE ALL (SELECT b FROM t)", 32),
+            ("SELECT a ILIKE SOME (SELECT b FROM t)", 30),
+            ("SELECT a NOT ILIKE ANY (SELECT b FROM t)", 33),
+            ("SELECT a < b LIKE ANY (SELECT c FROM t)", 32),
+            ("SELECT a NOT IN (SELECT b FROM t)", 26),
+            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
+            ("SELECT a LIKE b AND c NOT IN (SELECT d FROM t)", 39),
             ("SELECT a like from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -4932,7 +5082,7 @@ mod tests {
             "SELECT a BETWEEN xmlconcat(b, 1) AND c",
             "SELECT a BETWEEN b + json_array(1) AND c",
             "SELECT a BETWEEN - xmlconcat(1) AND c",
-            "SELECT a BETWEEN exists (SELECT 1) AND c",
+            // M2e-8 built `exists (SELECT 1)` here (parser/sublink.rs).
             "SELECT a BETWEEN substring() AND c",
             // M2e-2 and M2e-3 built calls and their decorations; XML
             // calls are M2e-9's.
@@ -4992,7 +5142,7 @@ mod tests {
     #[test]
     fn unbuilt_between_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a BETWEEN b AND c = ANY (SELECT d)", 25),
+            ("SELECT a BETWEEN b AND c = ANY (SELECT d FROM t)", 41),
             ("SELECT a between from t", 9),
             ("SELECT a BETWEEN b(xmlconcat(c)) AND c", 28),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
@@ -5472,38 +5622,27 @@ mod tests {
     }
 
     /// `in_expr: select_with_parens` and `a_expr subquery_Op sub_type
-    /// select_with_parens` make a `SubLink` (M3): Unsupported at the IN
-    /// (its NOT) or the operator, never Ok and never another tree. A
-    /// `select_with_parens` is one or more `(`, then `SELECT`, `VALUES (`,
-    /// `TABLE` or `WITH` (`WITH_LA` before `ordinality`), whatever the
-    /// nesting: the oracle makes `a IN ((SELECT 1))`, `a = ANY ((SELECT
-    /// 1))` and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink, and
-    /// `a IN (values)` a list. A subquery as an element (`a IN (1,
-    /// (SELECT 1))`) is Unsupported at its `SELECT`.
+    /// select_with_parens` make a `SubLink` (M2e-8: the trees are in
+    /// parser/sublink.rs's tests). A subquery that needs more than the seed
+    /// SELECT is M3: Unsupported at its first token not built (`VALUES`,
+    /// `WITH`, `TABLE`, a set operation, `FROM`), never Ok and never another
+    /// tree, whatever the nesting (the oracle makes `a IN ((values (1)))`
+    /// and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
     #[test]
-    fn subqueries_after_in_and_any_stay_unsupported() {
+    fn subqueries_after_in_and_any_beyond_the_seed_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a IN (SELECT 1)", 9),
-            ("SELECT a in (select)", 9),
-            ("SELECT a NOT IN (SELECT 1)", 9),
-            ("SELECT a = ANY (SELECT 1)", 9),
-            ("SELECT a < all (SELECT 1)", 9),
-            ("SELECT a LIKE ANY (SELECT 'x')", 9),
-            ("SELECT a NOT ILIKE SOME (SELECT 'x')", 9),
-            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 9),
-            ("SELECT a IN ((SELECT 1))", 9),
-            ("SELECT a IN ((SELECT 1), 2)", 9),
-            ("SELECT a = ANY ((SELECT 1))", 9),
-            ("SELECT a IN (VALUES (1))", 9),
-            ("SELECT a IN (values (1), 2)", 9),
-            ("SELECT a IN ((values (1)))", 9),
-            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 9),
-            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 9),
-            ("SELECT a IN (TABLE t)", 9),
-            ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 9),
-            ("SELECT x = a IN (SELECT 1)", 13),
-            ("SELECT a IN (1, (SELECT 1))", 17),
-            ("SELECT a = ANY ((b) + (SELECT 1))", 23),
+            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 26),
+            ("SELECT a IN (VALUES (1))", 13),
+            ("SELECT a IN (values (1), 2)", 13),
+            ("SELECT a IN ((values (1)))", 14),
+            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 13),
+            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 13),
+            ("SELECT a IN (TABLE t)", 13),
+            ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
+            ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
+            ("SELECT a IN (SELECT 1 FROM t)", 22),
+            ("SELECT a = ANY ((SELECT 1 UNION SELECT 2))", 26),
+            ("SELECT a IN (1, (SELECT 1 FROM t))", 26),
         ] {
             unsupported_at(sql, offset);
         }
@@ -6020,14 +6159,15 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - IN over a subquery (M3; M2d-6 built `LIKE`, `ILIKE` and
+    /// - IN over a subquery that needs more than the seed SELECT (M3;
+    ///   M2e-8 built the seed one; M2d-6 built `LIKE`, `ILIKE` and
     ///   `SIMILAR TO`, M2d-7 `BETWEEN`, M2d-8 the IN lists, M2d-9
     ///   `AT TIME ZONE`, `AT LOCAL` and `COLLATE`, which these pinned
     ///   first: see [`collate_and_at_trees_match_the_oracle_dump`] and
     ///   [`invalid_collate_and_at_uses_are_syntax_errors`]);
-    /// - `MathOp sub_type` over a subquery (`a = ANY (SELECT b)`, M3; M2d-8
-    ///   built `'(' a_expr ')'`): the oracle accepts it, so never the
-    ///   syntax error `ANY` is at an expression start;
+    /// - `MathOp sub_type` over such a subquery (`a = ANY (SELECT b FROM
+    ///   t)`, M3; M2d-8 built `'(' a_expr ')'`): the oracle accepts it, so
+    ///   never the syntax error `ANY` is at an expression start;
     /// - (M2d-2) `OPERATOR` with no `(` after it when it binds tighter than
     ///   a pending operator: it takes that operator's right operand, so it
     ///   is never a label (the oracle rejects `SELECT a < b operator` at
@@ -6035,14 +6175,14 @@ mod tests {
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b in (SELECT c)", 13),
-            ("SELECT a < b not in (SELECT c)", 13),
-            ("SELECT a < b in (VALUES (c))", 13),
+            ("SELECT a < b in (SELECT c FROM t)", 26),
+            ("SELECT a < b not in (SELECT c FROM t)", 30),
+            ("SELECT a < b in (VALUES (c))", 17),
             ("SELECT a < b operator", 13),
-            ("SELECT a = ANY (SELECT b)", 9),
-            ("SELECT a || some (TABLE b)", 9),
-            ("SELECT a < b not in ((SELECT c))", 13),
-            ("SELECT - 1 in (SELECT b)", 11),
+            ("SELECT a = ANY (SELECT b FROM t)", 25),
+            ("SELECT a || some (TABLE b)", 18),
+            ("SELECT a < b not in ((SELECT c FROM t))", 31),
+            ("SELECT - 1 in (SELECT b FROM t)", 24),
             // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a call in
             // its operand is not (M2e; M2e-7 built the `array[1]` these had).
             ("SELECT 1 + any(xmlconcat(b))", 24),

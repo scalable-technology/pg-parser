@@ -210,6 +210,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         depth: 0,
         max_depth: opts.max_depth,
         height: 0,
+        subquery: None,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -330,6 +331,41 @@ struct Parser<'a> {
     /// `A_Indices`, which is one more than its highest bound). Parentheses,
     /// a `ColumnRef`'s fields and `.name` / `.*` elements add nothing.
     height: usize,
+    /// Where the target list being read is (M2e-8): `None` in a top-level
+    /// statement; in a subquery (parser/sublink.rs) the nesting depth
+    /// ([`Parser::depth`]) its target expressions start at, inside its `(`.
+    /// The rules after a target that name the end of the statement there
+    /// take the subquery's `)` instead ([`Parser::ends_target_list`]).
+    subquery: Option<usize>,
+}
+
+/// The target list [`Parser::read_targets`] is reading. On the heap: in a
+/// subquery the frame that holds it is on the recursion.
+struct Targets {
+    list: Vec<Node>,
+    /// The byte offset of the target whose expression is being read: its
+    /// `ResTarget`'s location.
+    location: i32,
+    /// The height of the tallest target value read so far.
+    tallest: usize,
+    /// The list ended.
+    done: bool,
+    /// The error that ended the list, once one happened.
+    error: Option<Error>,
+}
+
+/// The `SelectStmt` of a seed `SELECT`: its target list, nothing else.
+#[inline(never)]
+fn select_stmt(target_list: Vec<Node>) -> Node {
+    let select = SelectStmt {
+        target_list,
+        limit_option: LimitOption::Default.into(),
+        op: SetOperation::SetopNone.into(),
+        ..SelectStmt::default()
+    };
+    Node {
+        node: Some(node::Node::SelectStmt(Box::new(select))),
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -407,42 +443,76 @@ impl<'a> Parser<'a> {
         Err(self.unsupported(token, "statement"))
     }
 
-    /// `SELECT [target [, target]*]`, after the `SELECT` keyword. An empty
-    /// target list is valid PostgreSQL (`SELECT;`).
+    /// `SELECT [target [, target]*]`, after the `SELECT` keyword, in a
+    /// top-level statement. An empty target list is valid PostgreSQL
+    /// (`SELECT;`).
     fn parse_select(&mut self) -> Result<Node> {
-        let mut target_list = Vec::new();
-        if !self.at_stmt_end() {
-            loop {
-                let (target, complete) = self.parse_target(target_list.is_empty())?;
-                target_list.push(target);
-                match self.peek() {
-                    None => break,
-                    Some(t) if t.kind == TokenKind::Semicolon => break,
-                    Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) => return Err(self.after_target(t, complete)),
-                }
-            }
+        let mut targets = self.read_targets();
+        if let Some(e) = targets.error.take() {
+            return Err(e);
         }
-        let select = SelectStmt {
-            target_list,
-            limit_option: LimitOption::Default.into(),
-            op: SetOperation::SetopNone.into(),
-            ..SelectStmt::default()
-        };
-        Ok(Node {
-            node: Some(node::Node::SelectStmt(Box::new(select))),
+        Ok(select_stmt(std::mem::take(&mut targets.list)))
+    }
+
+    /// The target list after `SELECT` (the cursor), up to the token that
+    /// ends it ([`Parser::ends_target_list`]): the end of input or `;` in a
+    /// top-level statement, the `)` of a subquery (M2e-8,
+    /// [`Parser::subquery`]). An error waits in [`Targets::error`].
+    ///
+    /// Each target is `expr [[AS] alias]` as a `ResTarget`, or `*`.
+    /// `target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr`: after
+    /// `AS` any keyword is a label ([`is_col_label`]); without `AS` only a
+    /// `BARE_LABEL` keyword is ([`Parser::is_bare_label`]). A target is
+    /// complete when it has a label or is `*`: nothing may continue it
+    /// ([`Parser::after_target`]).
+    ///
+    /// **Stack.** In a subquery this frame is on the recursion (a subquery
+    /// in a target of a subquery, parser/sublink.rs), so it holds only a
+    /// `Box` of the state and one value, as [`Parser::parse_expr`] does; the
+    /// work is in [`Parser::target_step`] and [`Parser::push_target`],
+    /// which are never on the recursion.
+    #[inline(never)]
+    pub(super) fn read_targets(&mut self) -> Box<Targets> {
+        let mut targets = self.start_targets();
+        while self.target_step(&mut targets) {
+            let val = self.parse_expr();
+            self.push_target(&mut targets, val);
+        }
+        targets
+    }
+
+    /// The state of [`Parser::read_targets`]: done at once if the list is
+    /// empty (`SELECT;`, `(SELECT)`).
+    #[inline(never)]
+    fn start_targets(&self) -> Box<Targets> {
+        Box::new(Targets {
+            list: Vec::new(),
+            location: 0,
+            tallest: 0,
+            done: self.ends_target_list(self.peek()),
+            error: None,
         })
     }
 
-    /// `expr [[AS] alias]` as a `ResTarget`, and whether the target is
-    /// complete: it has a label, or it is `*`, so nothing may continue it
-    /// ([`Parser::after_target`]). `first`: it is the first target, right
-    /// after `SELECT`.
-    ///
-    /// `target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr`: after
-    /// `AS` any keyword is a label ([`is_col_label`]); without `AS` only a
-    /// `BARE_LABEL` keyword is ([`Parser::is_bare_label`]).
-    fn parse_target(&mut self, first: bool) -> Result<(Node, bool)> {
+    /// Read on to the next target's expression (true: the caller parses
+    /// it), reading each `*` target whole on the way; false once the list
+    /// ended or an error waits.
+    #[inline(never)]
+    fn target_step(&mut self, targets: &mut Targets) -> bool {
+        while !targets.done && targets.error.is_none() {
+            match self.target_start(targets) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => targets.error = Some(e),
+            }
+        }
+        false
+    }
+
+    /// The start of the next target: `*`, read whole with the token after
+    /// it (false), or an expression's first token, which
+    /// [`Parser::target_start_error`] checks (true).
+    fn target_start(&mut self, targets: &mut Targets) -> Result<bool> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
             return Err(self.syntax(None));
@@ -450,13 +520,36 @@ impl<'a> Parser<'a> {
         let location = offset_i32(token.span.start)?;
         if is_star(self.sql, token) {
             self.bump();
-            return Ok((self.parse_star_target(location)?, true));
+            let target = self.parse_star_target(location)?;
+            targets.list.push(target);
+            self.after_target_el(targets, true)?;
+            return Ok(false);
         }
-        if let Some(e) = self.target_start_error(token, first) {
+        if let Some(e) = self.target_start_error(token, targets.list.is_empty()) {
             return Err(e);
         }
-        let val = self.parse_expr()?;
+        targets.location = location;
+        Ok(true)
+    }
 
+    /// Add the target whose value [`Parser::parse_expr`] returned, or keep
+    /// its error.
+    #[inline(never)]
+    fn push_target(&mut self, targets: &mut Targets, val: Result<Box<Node>>) {
+        let result = match val {
+            Ok(val) => self.finish_target(targets, val),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            targets.error = Some(e);
+        }
+    }
+
+    /// The target's alias after its value `val` (just parsed, so
+    /// [`Parser::height`] is its height), its `ResTarget`, then the token
+    /// after it.
+    fn finish_target(&mut self, targets: &mut Targets, val: Box<Node>) -> Result<()> {
+        targets.tallest = targets.tallest.max(self.height);
         let name = match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
                 self.bump();
@@ -467,7 +560,7 @@ impl<'a> Parser<'a> {
                     // else is a syntax error. The oracle: `SELECT 1 AS ,`,
                     // `AS;`, `AS 2`, `AS 'x'`, `AS $1`, `AS +`, `AS (`,
                     // `AS nulls first` (`NULLS_LA`), and `SELECT 1 AS` at the
-                    // end of input.
+                    // end of input; in a subquery `(SELECT 1 AS)` at the `)`.
                     alias => return Err(self.syntax(alias)),
                 }
             }
@@ -479,12 +572,40 @@ impl<'a> Parser<'a> {
             name: name.unwrap_or_default(),
             indirection: Vec::new(),
             val: Some(val),
-            location,
+            location: targets.location,
         };
-        let target = Node {
+        targets.list.push(Node {
             node: Some(node::Node::ResTarget(Box::new(target))),
-        };
-        Ok((target, complete))
+        });
+        self.after_target_el(targets, complete)
+    }
+
+    /// The token after a whole target: `,` (the next target follows), the
+    /// end of the list ([`Parser::ends_target_list`]), or the error
+    /// [`Parser::after_target`] names; the end of input in a subquery is the
+    /// oracle's syntax error (`SELECT (SELECT 1`).
+    fn after_target_el(&mut self, targets: &mut Targets, complete: bool) -> Result<()> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::Comma => {
+                self.bump();
+                Ok(())
+            }
+            t if self.ends_target_list(t) => {
+                targets.done = true;
+                Ok(())
+            }
+            Some(t) => Err(self.after_target(t, complete)),
+            None => Err(self.syntax(None)),
+        }
+    }
+
+    /// Whether `token` ends the target list: in a top-level statement the
+    /// end of input or `;`, in a subquery its `)` (M2e-8).
+    fn ends_target_list(&self, token: Option<&Token>) -> bool {
+        match self.subquery {
+            None => token.is_none_or(|t| t.kind == TokenKind::Semicolon),
+            Some(_) => token.is_some_and(|t| t.kind == TokenKind::RParen),
+        }
     }
 
     /// The error for a keyword at the start of a target that no target
@@ -506,7 +627,8 @@ impl<'a> Parser<'a> {
     /// - a clause keyword or `DISTINCT` takes at least one more token, so
     ///   the end of input or `;` right after it is a syntax error there
     ///   (`SELECT from`, `SELECT where;`, `SELECT distinct`; `SELECT all`
-    ///   is valid);
+    ///   is valid), and in a subquery its `)` (`SELECT (SELECT from)`,
+    ///   `(SELECT distinct)`; `(SELECT all)` is valid);
     /// - one of them or `ALL` followed by `.` is a syntax error at the `.`:
     ///   none of the clauses, target lists or set operations starts with
     ///   `.` (`SELECT from.a`, `SELECT all.a`);
@@ -523,6 +645,12 @@ impl<'a> Parser<'a> {
     /// After `,` a target must follow, so every clause keyword, `ALL` and
     /// `DISTINCT` is a syntax error at the keyword (`SELECT 1, from t`,
     /// `SELECT 1, all`).
+    ///
+    /// Each rule holds in a subquery too (M2e-8): the same clauses follow
+    /// its `SELECT`, and the oracle gives each error at the same token
+    /// (`SELECT (SELECT select)`, `(SELECT variadic a)`,
+    /// `(SELECT from.a)`, `(SELECT from 1)`, `(SELECT 1, from)`,
+    /// `(SELECT 1, all)`).
     fn target_start_error(&self, token: &Token, first: bool) -> Option<Error> {
         let TokenKind::Keyword { token: id, .. } = token.kind else {
             return None;
@@ -543,6 +671,7 @@ impl<'a> Parser<'a> {
         let bad = match next {
             None => needs_more,
             Some(t) if t.kind == TokenKind::Semicolon => needs_more,
+            Some(t) if t.kind == TokenKind::RParen && self.subquery.is_some() => needs_more,
             Some(t) if t.kind == TokenKind::Dot => needs_more || id == PgToken::All,
             Some(t) => {
                 clause
@@ -574,6 +703,9 @@ impl<'a> Parser<'a> {
         match self.peek() {
             None => {}
             Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) => {}
+            // The `)` of a subquery (`SELECT (SELECT *)`); the end and `;`
+            // there are [`Parser::after_target_el`]'s errors.
+            Some(t) if t.kind == TokenKind::RParen && self.subquery.is_some() => {}
             Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
             Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
                 return Err(self.after_target(t, true))
@@ -609,7 +741,9 @@ impl<'a> Parser<'a> {
     /// the target ends right after it (`SELECT 1 and, 2`): none of those
     /// rules ends at the keyword, so the parser reduces it to a label. With
     /// anything else after it, it may continue the expression
-    /// (`SELECT 1 and b`, `SELECT 1 in (1)`), which is not built yet. The
+    /// (`SELECT 1 and b`, `SELECT 1 in (1)`), which is not built yet. In a
+    /// subquery its `)` ends the target too: the oracle names the target
+    /// `and` in `SELECT (SELECT 1 and)` (M2e-8). The
     /// other keywords that follow an expression in gram.y are not
     /// `BARE_LABEL` (`ISNULL`, `NOTNULL`, `OVERLAPS`, `FROM`, ...) or come
     /// only inside parentheses (`FROM`, `FOR`, `PLACING`, `USING`, ...).
@@ -620,9 +754,10 @@ impl<'a> Parser<'a> {
         if !continues_expression(token) {
             return true;
         }
-        self.tokens
-            .get(self.pos + 1)
-            .is_none_or(|next| matches!(next.kind, TokenKind::Comma | TokenKind::Semicolon))
+        self.tokens.get(self.pos + 1).is_none_or(|next| {
+            matches!(next.kind, TokenKind::Comma | TokenKind::Semicolon)
+                || (next.kind == TokenKind::RParen && self.subquery.is_some())
+        })
     }
 
     /// A token after a whole target that is not `,`, `;` or the end. The oracle
@@ -651,9 +786,24 @@ impl<'a> Parser<'a> {
     ///
     /// Anything else may be valid (an operator, `FROM t`, `ISNULL`, ...),
     /// so it is Unsupported.
+    ///
+    /// **In a subquery** (M2e-8) its `)` ends the list and never gets here
+    /// ([`Parser::ends_target_list`]); `;` does, and is the oracle's syntax
+    /// error at it (`SELECT (SELECT 1;)`, `(SELECT *;`). Every rule above
+    /// holds there as it is, `)` taking the place of the end of the
+    /// statement after a clause keyword (the oracle: `SELECT (SELECT 1
+    /// from)` and `(SELECT 1 union)` at the `)`, `(SELECT 1 a b)` at `b`,
+    /// `(SELECT 1 2)`, `(SELECT 1])`, `(SELECT 1 nulls first)`,
+    /// `(SELECT 1 AS a not)`, `(SELECT * isnull)`, and every keyword of
+    /// [`NEVER_AFTER_TARGET`]: `(SELECT 1 with)`, `on`, `returning`,
+    /// `create`, `grant`, `day`, `over`, `overlaps`): what follows a target
+    /// list inside `select_with_parens` is what follows one in a statement,
+    /// with `)` for the statement's end.
     fn after_target(&self, token: &Token, complete: bool) -> Error {
-        if matches!(token.kind, TokenKind::RParen | TokenKind::RBracket)
-            || ends_expression(token)
+        if matches!(
+            token.kind,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::Semicolon
+        ) || ends_expression(token)
             || is_keyword(token, PgToken::NullsLa)
         {
             return self.syntax(Some(token));
@@ -666,6 +816,9 @@ impl<'a> Parser<'a> {
             return match self.tokens.get(self.pos + 1) {
                 None => self.syntax(None),
                 Some(next) if next.kind == TokenKind::Semicolon => self.syntax(Some(next)),
+                Some(next) if next.kind == TokenKind::RParen && self.subquery.is_some() => {
+                    self.syntax(Some(next))
+                }
                 Some(_) => self.unsupported(token, "token after a target"),
             };
         }
@@ -673,10 +826,6 @@ impl<'a> Parser<'a> {
             return self.syntax(Some(token));
         }
         self.unsupported(token, "token after a target")
-    }
-
-    fn at_stmt_end(&self) -> bool {
-        self.peek().is_none_or(|t| t.kind == TokenKind::Semicolon)
     }
 
     /// PostgreSQL's message for a token it cannot shift, or for end of input.
@@ -1377,19 +1526,21 @@ mod tests {
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
-            ("SELECT 1 in (SELECT 2, 3)", 9),
+            // M2e-8 built IN over a subquery (two nesting levels, so these
+            // take an XML call, M2e-9, to stay within max_depth 1).
+            ("SELECT 1 in (xmlconcat(2), 3)", 22),
             ("SELECT a.b(xmlconcat(c))", 20),
-            ("SELECT a::int in (SELECT 1)", 14),
+            ("SELECT a::int in (xmlconcat(1))", 27),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
             // M2e-7 built `(1, 2)`: a call in a row is not.
             ("SELECT (1, xmlconcat(2))", 20),
-            ("SELECT (a).b in (SELECT 1)", 13),
+            ("SELECT (a).b in (xmlconcat(1))", 26),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
-            ("SELECT (SELECT 1)", 8),
-            ("SELECT (1 in (SELECT 2))", 10),
-            ("SELECT -1 in (SELECT 2)", 10),
+            ("SELECT (SELECT 1 FROM t)", 17),
+            ("SELECT (1 + xmlconcat(2))", 21),
+            ("SELECT -1 in (xmlconcat(2))", 23),
             // An XML call (M2e-9) in a call's arguments, Unsupported at its
             // `(`, and OVER after a call (M3).
             ("SELECT a(xmlconcat(b))", 18),
@@ -1402,11 +1553,14 @@ mod tests {
             // (M2e-5 built `current_date`, which was here.)
             ("SELECT xmlconcat(a)", 16),
             ("SELECT 1 collate \"C\" + f(a) OVER ()", 28),
-            ("SELECT 1 not in (SELECT b)", 9),
-            ("SELECT 1 in (SELECT 1)", 9),
-            ("SELECT 1 not in (SELECT b, c)", 9),
+            ("SELECT 1 not in (xmlconcat(b))", 26),
+            ("SELECT 1 in (xmlconcat(1))", 22),
+            ("SELECT 1 not in (xmlconcat(b), c)", 26),
             ("SELECT 1 abort from t", 15),
-            ("SELECT 1; SELECT 'x'::int in (SELECT 1); SELECT 1 1", 26),
+            (
+                "SELECT 1; SELECT 'x'::int in (xmlconcat(1)); SELECT 1 1",
+                39,
+            ),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),

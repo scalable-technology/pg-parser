@@ -187,7 +187,7 @@ enum CExpr {
     SqlFunc,
     /// parser/array_row.rs: `ARRAY [`, `ROW (`.
     ArrayRow,
-    /// parser/sublink.rs: `(SELECT`, `EXISTS (`, `ARRAY (`.
+    /// parser/sublink.rs: `(SELECT`, `EXISTS (`, `ARRAY (`, `UNIQUE`.
     Sublink,
     /// parser/xml.rs: the XML functions.
     Xml,
@@ -204,6 +204,10 @@ enum CExpr {
 ///   keywords, no `ColId`;
 /// - `ARRAY`: `ARRAY (` is a subquery, any other `ARRAY` an `array_expr`
 ///   (or the syntax error [`Parser::expression_start_error`] proves);
+/// - `UNIQUE` with any token after it: reserved, and gram.y has it in an
+///   expression only in `UNIQUE opt_unique_null_treatment
+///   select_with_parens` (parser/sublink.rs reads it and gives the
+///   action's error, or the syntax error at the token after it);
 /// - the col_name keywords of a c_expr or `func_expr_common_subexpr` form
 ///   (`ROW`, `EXISTS`, `GROUPING`, `COALESCE`, `EXTRACT`, `XMLELEMENT`,
 ///   `JSON_OBJECT`, ...) only before `(`: without it each is a column
@@ -242,6 +246,7 @@ fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
         }
         PgToken::Array if paren => Some(CExpr::Sublink),
         PgToken::Array => Some(CExpr::ArrayRow),
+        PgToken::Unique => Some(CExpr::Sublink),
         _ if !paren => None,
         PgToken::Coalesce
         | PgToken::Nullif
@@ -549,8 +554,6 @@ impl Parser<'_> {
     ///   M2e-5.)
     /// - `ARRAY`: `ARRAY select_with_parens | ARRAY array_expr` (`'['`), so
     ///   anything but `(` or `[` after it (`SELECT array`, `array 'x'`).
-    /// - `UNIQUE`: `UNIQUE opt_unique_null_treatment select_with_parens`,
-    ///   so anything but `(` or `NULLS` after it (`SELECT unique 'x'`).
     /// - `NOT` (not `NOT_LA`): it takes an `a_expr`, so a token in
     ///   [`starts_no_expression`] after it (`SELECT not.a`, `SELECT (not)`).
     ///   (`CASE` never gets here: parser/special.rs reads it, M2e-4, with
@@ -587,9 +590,6 @@ impl Parser<'_> {
             match id {
                 PgToken::Array => {
                     !follows(&|t| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket))
-                }
-                PgToken::Unique => {
-                    !follows(&|t| t.kind == TokenKind::LParen || is_keyword(t, PgToken::NullsP))
                 }
                 PgToken::Not => starts_no_expression(next),
                 _ => false,
@@ -639,7 +639,8 @@ impl Parser<'_> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
-                Ok(inner)
+                // `((SELECT 1))` is one `select_with_parens` (M2e-8).
+                Ok(self.paren_around(inner))
             }
             Some(t)
                 if matches!(t.kind, TokenKind::Semicolon | TokenKind::RBracket)
@@ -700,29 +701,30 @@ mod tests {
             ),
             // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
-            // sublink.rs
+            // sublink.rs (M2e-8 built subqueries over the seed SELECT: their
+            // rows are in parser/sublink.rs's tests; a FROM is M3's)
             (
-                "SELECT exists (select 1)",
-                unsupported("token after a target", "(", 14),
+                "SELECT exists (select 1 from t)",
+                unsupported("token after a target", "from", 24),
             ),
             (
-                "SELECT array(select 1)",
-                unsupported("expression", "array", 7),
+                "SELECT array(select 1 from t)",
+                unsupported("token after a target", "from", 22),
             ),
-            ("SELECT (select 1)", unsupported("expression", "select", 8)),
             (
-                "SELECT ((select 1))",
-                unsupported("expression", "select", 9),
+                "SELECT (select 1 from t)",
+                unsupported("token after a target", "from", 17),
             ),
-            ("SELECT (table t)", unsupported("expression", "table", 8)),
+            (
+                "SELECT ((select 1 from t))",
+                unsupported("token after a target", "from", 18),
+            ),
+            ("SELECT (table t)", unsupported("subquery", "table", 8)),
             (
                 "SELECT (with a as (select 1) select 1)",
-                unsupported("expression", "with", 8),
+                unsupported("subquery", "with", 8),
             ),
-            (
-                "SELECT (values (1))",
-                unsupported("token inside parentheses", "(", 15),
-            ),
+            ("SELECT (values (1))", unsupported("subquery", "values", 8)),
             // xml.rs
             (
                 "SELECT xmlconcat(a)",
