@@ -14,9 +14,26 @@ pub const FORMS: &[SpecialForm] = &[
     special("json-scalar", Json, "json_scalar({})", Some("json_scalar({})")),
     special("json-parse", Json, "json({})", None),
     special("json-serialize", Json, "json_serialize({})", None),
-    special("json-value", Json, "json_value({}, '$')", None),
-    special("json-query", Json, "json_query({}, '$')", None),
-    special("json-exists", Json, "json_exists({}, '$')", None),
+    // M2e-11: each function with every clause it takes, an expression in
+    // each of its slots (context item, path, PASSING value, DEFAULT).
+    special(
+        "json-value",
+        Json,
+        "json_value({}, {} PASSING {} AS x RETURNING int DEFAULT {} ON ERROR)",
+        Some("json_value({}, '$')"),
+    ),
+    special(
+        "json-query",
+        Json,
+        "json_query({} FORMAT JSON, '$' PASSING {} FORMAT JSON AS x, {} AS select RETURNING text FORMAT JSON WITH CONDITIONAL ARRAY WRAPPER KEEP QUOTES ON SCALAR STRING DEFAULT {} ON EMPTY EMPTY OBJECT ON ERROR)",
+        Some("json_query(a, '$' PASSING {} AS x)"),
+    ),
+    special(
+        "json-exists",
+        Json,
+        "json_exists({}, {} PASSING {} AS x DEFAULT {} ON ERROR)",
+        Some("json_exists(a, '$' DEFAULT {} ON ERROR)"),
+    ),
     special("json-arrayagg", Json, "json_arrayagg({})", Some("json_arrayagg({})")),
     // M2e-10: every constructor and aggregate form and clause.
     special("json-object-value", Json, "json_object({} VALUE {})", None),
@@ -62,5 +79,11 @@ pub const FORMS: &[SpecialForm] = &[
     ),
     special("json-parse-unique", Json, "json({} FORMAT JSON WITH UNIQUE)", None),
     special("json-serialize-returning", Json, "json_serialize({} RETURNING bytea)", None),
+    special(
+        "json-value-behaviors",
+        Json,
+        "json_value({}, '$' RETURNING t({}) DEFAULT {} ON EMPTY DEFAULT {} ON ERROR)",
+        Some("json_value(a, '$' DEFAULT {} ON EMPTY)"),
+    ),
     special("is-json", Json, "{} IS JSON", None),
 ];
