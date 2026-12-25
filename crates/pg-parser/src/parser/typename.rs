@@ -568,7 +568,7 @@ impl Parser<'_> {
                         .peek()
                         .is_some_and(|t| t.kind == TokenKind::RParen || is_star(self.sql, t))
                     {
-                        return Err(self.unsupported(open, "function call"));
+                        return Err(self.func_application(open));
                     }
                     self.named_argument(&mut literal);
                 }
@@ -651,7 +651,7 @@ impl Parser<'_> {
             (Some(t), _) if is_literal_value(t) => t,
             (_, Some(open)) => {
                 return Err(match self.tokens.get(open) {
-                    Some(open) => self.unsupported(open, "function call"),
+                    Some(open) => self.func_application(open),
                     None => self.cast_internal(),
                 })
             }
@@ -756,6 +756,13 @@ impl Parser<'_> {
                     Some(t) if t.kind == TokenKind::RParen => {
                         self.bump();
                         self.leave();
+                    }
+                    // A call's `ORDER BY` (parser/sort.rs).
+                    Some(t)
+                        if is_keyword(t, PgToken::Order)
+                            && open.literal.is_some_and(|l| l.call.is_some()) =>
+                    {
+                        return Err(self.sort_clause(t));
                     }
                     t => return Err(self.after_type_modifier(t)),
                 }
