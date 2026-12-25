@@ -2053,7 +2053,7 @@ pub(super) mod tests {
     /// `NEVER_AFTER_TARGET`), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
-        let result = parse("SELECT 1::int and 1");
+        let result = parse("SELECT 1::int like 1");
         assert!(
             matches!(&result, Err(Error::Unsupported { offset: 14, .. })),
             "{result:?}"
@@ -2159,7 +2159,7 @@ pub(super) mod tests {
     fn unbuilt_cast_operands_are_unsupported() {
         for (sql, offset) in [
             ("SELECT CAST(1 int)", 14),
-            ("SELECT CAST(1 and 1 AS int)", 14),
+            ("SELECT CAST(1 like 1 AS int)", 14),
         ] {
             let result = parse(sql);
             assert!(

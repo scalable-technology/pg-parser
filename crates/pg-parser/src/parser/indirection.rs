@@ -588,10 +588,10 @@ mod tests {
     #[test]
     fn unbuilt_neighbors_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a[1 and 2]", 11),
+            ("SELECT a[1 like 2]", 11),
             ("SELECT a[b IS NULL]", 11),
             ("SELECT * FROM t", 9),
-            ("SELECT a.* and 1", 11),
+            ("SELECT a.* like 1", 11),
         ] {
             let result = parse(sql);
             assert!(
