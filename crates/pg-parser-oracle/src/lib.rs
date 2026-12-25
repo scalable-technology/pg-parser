@@ -949,11 +949,11 @@ mod tests {
 
     /// A statement the oracle accepts but the seed grammar does not cover is
     /// rejected as Unsupported at the first token it cannot handle (here the
-    /// `LIKE` operator), and diff_parse reports that as a mismatch.
+    /// `IN` operator, M2d-8; it was `LIKE` until M2d-6 built it), and diff_parse reports that as a mismatch.
     /// deparse is Unsupported until M6, so diff_deparse fails on every input.
     #[test]
     fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
-        let sql = "SELECT 1 AS one, 'hi' LIKE 'x', true, NULL, $1";
+        let sql = "SELECT 1 AS one, 'hi' IN ('x'), true, NULL, $1";
         let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            check_parse_block("SELECT 'a' LIKE 'b'; -- c\nSELECT 'b' LIKE 'c';"),
+            check_parse_block("SELECT 'a' IN ('b'); -- c\nSELECT 'b' IN ('c');"),
             vec![Outcome::Unsupported, Outcome::Unsupported]
         );
         assert_eq!(
@@ -1534,9 +1534,10 @@ mod tests {
         // Rejected by both, but pg_parser only for a missing grammar (an
         // operator not built yet; `SELECT FROM;` is a proven syntax error
         // since M2c-12, `SELECT 1 + ;` since M2d-1, `SELECT 1 < ;` since
-        // M2d-2, `SELECT 1 and );` since M2d-4).
+        // M2d-2, `SELECT 1 and );` since M2d-4, `SELECT 1 like );` since
+        // M2d-6).
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT 1 like );"),
+            check_parse_block("SELECT 1; SELECT 1 between );"),
             vec![Outcome::Unsupported]
         );
     }

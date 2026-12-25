@@ -24,9 +24,12 @@
 //! **(M2d-5):** the IS forms, `ISNULL` and `NOTNULL`
 //! ([`Parser::test_step`]): `NullTest`, `BooleanTest`, `IS [NOT] DISTINCT
 //! FROM`, `IS [NOT] DOCUMENT` and `IS [NOT] [form] NORMALIZED`. `IS [NOT]
-//! JSON` is M2e, Unsupported. Every other operator keyword (`LIKE`,
-//! `a NOT LIKE b`, `BETWEEN`, ...) is not built: it ends the expression
-//! where it stands (see [`Parser::end_operators`]).
+//! JSON` is M2e, Unsupported.
+//! **(M2d-6):** the pattern operators `LIKE`, `ILIKE` and `SIMILAR TO`,
+//! each with `NOT_LA` (`a NOT LIKE b`) and with `ESCAPE`
+//! ([`Parser::pattern_step`], [`Parser::escape_step`]). Every other
+//! operator keyword (`BETWEEN`, `IN`, `a NOT IN (...)`, ...) is not built:
+//! it ends the expression where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -240,12 +243,11 @@ fn test_keyword(token: &Token) -> Option<&'static str> {
 
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
 /// as the left operand of a larger one, and is not built: `BETWEEN`,
-/// `IN_P`, `LIKE`, `ILIKE`, `SIMILAR TO`, `NOT_LA` (`NOT LIKE`, `NOT IN`,
-/// ...), `qual_Op`'s `OPERATOR`, `AT TIME ZONE` / `AT LOCAL` and
-/// `COLLATE`; see [`Parser::end_operators`]. (`ESCAPE` follows only the
-/// pattern of `LIKE` or `SIMILAR TO`, never an operator's right operand, so
-/// it is not here. `AND` and `OR` are built: [`bool_operator`]; the IS
-/// forms too: [`test_keyword`].)
+/// `IN_P`, `NOT_LA` before them (`NOT IN`, `NOT BETWEEN`), `qual_Op`'s
+/// `OPERATOR`, `AT TIME ZONE` / `AT LOCAL` and `COLLATE`; see
+/// [`Parser::end_operators`]. (`AND` and `OR` are built: [`bool_operator`];
+/// the IS forms: [`test_keyword`]; the pattern operators and `NOT_LA`
+/// before them: [`pattern_keyword`]; `ESCAPE`: [`Parser::escape_step`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
@@ -253,15 +255,70 @@ fn continuing_keyword(token: &Token) -> Option<&'static str> {
     Some(match id {
         PgToken::Between => "BETWEEN",
         PgToken::InP => "IN_P",
-        PgToken::Like => "LIKE",
-        PgToken::Ilike => "ILIKE",
-        PgToken::Similar => "SIMILAR",
         PgToken::NotLa => "NOT_LA",
         PgToken::Operator => "OPERATOR",
         PgToken::At => "AT",
         PgToken::Collate => "COLLATE",
         _ => return None,
     })
+}
+
+/// The pattern operator keyword at `token`, if it is one (M2d-6): its kind
+/// and gram.y symbol. `NOT_LA` before one is [`Parser::pattern_step`]'s.
+fn pattern_keyword(token: &Token) -> Option<(PatternKind, &'static str)> {
+    if is_keyword(token, PgToken::Like) {
+        Some((PatternKind::Like, "LIKE"))
+    } else if is_keyword(token, PgToken::Ilike) {
+        Some((PatternKind::Ilike, "ILIKE"))
+    } else if is_keyword(token, PgToken::Similar) {
+        Some((PatternKind::Similar, "SIMILAR"))
+    } else {
+        None
+    }
+}
+
+/// Which pattern operator: `LIKE`, `ILIKE` or `SIMILAR TO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatternKind {
+    Like,
+    Ilike,
+    Similar,
+}
+
+/// A pattern operator waiting on the stack (M2d-6).
+#[derive(Clone, Copy, Debug)]
+struct Pattern {
+    kind: PatternKind,
+    /// After `NOT_LA`: `a NOT LIKE b`.
+    negated: bool,
+    /// An `ESCAPE` took it ([`Parser::escape_step`]): its pattern is the
+    /// operand below the top one, and the escape is on top.
+    escaped: bool,
+}
+
+impl Pattern {
+    /// The `A_Expr` kind and name gram.y gives the rule.
+    fn expr(self) -> (AExprKind, &'static str) {
+        match (self.kind, self.negated) {
+            (PatternKind::Like, false) => (AExprKind::AexprLike, "~~"),
+            (PatternKind::Like, true) => (AExprKind::AexprLike, "!~~"),
+            (PatternKind::Ilike, false) => (AExprKind::AexprIlike, "~~*"),
+            (PatternKind::Ilike, true) => (AExprKind::AexprIlike, "!~~*"),
+            (PatternKind::Similar, false) => (AExprKind::AexprSimilar, "~"),
+            (PatternKind::Similar, true) => (AExprKind::AexprSimilar, "!~"),
+        }
+    }
+
+    /// The function the pattern operand is wrapped in, if any:
+    /// `like_escape` with an `ESCAPE`, `similar_to_escape` for every
+    /// `SIMILAR TO`, with or without one.
+    fn escape_function(self) -> Option<&'static str> {
+        match self.kind {
+            PatternKind::Similar => Some("similar_to_escape"),
+            PatternKind::Like | PatternKind::Ilike if self.escaped => Some("like_escape"),
+            PatternKind::Like | PatternKind::Ilike => None,
+        }
+    }
 }
 
 /// The `A_Expr` name of an operator.
@@ -280,6 +337,8 @@ enum OpName<'a> {
     /// `a_expr IS [NOT] DISTINCT FROM a_expr`: an `A_Expr` of this kind
     /// (`AEXPR_DISTINCT`, `AEXPR_NOT_DISTINCT`) named `=`.
     Distinct(AExprKind),
+    /// `LIKE`, `ILIKE`, `SIMILAR TO`, with `NOT_LA` and `ESCAPE` (M2d-6).
+    Pattern(Pattern),
 }
 
 /// A postfix IS form ([`Parser::read_is_form`]), with `IS NOT` folded into
@@ -479,7 +538,12 @@ impl<'a> Parser<'a> {
     /// 178 KiB), 736 for `((a IS NULL) IS NULL ...)`; casting a postfix form
     /// here instead of in [`Parser::operator_step`] cost 18 to 34 bytes a
     /// level. (macOS rounds a thread's stack to 16 KiB, so a bisected stack
-    /// size moves in 16 KiB steps.)
+    /// size moves in 16 KiB steps.) M2d-6, the same way (the deepest nesting
+    /// that parses and drops on a 256 KiB thread with the bound lifted, the
+    /// thread's own use included): 369 `(` levels, so 710 bytes a level and
+    /// about 178 KiB for 256, unchanged; 352 for `(a LIKE (a LIKE ...))`
+    /// (745 bytes, 186 KiB for 256); 350 for the ESCAPE and SIMILAR TO
+    /// nestings, whose tree bound stops them at 128.
     #[inline(never)]
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
         let mut ops = self.start_operators();
@@ -666,7 +730,10 @@ impl<'a> Parser<'a> {
     /// never `%nonassoc`).
     ///
     /// `IS`, `ISNULL` and `NOTNULL` are [`Parser::test_step`]'s; after a
-    /// postfix form the token after it is read here again.
+    /// postfix form the token after it is read here again. `LIKE`, `ILIKE`,
+    /// `SIMILAR` and `NOT_LA` before one are [`Parser::pattern_step`]'s,
+    /// `ESCAPE` is [`Parser::escape_step`]'s (M2d-6); `NOT_LA` before
+    /// anything else (`IN`, `BETWEEN`) ends the expression.
     ///
     /// `AND` and `OR` ([`bool_operator`]) reduce what binds tighter, as any
     /// binary operator does. Both are `BARE_LABEL` keywords, so after the
@@ -710,6 +777,16 @@ impl<'a> Parser<'a> {
             (Some(OpName::Token(name)), symbol)
         } else if let Some((name, symbol)) = bool_operator(token) {
             (Some(name), symbol)
+        } else if let Some((kind, symbol)) = pattern_keyword(token) {
+            return self.pattern_step(ops, token, kind, symbol, false);
+        } else if is_keyword(token, PgToken::NotLa) {
+            let after = self.tokens.get(self.pos + 1);
+            match after.and_then(pattern_keyword) {
+                Some((kind, _)) => return self.pattern_step(ops, token, kind, "NOT_LA", true),
+                None => return self.end_operators(ops, next),
+            }
+        } else if is_keyword(token, PgToken::Escape) {
+            return self.escape_step(ops, token);
         } else {
             return self.end_operators(ops, next);
         };
@@ -749,6 +826,120 @@ impl<'a> Parser<'a> {
             rank,
             offset,
         });
+        Ok(())
+    }
+
+    /// A pattern operator at `token` (the cursor) after an operand
+    /// (M2d-6): `LIKE`, `ILIKE` or `SIMILAR TO`, or `NOT_LA` before one
+    /// (`negated`), whose gram.y symbol is `symbol`.
+    ///
+    /// gram.y: `%nonassoc BETWEEN IN_P LIKE ILIKE SIMILAR NOT_LA`, above the
+    /// comparisons and below `Op`. What binds tighter reduces first, and a
+    /// pending operator of this row is the `%nonassoc` error at the token
+    /// (the oracle rejects `SELECT a LIKE b LIKE c` and
+    /// `SELECT a LIKE b NOT LIKE c` at the second operator). Then:
+    ///
+    /// - `LIKE`, `ILIKE` and `SIMILAR` are `BARE_LABEL` keywords: with
+    ///   nothing pending and the target ending right after the keyword
+    ///   ([`Parser::label_follows`]), it is the target's label, as `AND` is
+    ///   (the oracle names the target `like` in `SELECT 1 like` and
+    ///   `SELECT a || b like`, and rejects `SELECT a < b like` at the end).
+    ///   `NOT_LA` is no label;
+    /// - `SIMILAR` takes `TO` (the oracle rejects `SELECT a SIMILAR b` at
+    ///   `b`);
+    /// - `LIKE`, `ILIKE`, `NOT LIKE` and `NOT ILIKE` before `ANY`, `SOME` or
+    ///   `ALL` are `subquery_Op` (M2d-8): Unsupported at the operator's first
+    ///   token. `SIMILAR TO` is no `subquery_Op`: its operand reports `ANY`;
+    /// - else the operator waits for its pattern, at this row, located at
+    ///   its first token (`@2`: the `NOT` of `a NOT LIKE b`).
+    fn pattern_step(
+        &mut self,
+        ops: &mut Operators<'a>,
+        token: &Token,
+        kind: PatternKind,
+        symbol: &str,
+        negated: bool,
+    ) -> Result<()> {
+        let (rank, assoc) = precedence(symbol)
+            .ok_or_else(|| internal(token.span.start, "a pattern operator has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        if !negated && ops.pending.is_empty() && self.label_follows() {
+            return self.end_operators(ops, Some(token));
+        }
+        // The operator keyword, and the `NOT_LA` before it.
+        self.pos += 1 + usize::from(negated);
+        if kind == PatternKind::Similar {
+            let to = self.peek();
+            if !to.is_some_and(|t| is_keyword(t, PgToken::To)) {
+                return Err(self.syntax(to));
+            }
+            self.bump();
+        } else if self.peek().is_some_and(|t| {
+            is_keyword(t, PgToken::Any)
+                || is_keyword(t, PgToken::Some)
+                || is_keyword(t, PgToken::All)
+        }) {
+            return Err(self.unsupported(token, "a pattern operator over ANY, SOME or ALL"));
+        }
+        ops.pending.push(Pending {
+            name: OpName::Pattern(Pattern {
+                kind,
+                negated,
+                escaped: false,
+            }),
+            prefix: false,
+            rank,
+            offset: token.span.start,
+        });
+        Ok(())
+    }
+
+    /// `ESCAPE` at `token` (the cursor) after an operand (M2d-6).
+    ///
+    /// gram.y has `ESCAPE` only in `a_expr LIKE a_expr ESCAPE a_expr` and
+    /// its five siblings, each `%prec LIKE` (or `NOT_LA`, `ILIKE`,
+    /// `SIMILAR`: the same row). The `%nonassoc ESCAPE` row just above
+    /// LIKE resolves one conflict: right after a pattern, `ESCAPE` is
+    /// shifted, never the pattern rule reduced. In every other state no
+    /// rule shifts `ESCAPE`, so the parser reduces until it reaches one
+    /// that does, or the target:
+    ///
+    /// - the nearest pending pattern operator with no `ESCAPE` yet takes it:
+    ///   every operator above it is in its pattern and reduces now, whatever
+    ///   its precedence (the oracle: `SELECT a LIKE NOT b ESCAPE c` is
+    ///   `a LIKE (NOT b) ESCAPE c`, and `SELECT a LIKE NOT b LIKE c ESCAPE d
+    ///   ESCAPE e` gives each LIKE its own). It stays pending at its row, so
+    ///   after the escape operand `||` binds into it (`ESCAPE c || d`), `=`
+    ///   reduces it, and another pattern operator is the `%nonassoc` error
+    ///   (`SELECT a LIKE b ESCAPE c LIKE d` at the second LIKE);
+    /// - with none, the expression ends at `ESCAPE`, which the target reads
+    ///   as its label (`SELECT a = b escape`,
+    ///   `SELECT a LIKE b ESCAPE c escape`); a token after that label is
+    ///   the target's error (`SELECT a = b ESCAPE c` at `c`).
+    fn escape_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<()> {
+        let open = ops
+            .pending
+            .iter()
+            .rposition(|op| matches!(op.name, OpName::Pattern(Pattern { escaped: false, .. })));
+        let Some(at) = open else {
+            return self.end_operators(ops, Some(token));
+        };
+        while ops.pending.len() > at + 1 {
+            self.reduce(ops)?;
+        }
+        match ops.pending.last_mut() {
+            Some(Pending {
+                name: OpName::Pattern(pattern),
+                ..
+            }) => pattern.escaped = true,
+            _ => {
+                return Err(internal(
+                    token.span.start,
+                    "ESCAPE lost its pattern operator",
+                ))
+            }
+        }
+        self.bump();
         Ok(())
     }
 
@@ -992,6 +1183,16 @@ impl<'a> Parser<'a> {
     /// one node higher than its tallest operand, which past `max_depth` is
     /// RecursionLimit at the operator.
     fn reduce(&mut self, ops: &mut Operators<'a>) -> Result<()> {
+        if let Some(Pending {
+            name: OpName::Pattern(pattern),
+            offset,
+            ..
+        }) = ops.pending.last()
+        {
+            let (pattern, offset) = (*pattern, *offset);
+            ops.pending.pop();
+            return self.reduce_pattern(ops, pattern, offset);
+        }
         let (Some(op), Some((mut right, right_height))) = (ops.pending.pop(), ops.operands.pop())
         else {
             return Err(internal(self.sql.len(), "an operator lost its operand"));
@@ -1017,6 +1218,12 @@ impl<'a> Parser<'a> {
             OpName::Token(name) => (AExprKind::AexprOp, vec![string(name.to_owned())]),
             OpName::Qualified(name) => (AExprKind::AexprOp, name.into_iter().map(string).collect()),
             OpName::Distinct(kind) => (kind, vec![string("=".to_owned())]),
+            OpName::Pattern(_) => {
+                return Err(internal(
+                    op.offset,
+                    "a pattern operator reduced as a plain one",
+                ))
+            }
             OpName::And => {
                 let left = (left, left_height);
                 return self.reduce_bool(
@@ -1056,6 +1263,82 @@ impl<'a> Parser<'a> {
             kind: kind.into(),
             name,
             lexpr: left,
+            rexpr: Some(right),
+            location,
+        };
+        ops.operands.push((
+            Box::new(Node {
+                node: Some(node::Node::AExpr(Box::new(expr))),
+            }),
+            height,
+        ));
+        Ok(())
+    }
+
+    /// The pattern operator `pattern` at byte `offset`, taken off the stack,
+    /// over its operands: the left one, the pattern and, if `escaped`, the
+    /// escape on top. As gram.y builds it: the pattern, with the escape, in
+    /// `makeFuncCall(SystemFuncName(f), args, COERCE_EXPLICIT_CALL, @2)`
+    /// where [`Pattern::escape_function`] names `f` (`SIMILAR TO` with one
+    /// argument when there is no `ESCAPE`), then
+    /// `makeSimpleA_Expr(kind, name, lexpr, rexpr, @2)`.
+    ///
+    /// **Height.** The `FuncCall` is one node higher than its tallest
+    /// argument, and the `A_Expr` one higher than its tallest operand. Past
+    /// `max_depth` is RecursionLimit at the operator.
+    fn reduce_pattern(
+        &mut self,
+        ops: &mut Operators<'a>,
+        pattern: Pattern,
+        offset: usize,
+    ) -> Result<()> {
+        let escape = if pattern.escaped {
+            Some(ops.operands.pop())
+        } else {
+            None
+        };
+        let (Some((mut right, mut right_height)), Some((left, left_height))) =
+            (ops.operands.pop(), ops.operands.pop())
+        else {
+            return Err(internal(offset, "a pattern operator lost its operand"));
+        };
+        let location = offset_i32(offset)?;
+        if let Some(function) = pattern.escape_function() {
+            let mut args = vec![*right];
+            match escape {
+                Some(Some((escape, height))) => {
+                    right_height = right_height.max(height);
+                    args.push(*escape);
+                }
+                Some(None) => return Err(internal(offset, "ESCAPE lost its operand")),
+                None => {}
+            }
+            let string = |sval: &str| Node {
+                node: Some(node::Node::String(PgString {
+                    sval: sval.to_owned(),
+                })),
+            };
+            right_height = self.bounded_height(right_height + 1, offset)?;
+            right = Box::new(Node {
+                node: Some(node::Node::FuncCall(Box::new(FuncCall {
+                    funcname: vec![string("pg_catalog"), string(function)],
+                    args,
+                    funcformat: CoercionForm::CoerceExplicitCall.into(),
+                    location,
+                    ..FuncCall::default()
+                }))),
+            });
+        }
+        let height = self.bounded_height(left_height.max(right_height) + 1, offset)?;
+        let (kind, name) = pattern.expr();
+        let expr = AExpr {
+            kind: kind.into(),
+            name: vec![Node {
+                node: Some(node::Node::String(PgString {
+                    sval: name.to_owned(),
+                })),
+            }],
+            lexpr: Some(left),
             rexpr: Some(right),
             location,
         };
@@ -2039,19 +2322,19 @@ mod tests {
     }
 
     /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
-    /// forms (`a NOT LIKE b`, `a NOT IN (...)`, `a NOT BETWEEN ...`),
-    /// `LIKE` under AND or NOT (it binds tighter, so it takes their
-    /// operand), and the label `and` before a clause (M3).
+    /// forms before `IN` and `BETWEEN` (`a NOT IN (...)`,
+    /// `a NOT BETWEEN ...`), `IN` and `BETWEEN` under AND or NOT (they bind
+    /// tighter, so they take their operand), and the label `and` before a
+    /// clause (M3). (M2d-6 built the LIKE forms these pinned first.)
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a NOT LIKE b", 9),
             ("SELECT a not in (b)", 9),
             ("SELECT a NOT BETWEEN b AND c", 9),
-            ("SELECT NOT a NOT LIKE b", 13),
-            ("SELECT a AND b NOT LIKE c", 15),
-            ("SELECT a AND b LIKE c", 15),
-            ("SELECT NOT a LIKE b", 13),
+            ("SELECT NOT a NOT IN (b)", 13),
+            ("SELECT a AND b NOT BETWEEN c AND d", 15),
+            ("SELECT a AND b IN (c)", 15),
+            ("SELECT NOT a BETWEEN b AND c", 13),
             ("SELECT a and from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -2435,6 +2718,456 @@ mod tests {
         }
     }
 
+    /// `makeSimpleA_Expr(kind, name, lexpr, rexpr, location)` of a pattern
+    /// rule: `AEXPR_LIKE` (`~~`, `!~~`), `AEXPR_ILIKE` (`~~*`, `!~~*`) or
+    /// `AEXPR_SIMILAR` (`~`, `!~`).
+    fn pattern(kind: AExprKind, name: &str, lexpr: Node, rexpr: Node, location: i32) -> Node {
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: kind.into(),
+            name: vec![wrap(node::Node::String(PgString {
+                sval: name.to_owned(),
+            }))],
+            lexpr: Some(Box::new(lexpr)),
+            rexpr: Some(Box::new(rexpr)),
+            location,
+        })))
+    }
+
+    fn like(lexpr: Node, rexpr: Node, location: i32) -> Node {
+        pattern(AExprKind::AexprLike, "~~", lexpr, rexpr, location)
+    }
+
+    /// `makeFuncCall(SystemFuncName(name), args, COERCE_EXPLICIT_CALL, @2)`:
+    /// `like_escape` or `similar_to_escape`.
+    fn escape_call(name: &str, args: Vec<Node>, location: i32) -> Node {
+        let string = |sval: &str| {
+            wrap(node::Node::String(PgString {
+                sval: sval.to_owned(),
+            }))
+        };
+        wrap(node::Node::FuncCall(Box::new(FuncCall {
+            funcname: vec![string("pg_catalog"), string(name)],
+            args,
+            funcformat: CoercionForm::CoerceExplicitCall.into(),
+            location,
+            ..FuncCall::default()
+        })))
+    }
+
+    fn like_escape(pattern: Node, escape: Node, location: i32) -> Node {
+        escape_call("like_escape", vec![pattern, escape], location)
+    }
+
+    /// M2d-6: the twelve pattern rules of gram.y (`LIKE`, `ILIKE`,
+    /// `SIMILAR TO`, each with `NOT_LA` and with `ESCAPE`), and how they
+    /// mix, each tree as the oracle dumps it. The `A_Expr` and the
+    /// `FuncCall` are both at the operator (`LIKE`, or `NOT`). `SIMILAR TO`
+    /// always wraps its pattern in `similar_to_escape`, with one argument
+    /// when there is no `ESCAPE`. The `ESCAPE` rules are `%prec LIKE` (the
+    /// row), so after the escape operand `||` binds into it and `=`
+    /// reduces the whole form. `ESCAPE` belongs to the nearest pattern
+    /// operator below it whatever is between (`a LIKE NOT b ESCAPE c` is
+    /// `a LIKE (NOT b) ESCAPE c`): no state in between can shift it.
+    #[test]
+    fn pattern_trees_match_the_oracle_dump() {
+        use AExprKind::{AexprIlike, AexprLike, AexprSimilar};
+        let a = |at| col("a", at);
+        let b = |at| col("b", at);
+        let c = |at| col("c", at);
+        let d = |at| col("d", at);
+        let similar = |args, at| escape_call("similar_to_escape", args, at);
+        for (sql, want) in [
+            ("SELECT a LIKE b", like(a(7), b(14), 9)),
+            (
+                "SELECT a LIKE b ESCAPE c",
+                like(a(7), like_escape(b(14), c(23), 9), 9),
+            ),
+            (
+                "SELECT a NOT LIKE b",
+                pattern(AexprLike, "!~~", a(7), b(18), 9),
+            ),
+            (
+                "SELECT a NOT LIKE b ESCAPE c",
+                pattern(AexprLike, "!~~", a(7), like_escape(b(18), c(27), 9), 9),
+            ),
+            (
+                "SELECT a ILIKE b",
+                pattern(AexprIlike, "~~*", a(7), b(15), 9),
+            ),
+            (
+                "SELECT a ILIKE b ESCAPE c",
+                pattern(AexprIlike, "~~*", a(7), like_escape(b(15), c(24), 9), 9),
+            ),
+            (
+                "SELECT a NOT ILIKE b",
+                pattern(AexprIlike, "!~~*", a(7), b(19), 9),
+            ),
+            (
+                "SELECT a NOT ILIKE b ESCAPE c",
+                pattern(AexprIlike, "!~~*", a(7), like_escape(b(19), c(28), 9), 9),
+            ),
+            (
+                "SELECT a SIMILAR TO b",
+                pattern(AexprSimilar, "~", a(7), similar(vec![b(20)], 9), 9),
+            ),
+            (
+                "SELECT a SIMILAR TO b ESCAPE c",
+                pattern(AexprSimilar, "~", a(7), similar(vec![b(20), c(29)], 9), 9),
+            ),
+            (
+                "SELECT a NOT SIMILAR TO b",
+                pattern(AexprSimilar, "!~", a(7), similar(vec![b(24)], 9), 9),
+            ),
+            (
+                "SELECT a NOT SIMILAR TO b ESCAPE c",
+                pattern(AexprSimilar, "!~", a(7), similar(vec![b(24), c(33)], 9), 9),
+            ),
+            // Against the comparisons, Op, IS and AND.
+            (
+                "SELECT a = b LIKE c",
+                bin("=", a(7), like(b(11), c(18), 13), 9),
+            ),
+            (
+                "SELECT a LIKE b = c",
+                bin("=", like(a(7), b(14), 9), c(18), 16),
+            ),
+            (
+                "SELECT a || b LIKE c",
+                like(bin("||", a(7), b(12), 9), c(19), 14),
+            ),
+            (
+                "SELECT a LIKE b || c",
+                like(a(7), bin("||", b(14), c(19), 16), 9),
+            ),
+            (
+                "SELECT a LIKE b IS NULL",
+                null_test(like(a(7), b(14), 9), NullTestType::IsNull, 16),
+            ),
+            (
+                "SELECT a LIKE b ISNULL",
+                null_test(like(a(7), b(14), 9), NullTestType::IsNull, 16),
+            ),
+            ("SELECT NOT a LIKE b", not(like(a(11), b(18), 13), 7)),
+            (
+                "SELECT a LIKE b AND c",
+                and(vec![like(a(7), b(14), 9), c(20)], 16),
+            ),
+            (
+                "SELECT a LIKE b AND c LIKE d",
+                and(vec![like(a(7), b(14), 9), like(c(20), d(27), 22)], 16),
+            ),
+            (
+                "SELECT NOT a NOT LIKE b",
+                not(pattern(AexprLike, "!~~", a(11), b(22), 13), 7),
+            ),
+            (
+                "SELECT a < b NOT LIKE c",
+                bin("<", a(7), pattern(AexprLike, "!~~", b(11), c(22), 13), 9),
+            ),
+            (
+                "SELECT a < b similar TO c",
+                bin(
+                    "<",
+                    a(7),
+                    pattern(AexprSimilar, "~", b(11), similar(vec![c(24)], 13), 13),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE (b LIKE c)",
+                like(a(7), like(b(15), c(22), 17), 9),
+            ),
+            ("SELECT - a like b", like(op("-", None, a(9), 7), b(16), 11)),
+            ("SELECT - 1 like b", like(int(-1, 7), b(16), 11)),
+            // ESCAPE's operand, and what follows it (`%prec LIKE`).
+            (
+                "SELECT a LIKE b ESCAPE c || d",
+                like(a(7), like_escape(b(14), bin("||", c(23), d(28), 25), 9), 9),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c = d",
+                bin("=", like(a(7), like_escape(b(14), c(23), 9), 9), d(27), 25),
+            ),
+            (
+                "SELECT a + b LIKE c + d ESCAPE e + f",
+                like(
+                    bin("+", a(7), b(11), 9),
+                    like_escape(
+                        bin("+", c(18), d(22), 20),
+                        bin("+", col("e", 31), col("f", 35), 33),
+                        13,
+                    ),
+                    13,
+                ),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c IS NULL",
+                null_test(
+                    like(a(7), like_escape(b(14), c(23), 9), 9),
+                    NullTestType::IsNull,
+                    25,
+                ),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c AND d",
+                and(vec![like(a(7), like_escape(b(14), c(23), 9), 9), d(29)], 25),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE NOT c = d",
+                like(
+                    a(7),
+                    like_escape(b(14), not(bin("=", c(27), d(31), 29), 23), 9),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c, d",
+                like(a(7), like_escape(b(14), c(23), 9), 9),
+            ),
+            // ESCAPE finds its pattern operator under a prefix operator.
+            (
+                "SELECT a LIKE NOT b ESCAPE c",
+                like(a(7), like_escape(not(b(18), 14), c(27), 9), 9),
+            ),
+            (
+                "SELECT a LIKE - b ESCAPE c",
+                like(a(7), like_escape(op("-", None, b(16), 14), c(25), 9), 9),
+            ),
+            (
+                "SELECT a LIKE NOT b = c ESCAPE d",
+                like(
+                    a(7),
+                    like_escape(not(bin("=", b(18), c(22), 20), 14), d(31), 9),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE NOT b LIKE c ESCAPE d ESCAPE e",
+                like(
+                    a(7),
+                    like_escape(
+                        not(like(b(18), like_escape(c(25), d(34), 20), 20), 14),
+                        col("e", 43),
+                        9,
+                    ),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE NOT b IS NULL ESCAPE c",
+                like(
+                    a(7),
+                    like_escape(
+                        not(null_test(b(18), NullTestType::IsNull, 20), 14),
+                        c(35),
+                        9,
+                    ),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE NOT b IS DISTINCT FROM c ESCAPE d",
+                like(
+                    a(7),
+                    like_escape(
+                        not(distinct(AExprKind::AexprDistinct, b(18), c(37), 20), 14),
+                        d(46),
+                        9,
+                    ),
+                    9,
+                ),
+            ),
+            // `escape` is a column name where an operand is read.
+            ("SELECT a LIKE escape", like(a(7), col("escape", 14), 9)),
+            (
+                "SELECT a ILIKE ESCAPE",
+                pattern(AexprIlike, "~~*", a(7), col("escape", 15), 9),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// `LIKE`, `ILIKE`, `SIMILAR` and `ESCAPE` are `BARE_LABEL` keywords.
+    /// After the reductions, with nothing pending and the target ending
+    /// right after it, a pattern keyword is the label (the oracle:
+    /// `SELECT 1 like`, `SELECT a similar, b`, `SELECT a || b similar`,
+    /// `SELECT a IS NULL like`). `ESCAPE` with no pattern operator to take
+    /// it ends the expression (`SELECT a = b escape`, and after a whole
+    /// `ESCAPE` form, `SELECT a LIKE b ESCAPE c escape`). `NOT LIKE` is
+    /// never a label: `NOT_LA` is no `BareColLabel`.
+    #[test]
+    fn pattern_keywords_after_a_whole_target_are_its_label() {
+        let a = col("a", 7);
+        let like_bc = like(col("a", 7), like_escape(col("b", 14), col("c", 23), 9), 9);
+        for (sql, name, want) in [
+            ("SELECT 1 like", "like", int(1, 7)),
+            ("SELECT a like", "like", a.clone()),
+            ("SELECT a LIKE", "like", a.clone()),
+            ("SELECT a like;", "like", a.clone()),
+            ("SELECT a like, b", "like", a.clone()),
+            ("SELECT a ilike", "ilike", a.clone()),
+            ("SELECT a similar", "similar", a.clone()),
+            ("SELECT a similar, b", "similar", a.clone()),
+            ("SELECT 1 escape", "escape", int(1, 7)),
+            ("SELECT a escape", "escape", a.clone()),
+            (
+                "SELECT a || b similar",
+                "similar",
+                bin("||", col("a", 7), col("b", 12), 9),
+            ),
+            (
+                "SELECT a || b escape",
+                "escape",
+                bin("||", col("a", 7), col("b", 12), 9),
+            ),
+            (
+                "SELECT a IS NULL like",
+                "like",
+                null_test(col("a", 7), NullTestType::IsNull, 9),
+            ),
+            (
+                "SELECT a = b escape",
+                "escape",
+                bin("=", col("a", 7), col("b", 11), 9),
+            ),
+            ("SELECT a LIKE b ESCAPE c escape", "escape", like_bc.clone()),
+            ("SELECT a LIKE b ESCAPE c ESCAPE", "escape", like_bc),
+            (
+                "SELECT a SIMILAR TO b ESCAPE c escape",
+                "escape",
+                pattern(
+                    AExprKind::AexprSimilar,
+                    "~",
+                    col("a", 7),
+                    escape_call("similar_to_escape", vec![col("b", 20), col("c", 29)], 9),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE b IS NULL escape",
+                "escape",
+                null_test(like(col("a", 7), col("b", 14), 9), NullTestType::IsNull, 16),
+            ),
+            (
+                "SELECT a LIKE b < c escape",
+                "escape",
+                bin("<", like(col("a", 7), col("b", 14), 9), col("c", 18), 16),
+            ),
+            (
+                "SELECT a LIKE b ESCAPE c || d escape",
+                "escape",
+                like(
+                    col("a", 7),
+                    like_escape(col("b", 14), bin("||", col("c", 23), col("d", 28), 25), 9),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a LIKE ESCAPE b",
+                "b",
+                like(col("a", 7), col("escape", 14), 9),
+            ),
+            (
+                "SELECT a NOT LIKE ESCAPE b",
+                "b",
+                pattern(
+                    AExprKind::AexprLike,
+                    "!~~",
+                    col("a", 7),
+                    col("escape", 18),
+                    9,
+                ),
+            ),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// The oracle rejects each one at the byte named: the pattern row is
+    /// `%nonassoc` (with `NOT_LA`, `IN`, `BETWEEN`, and after a whole
+    /// `ESCAPE` form, which is `%prec LIKE`); `SIMILAR` needs `TO`; a pattern
+    /// operator needs its operand; `ESCAPE` with no pattern operator below it
+    /// is the target's label, so what follows it is a stray token.
+    #[test]
+    fn invalid_pattern_uses_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT a LIKE b LIKE c", 16),
+            ("SELECT a LIKE b like", 16),
+            ("SELECT a ILIKE b like c", 17),
+            ("SELECT a LIKE b ilike c", 16),
+            ("SELECT a SIMILAR TO b SIMILAR TO c", 22),
+            ("SELECT a SIMILAR TO b like c", 22),
+            ("SELECT a LIKE b similar TO c", 16),
+            ("SELECT a LIKE b not LIKE c", 16),
+            ("SELECT a LIKE b NOT IN (c)", 16),
+            ("SELECT a LIKE b in (c)", 16),
+            ("SELECT a LIKE b between c AND d", 16),
+            ("SELECT a LIKE b ESCAPE c LIKE d", 25),
+            ("SELECT a LIKE b escape c like", 25),
+            ("SELECT a ILIKE b ESCAPE c ILIKE d", 26),
+            ("SELECT a SIMILAR TO b ESCAPE c SIMILAR TO d", 31),
+            ("SELECT a NOT LIKE b ESCAPE c not LIKE d", 29),
+            ("SELECT a LIKE b ESCAPE c ESCAPE d", 32),
+            ("SELECT a LIKE b ESCAPE c escape d", 32),
+            ("SELECT a ESCAPE b", 16),
+            ("SELECT a = b ESCAPE c", 20),
+            ("SELECT a LIKE b < c ESCAPE d", 27),
+            ("SELECT a LIKE b IS NULL ESCAPE c", 31),
+            ("SELECT a SIMILAR b", 17),
+            ("SELECT a NOT SIMILAR b", 21),
+            ("SELECT a SIMILAR x", 17),
+            ("SELECT a similar to", 19),
+            ("SELECT a similar to, b", 19),
+            ("SELECT a not similar", 20),
+            ("SELECT a NOT SIMILAR TO", 23),
+            ("SELECT a SIMILAR TO", 19),
+            ("SELECT a SIMILAR TO b ESCAPE", 28),
+            ("SELECT a NOT LIKE", 17),
+            ("SELECT a not like", 17),
+            ("SELECT a LIKE b ESCAPE", 22),
+            ("SELECT a like b escape, c", 22),
+            ("SELECT a like escape escape", 27),
+            ("SELECT a LIKE ESCAPE ESCAPE", 27),
+            ("SELECT a < b like", 17),
+            ("SELECT a < b like, 1", 17),
+            ("SELECT (a < b like)", 18),
+            ("SELECT (a like)", 14),
+            ("SELECT a like as x", 14),
+            ("SELECT a OR b like", 18),
+            ("SELECT NOT a like", 17),
+            // SIMILAR TO is no subquery_Op, and ESCAPE takes an a_expr.
+            ("SELECT a SIMILAR TO ANY (b)", 20),
+            ("SELECT a NOT SIMILAR TO ANY (b)", 24),
+            ("SELECT a LIKE b ESCAPE ANY (c)", 23),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// What M2d-6 does not build stays Unsupported, at the same token as
+    /// before it: `LIKE`, `ILIKE` and `NOT LIKE` over `ANY`, `SOME` or `ALL`
+    /// (`subquery_Op`, M2d-8) at the operator, `NOT_LA` before `IN` (M2d-8)
+    /// or `BETWEEN` (M2d-7) at the `NOT`, and a label before a clause (M3).
+    #[test]
+    fn unbuilt_pattern_neighbors_stay_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a LIKE ANY (b)", 9),
+            ("SELECT a NOT LIKE ALL (b)", 9),
+            ("SELECT a ILIKE SOME (b)", 9),
+            ("SELECT a NOT ILIKE ANY (b)", 9),
+            ("SELECT a < b LIKE ANY (c)", 13),
+            ("SELECT 1 like any", 9),
+            ("SELECT a NOT IN (b)", 9),
+            ("SELECT a NOT BETWEEN b AND c", 9),
+            ("SELECT a LIKE b AND c NOT IN (d)", 22),
+            ("SELECT a like from t", 9),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
     /// The target's name, for `sql`'s first target.
     fn label(sql: &str) -> Result<String, Error> {
         let result = parse(sql)?;
@@ -2568,7 +3301,8 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`LIKE`, `IN`, ...);
+    /// - the other operators (`IN`, `BETWEEN`, ...; M2d-6 built `LIKE`,
+    ///   `ILIKE` and `SIMILAR TO`, which these pinned first);
     /// - `MathOp sub_type` (`1 + ANY (...)`, `SOME`, `ALL`): the oracle
     ///   accepts it, so never the syntax error `ANY` is at an expression
     ///   start;
@@ -2579,18 +3313,13 @@ mod tests {
     ///   `SELECT 1 at` and `SELECT -1 at` are an alias.
     /// - (M2d-2) an operator keyword that binds tighter than a pending
     ///   operator: it takes that operator's right operand, so it is never
-    ///   a label (the oracle rejects `SELECT a < b like`, `a < b operator`,
-    ///   `a < b in`, `a < b between`, `~ a at`, `~ a collate` at the end).
+    ///   a label (the oracle rejects `SELECT a < b operator`, `a < b in`,
+    ///   `a < b between`, `~ a at`, `~ a collate` at the end).
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b like c", 13),
-            ("SELECT a < b like", 13),
-            ("SELECT a < b like, 1", 13),
-            ("SELECT (a < b like)", 14),
-            ("SELECT a < b ilike c", 13),
-            ("SELECT a < b similar to c", 13),
-            ("SELECT a < b not like c", 13),
+            ("SELECT a < b between c and d", 13),
+            ("SELECT a < b not between c and d", 13),
             ("SELECT a < b in (c)", 13),
             ("SELECT a < b in", 13),
             ("SELECT a < b between", 13),
@@ -2602,7 +3331,7 @@ mod tests {
             ("SELECT a = ANY (b)", 9),
             ("SELECT a || some (b)", 9),
             ("SELECT a < b not in (c)", 13),
-            ("SELECT - 1 like b", 11),
+            ("SELECT - 1 in (b)", 11),
             ("SELECT 1 + any(array[1])", 9),
             ("SELECT 1 * some(array[1])", 9),
             ("SELECT 1 - all(array[1])", 9),
@@ -2723,6 +3452,24 @@ mod tests {
         // A cast after a postfix form wraps it: `(a IS NULL)::t` is two.
         assert_eq!(limit("SELECT a IS NULL::t", 1), Some(16));
         assert_eq!(limit("SELECT a IS NULL::t", 2), None);
+        // M2d-6: a pattern A_Expr is one node; the FuncCall under it
+        // (`like_escape`, `similar_to_escape`) is one more, so an ESCAPE form
+        // and every SIMILAR TO is two high. Both are at the operator.
+        assert_eq!(limit("SELECT a LIKE b", 0), Some(9));
+        assert_eq!(limit("SELECT a LIKE b", 1), None);
+        assert_eq!(limit("SELECT a NOT ILIKE b", 1), None);
+        assert_eq!(limit("SELECT a LIKE b ESCAPE c", 1), Some(9));
+        assert_eq!(limit("SELECT a LIKE b ESCAPE c", 2), None);
+        assert_eq!(limit("SELECT a SIMILAR TO b", 1), Some(9));
+        assert_eq!(limit("SELECT a SIMILAR TO b", 2), None);
+        assert_eq!(limit("SELECT a NOT SIMILAR TO b ESCAPE c", 1), Some(9));
+        assert_eq!(limit("SELECT a NOT SIMILAR TO b ESCAPE c", 2), None);
+        assert_eq!(limit("SELECT a || b LIKE c", 1), Some(14));
+        assert_eq!(limit("SELECT a || b LIKE c", 2), None);
+        // `a LIKE like_escape(b || c, d)`: the `||` is one, the FuncCall two,
+        // the A_Expr three.
+        assert_eq!(limit("SELECT a LIKE b || c ESCAPE d", 2), Some(9));
+        assert_eq!(limit("SELECT a LIKE b || c ESCAPE d", 3), None);
         // 5000 terms are one flat AND, one high, built without recursion.
         let chain = format!("SELECT a{}", " AND a".repeat(4999));
         assert_eq!(limit(&chain, 1), None);
@@ -2812,6 +3559,16 @@ mod tests {
     /// - `typmod_is_null`: `a IS NULL::t(a IS NULL::t(...a))`, a cast over a
     ///   postfix form whose modifier holds the next one: one level per
     ///   repeat, and the tree is one higher than the repeats.
+    /// - `paren_like`: `(a LIKE (a LIKE (...a)))`, `n` levels, `n` nodes;
+    /// - `paren_like_escape`: `(a LIKE (a LIKE (...a) ESCAPE a) ESCAPE a)`,
+    ///   the next level in the pattern: one level and two nodes a repeat;
+    /// - `paren_escape`: `(a LIKE a ESCAPE (a LIKE a ESCAPE (...a)))`, the
+    ///   next level in the escape: one level and two nodes a repeat;
+    /// - `paren_similar`: `(a SIMILAR TO (a SIMILAR TO (...a)))`, one level
+    ///   and two nodes a repeat;
+    /// - `like_not_escape_chain`: `a LIKE NOT a LIKE NOT ... a ESCAPE a
+    ///   ESCAPE a ...`, `n` repeats on the explicit stack: each ESCAPE finds
+    ///   its LIKE under a NOT. One level (the NOT) and three nodes a repeat.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -2863,6 +3620,13 @@ mod tests {
             "paren_distinct" => nest("(a IS DISTINCT FROM ", "a", ")", n),
             "not_paren_is_null" => nest("NOT (", "a IS NULL", ")", n / 2),
             "typmod_is_null" => nest("a IS NULL::t(", "a", ")", n),
+            "paren_like" => nest("(a LIKE ", "a", ")", n),
+            "paren_like_escape" => nest("(a LIKE ", "a", " ESCAPE a)", n),
+            "paren_escape" => nest("(a LIKE a ESCAPE ", "a", ")", n),
+            "paren_similar" => nest("(a SIMILAR TO ", "a", ")", n),
+            "like_not_escape_chain" => {
+                format!("{}a{}", "a LIKE NOT ".repeat(n), " ESCAPE a".repeat(n))
+            }
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -2992,6 +3756,14 @@ mod tests {
             // n repeats are n levels and n + 1 high: the tree bound stops
             // the 256th.
             ("typmod_is_null", max - 1),
+            // M2d-6: 256 levels, 256 nodes.
+            ("paren_like", max),
+            // Two nodes a level (the A_Expr and its FuncCall), so 128.
+            ("paren_like_escape", max / 2),
+            ("paren_escape", max / 2),
+            ("paren_similar", max / 2),
+            // Three nodes a repeat: 85 are 255 high, the 86th 258.
+            ("like_not_escape_chain", 85),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
