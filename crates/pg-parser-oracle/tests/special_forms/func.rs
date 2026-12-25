@@ -19,6 +19,18 @@ pub const FORMS: &[SpecialForm] = &[
         Some("f(x := 1, left => {})"),
     ),
     special(
+        "call-named-unicode",
+        Func,
+        "f(U&\"q\" => {})",
+        Some("f(U&\"q\" => {})"),
+    ),
+    special(
+        "call-named-uescape",
+        Func,
+        "f({}, U&\"a!0062\" UESCAPE '!' := {})",
+        Some("f(1, U&\"a!0062\" UESCAPE '!' := {})"),
+    ),
+    special(
         "call-named-positional",
         Func,
         "f(a => {}, {})",
