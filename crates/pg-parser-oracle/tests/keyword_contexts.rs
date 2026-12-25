@@ -11,7 +11,7 @@
 //! a quoted name is an identifier, never a keyword, and `"KW"` keeps its
 //! case. Both parsers parse each case, and [`pg_parser_oracle::classify`]
 //! (the same function `check --mode parse` uses) sorts it into a bucket.
-//! 491 keywords x 10 templates x 4 spellings = 19640 cases.
+//! 491 keywords x 16 templates x 4 spellings = 31424 cases.
 //!
 //! | Template id          | SQL                    | Grammar context (gram.y)        |
 //! | -------------------- | ---------------------- | ------------------------------- |
@@ -25,9 +25,24 @@
 //! | `typefunc-castfn`    | `SELECT CAST(1 AS kw)` | `Typename`                      |
 //! | `typefunc-call`      | `SELECT kw(1) 'x'`     | `AexprConst: func_name '(' func_arg_list opt_sort_clause ')' Sconst` |
 //! | `typefunc-call-param`| `SELECT kw(1) $1`      | the same with `PARAM` (libpg_query patch 01) |
+//! | `collate-name`       | `SELECT a COLLATE kw`  | `a_expr COLLATE any_name` (`any_name: ColId`) |
+//! | `collate-name-completed` | `SELECT a COLLATE kw + 1` | the same, then an operator |
+//! | `collate-qualifier`  | `SELECT a COLLATE kw.x`| `any_name: ColId attrs`         |
+//! | `collate-qualifier-completed` | `SELECT a COLLATE kw.x + 1` | the same, then an operator |
+//! | `collate-attr`       | `SELECT a COLLATE c.kw`| `attrs: '.' attr_name` (`ColLabel`) |
+//! | `collate-attr-completed` | `SELECT a COLLATE c.kw + 1` | the same, then an operator |
 //!
 //! Each id with `.quoted` is the same template with `"kw"`, `.upper` with
 //! `KW` and `.upper-quoted` with `"KW"`.
+//!
+//! The six `collate-` templates (M2d-10) check M2d-9's `any_name`: its
+//! first name is a `ColId` (no type_func_name or reserved keyword), each
+//! later one a `ColLabel` (any keyword). Each is written bare and
+//! completed with ` + 1`, so a name read one token too far, or a keyword
+//! taken as a name where gram.y has none, is a whole statement either
+//! way: a fail-open or a mismatch, never an Unsupported prefix. They were
+//! shown to catch a `COLLATE` whose first name takes any keyword (the
+//! surviving mutant of M2d-9).
 //!
 //! The two `typefunc-call` templates are completed: the typed literal is
 //! whole, so a keyword that pg-parser reads as a `func_name` but gram.y
@@ -94,6 +109,15 @@
 //!   `BoolExpr`; `all 'x'` and `distinct 'x'` are the ALL and DISTINCT
 //!   clauses; `where`, `having`, `limit` and `offset` start a clause after
 //!   an empty target list (`SELECT WHERE 'x'`). None is a type context.
+//! - **`collate-name-completed` (`SELECT a COLLATE kw + 1`), 4 cases.**
+//!   `COLLATE` is reserved but `BARE_LABEL`, so before a clause keyword
+//!   it is the target's label: `SELECT a COLLATE where + 1` is
+//!   `SELECT a AS collate WHERE +1`, and so with `having`, `limit` and
+//!   `offset`. Before each of the 14 clause keywords of parser/mod.rs
+//!   `SELECT_CLAUSES`, pg-parser stops at the `COLLATE` as Unsupported
+//!   (a label, then a clause: M3), so each bare and completed
+//!   `collate-name` and `collate-qualifier` template has 14 Unsupported
+//!   cases a keyword spelling.
 //!
 //! The upper case spelling has the same off-context cases (the `.upper`
 //! ids); the quoted ones have none.
@@ -138,6 +162,13 @@ enum Context {
     /// A `TypeCast` of a constant (or a `$n`) whose `TypeName.names` is
     /// `[kw]`.
     TypeCast,
+    /// A `CollateClause` over the column `a` whose `collname` is `[kw]`,
+    /// alone or as the left operand of the completing `+`.
+    CollateName,
+    /// The same with `collname` `[kw, x]`.
+    CollateQualifier,
+    /// The same with `collname` `[c, kw]`.
+    CollateAttr,
 }
 
 struct Template {
@@ -208,6 +239,42 @@ const TEMPLATES: &[Template] = &[
         suffix: "(1) $1",
         context: Context::TypeCast,
     },
+    Template {
+        id: "collate-name",
+        prefix: "SELECT a COLLATE ",
+        suffix: "",
+        context: Context::CollateName,
+    },
+    Template {
+        id: "collate-name-completed",
+        prefix: "SELECT a COLLATE ",
+        suffix: " + 1",
+        context: Context::CollateName,
+    },
+    Template {
+        id: "collate-qualifier",
+        prefix: "SELECT a COLLATE ",
+        suffix: ".x",
+        context: Context::CollateQualifier,
+    },
+    Template {
+        id: "collate-qualifier-completed",
+        prefix: "SELECT a COLLATE ",
+        suffix: ".x + 1",
+        context: Context::CollateQualifier,
+    },
+    Template {
+        id: "collate-attr",
+        prefix: "SELECT a COLLATE c.",
+        suffix: "",
+        context: Context::CollateAttr,
+    },
+    Template {
+        id: "collate-attr-completed",
+        prefix: "SELECT a COLLATE c.",
+        suffix: " + 1",
+        context: Context::CollateAttr,
+    },
 ];
 
 /// The cases the oracle accepts whose tree is not the template's context
@@ -228,19 +295,23 @@ const EXPECTED_OTHER: &[&str] = &[
     "typefunc-literal distinct",
     "colid-expr false",
     "typefunc-literal having",
+    "collate-name-completed having",
     "barecollabel isnull",
     "typefunc-literal limit",
+    "collate-name-completed limit",
     "colid-expr localtime",
     "colid-expr localtimestamp",
     "typefunc-literal not",
     "barecollabel notnull",
     "colid-expr null",
     "typefunc-literal offset",
+    "collate-name-completed offset",
     "colid-expr session_user",
     "colid-expr system_user",
     "colid-expr true",
     "colid-expr user",
     "typefunc-literal where",
+    "collate-name-completed where",
 ];
 
 /// Keyword categories in kwlist.h order of strength.
@@ -620,6 +691,26 @@ fn reach(context: Context, name: &str, tree: &pg_query::protobuf::ParseResult) -
             } else {
                 Reach::Special
             }
+        }
+        Context::CollateName | Context::CollateQualifier | Context::CollateAttr => {
+            // The completed templates put the clause under the `+`.
+            let clause = match val_node {
+                Some(N::AExpr(e)) => e.lexpr.as_deref().and_then(|l| l.node.as_ref()),
+                other => other,
+            };
+            let Some(N::CollateClause(cc)) = clause else {
+                return Reach::Other;
+            };
+            let over_a = matches!(
+                cc.arg.as_deref().and_then(|a| a.node.as_ref()),
+                Some(N::ColumnRef(cr)) if svals(&cr.fields) == Some(vec!["a"])
+            );
+            let want: Vec<&str> = match context {
+                Context::CollateName => vec![name],
+                Context::CollateQualifier => vec![name, "x"],
+                _ => vec!["c", name],
+            };
+            named(rt.name.is_empty() && over_a && svals(&cc.collname) == Some(want))
         }
     }
 }

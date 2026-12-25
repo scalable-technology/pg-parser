@@ -168,6 +168,26 @@
 //! regression back up to the old count is not caught. Run with
 //! `--nocapture` to see the notice and the tables.
 //!
+//! # Why the rest is Unsupported (M2d-10)
+//!
+//! Every Unsupported case must match a row of [`REASONS`]: its family,
+//! pg-parser's `Error::Unsupported` context, the token it stopped at (in
+//! upper case) and the oracle's verdict. A case no row explains fails the
+//! test, so a new kind of Unsupported cannot hide under a baseline line.
+//! At M2d-10 (2017 cases, all three families):
+//!
+//! | Family | Stops at | Example | Cases | Oracle accepts | Why it is not built or not proven Syntax |
+//! | --- | --- | --- | --- | --- | --- |
+//! | `kw` | `FROM` `WHERE` `HAVING` `INTO` `LIMIT` `OFFSET` | `SELECT a + b from c` | 744 | 744 | the SELECT clauses are M3 |
+//! | `kw` | `GROUP` `ORDER` `WINDOW` `FETCH` `FOR` `UNION` `INTERSECT` `EXCEPT` | `SELECT a + b group c` | 992 | 0 | the oracle wants `GROUP BY`, `ORDER BY`, a window name and `AS`, ...; proving that needs each clause's grammar (M3), and `after_target` reads one token past the keyword |
+//! | `kw` | `OPERATOR` after a whole target | `SELECT a + b operator c` | 76 | 0 | `OPERATOR` with no `(` is a syntax error at the next token; `after_target` leaves every operator-start keyword Unsupported |
+//! | `kw` | `OPERATOR` after a nonassociative form's right operand | `SELECT a < b operator` | 96 | 0 | the reported item "an operator keyword after a nonassociative operator" (`a < b like`): the reduce cannot tell a syntax error from grammar not built |
+//! | pairs | `(` after a postfix or list form | `SELECT a IS NULL (- b)` | 105 | 0 | `after_target` does not know which form ended the target; after a name or a type a `(` starts a call or a modifier list (M2e) |
+//! | `slot` | `ALL` in a BETWEEN lower bound | `SELECT a BETWEEN b < ALL (c) AND d` | 4 | 0 | the reported item `SELECT - ALL`: b_expr has no subquery_Op, and `ALL` at an expression start is Unsupported |
+//!
+//! No case stops at a subquery, a row, `IS JSON`, a function call or
+//! `ARRAY`: the form table writes none of them.
+//!
 //! # What the oracle showed (pg_query 6.1.1)
 //!
 //! Confirmed with `cargo run -p pg-parser-oracle -- dump-ast "<sql>"`:
@@ -187,6 +207,154 @@
 //! rejected by both.
 
 use pg_parser_oracle::{classify, Outcome};
+
+/// One reason a case may still be Unsupported. See the module doc.
+struct Reason {
+    family: Family,
+    /// The context of pg-parser's `Error::Unsupported` feature text (the
+    /// part before ` starting with`).
+    context: &'static str,
+    /// The token it stopped at, in upper case: any of these.
+    tokens: &'static [&'static str],
+    /// Whether the oracle accepts the case.
+    oracle_ok: bool,
+    /// The module doc's row, for the printed table.
+    label: &'static str,
+}
+
+const AFTER_TARGET: &str = "token after a target";
+
+/// Every reason a case of this test may be Unsupported (M2d-10). A case
+/// that matches no row fails the test.
+const REASONS: &[Reason] = &[
+    Reason {
+        family: Family::Keywords,
+        context: AFTER_TARGET,
+        tokens: &["FROM", "WHERE", "HAVING", "INTO", "LIMIT", "OFFSET"],
+        oracle_ok: true,
+        label: "a SELECT clause (M3)",
+    },
+    Reason {
+        family: Family::Keywords,
+        context: AFTER_TARGET,
+        tokens: &[
+            "GROUP",
+            "ORDER",
+            "WINDOW",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+        ],
+        oracle_ok: false,
+        label: "a SELECT clause keyword, then a name (M3)",
+    },
+    Reason {
+        family: Family::Keywords,
+        context: AFTER_TARGET,
+        tokens: &["OPERATOR"],
+        oracle_ok: false,
+        label: "OPERATOR with no ( after a target",
+    },
+    Reason {
+        family: Family::Keywords,
+        context: "an operator keyword after an operator",
+        tokens: &["OPERATOR"],
+        oracle_ok: false,
+        label: "OPERATOR after a nonassociative form",
+    },
+    Reason {
+        family: Family::Pairs,
+        context: AFTER_TARGET,
+        tokens: &["("],
+        oracle_ok: false,
+        label: "( after a postfix or list form",
+    },
+    Reason {
+        family: Family::Slots,
+        context: "expression",
+        tokens: &["ALL"],
+        oracle_ok: false,
+        label: "ALL in a BETWEEN lower bound",
+    },
+];
+
+/// The row of [`REASONS`] that explains an Unsupported case, if one does.
+fn reason_of(family: Family, oracle_ok: bool, feature: &str) -> Option<usize> {
+    let (context, rest) = feature.split_once(" starting with '")?;
+    let (token, _) = rest.split_once('\'')?;
+    let token = token.to_ascii_uppercase();
+    REASONS.iter().position(|r| {
+        r.family == family
+            && r.context == context
+            && r.oracle_ok == oracle_ok
+            && r.tokens.contains(&token.as_str())
+    })
+}
+
+/// The Unsupported cases of one family, per row of [`REASONS`], and the
+/// ones no row explains.
+struct Reasons {
+    counts: Vec<usize>,
+    unexplained: Vec<String>,
+}
+
+impl Reasons {
+    fn new() -> Self {
+        Reasons {
+            counts: vec![0; REASONS.len()],
+            unexplained: Vec::new(),
+        }
+    }
+
+    /// Count one case if pg-parser returned Unsupported for it.
+    fn record(
+        &mut self,
+        family: Family,
+        sql: &str,
+        oracle_ok: bool,
+        pure: &pg_parser::Result<pg_parser::protobuf::ParseResult>,
+    ) {
+        let Err(pg_parser::Error::Unsupported { feature, .. }) = pure else {
+            return;
+        };
+        match reason_of(family, oracle_ok, feature) {
+            Some(i) => self.counts[i] += 1,
+            None => self.unexplained.push(format!(
+                "{family:?} {sql:?} (oracle accepts: {oracle_ok}): {feature}"
+            )),
+        }
+    }
+
+    /// Print the family's rows; fail on a case no row explains.
+    fn check(&self, family: Family) {
+        println!();
+        println!("{family:?}: Unsupported cases by reason");
+        for (r, n) in REASONS.iter().zip(&self.counts) {
+            if r.family == family {
+                println!("  {n:>5}  {} (oracle accepts: {})", r.label, r.oracle_ok);
+                if *n == 0 {
+                    println!(
+                        "NOTICE no case is Unsupported for {:?}: remove the row",
+                        r.label
+                    );
+                }
+            }
+        }
+        assert!(
+            self.unexplained.is_empty(),
+            "{} Unsupported cases match no row of REASONS; add a row and the module doc's table:\n{}",
+            self.unexplained.len(),
+            self.unexplained
+                .iter()
+                .take(40)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
 
 const BASELINE: &str = include_str!("../../../corpus/operator-pairs-baseline.txt");
 const BASELINE_PATH: &str = "corpus/operator-pairs-baseline.txt";
@@ -949,13 +1117,15 @@ fn gate(
     }
 }
 
-fn run_sweep() -> Tally {
+fn run_sweep() -> (Tally, Reasons) {
     let mut tally = Tally::new();
+    let mut reasons = Reasons::new();
     let mut run = |op1: usize, op2: Option<usize>, sql: String| {
         let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
         let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
         let outcome = classify(&sql, &oracle, &pure);
         tally.record(op1, op2, &sql, oracle.is_ok(), &outcome);
+        reasons.record(Family::Pairs, &sql, oracle.is_ok(), &pure);
     };
     for (i1, op1) in FORMS.iter().enumerate() {
         for variant in VARIANTS {
@@ -967,12 +1137,13 @@ fn run_sweep() -> Tally {
             }
         }
     }
-    tally
+    (tally, reasons)
 }
 
-fn run_keyword_sweep() -> KwTally {
+fn run_keyword_sweep() -> (KwTally, Reasons) {
     let keywords = kwlist_keywords();
     let mut tally = KwTally::new();
+    let mut reasons = Reasons::new();
     for (i, op) in FORMS.iter().enumerate() {
         for (name, category) in &keywords {
             let c = CATEGORIES
@@ -987,15 +1158,17 @@ fn run_keyword_sweep() -> KwTally {
                     let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
                     let outcome = classify(&sql, &oracle, &pure);
                     tally.record(i, c, spelling, variant, &sql, oracle.is_ok(), &outcome);
+                    reasons.record(Family::Keywords, &sql, oracle.is_ok(), &pure);
                 }
             }
         }
     }
-    tally
+    (tally, reasons)
 }
 
-fn run_slot_sweep() -> SlotTally {
+fn run_slot_sweep() -> (SlotTally, Reasons) {
     let mut tally = SlotTally::new();
+    let mut reasons = Reasons::new();
     for (i1, op1) in FORMS.iter().enumerate() {
         if !Family::Slots.covers(op1) {
             continue;
@@ -1007,10 +1180,11 @@ fn run_slot_sweep() -> SlotTally {
                 let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
                 let outcome = classify(&sql, &oracle, &pure);
                 tally.record(i1, i2, variant, &sql, oracle.is_ok(), &outcome);
+                reasons.record(Family::Slots, &sql, oracle.is_ok(), &pure);
             }
         }
     }
-    tally
+    (tally, reasons)
 }
 
 fn print_slot_tables(tally: &SlotTally) {
@@ -1257,7 +1431,7 @@ fn single_forms_compose_as_documented() {
 #[test]
 fn every_operator_pair() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
-    let tally = std::thread::scope(|s| {
+    let (tally, reasons) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn_scoped(s, run_sweep)
@@ -1296,6 +1470,7 @@ fn every_operator_pair() {
         }
         Err(failures) => panic!("operator-pair gate failed:\n{}", failures.join("\n")),
     }
+    reasons.check(Family::Pairs);
 }
 
 /// The keyword cases compose as the module doc says.
@@ -1361,7 +1536,7 @@ fn keyword_cases_compose_as_documented() {
 fn every_keyword_after_every_form() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
     let started = std::time::Instant::now();
-    let tally = std::thread::scope(|s| {
+    let (tally, reasons) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn_scoped(s, run_keyword_sweep)
@@ -1396,6 +1571,7 @@ fn every_keyword_after_every_form() {
         }
         Err(failures) => panic!("keyword-after-form gate failed:\n{}", failures.join("\n")),
     }
+    reasons.check(Family::Keywords);
 }
 
 /// The slot cases compose as the module doc says.
@@ -1497,7 +1673,7 @@ fn slot_cases_compose_as_documented() {
 #[test]
 fn every_form_inside_every_ternary_slot() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
-    let tally = std::thread::scope(|s| {
+    let (tally, reasons) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn_scoped(s, run_slot_sweep)
@@ -1537,6 +1713,7 @@ fn every_form_inside_every_ternary_slot() {
         }
         Err(failures) => panic!("ternary-slot gate failed:\n{}", failures.join("\n")),
     }
+    reasons.check(Family::Slots);
 }
 
 /// The first form a family covers.
@@ -1769,4 +1946,53 @@ fn gate_fails_on_every_failure_bucket() {
         gate(Family::Keywords, &kw.by_form, &kw.failures, &generous).is_ok(),
         "keyword both-reject passes"
     );
+}
+
+/// A reason row matches by family, context, token (any case) and the
+/// oracle's verdict, and a case no row explains fails the check.
+#[test]
+fn reasons_match_exactly_and_fail_when_unexplained() {
+    let after = |token: &str| {
+        format!("{AFTER_TARGET} starting with '{token}' (not in the seed grammar yet)")
+    };
+    let from = REASONS
+        .iter()
+        .position(|r| r.tokens.contains(&"FROM"))
+        .unwrap_or_else(|| panic!("no FROM row"));
+    assert_eq!(
+        reason_of(Family::Keywords, true, &after("from")),
+        Some(from)
+    );
+    assert_eq!(
+        reason_of(Family::Keywords, true, &after("FROM")),
+        Some(from)
+    );
+    // The wrong verdict, family, token or context matches no row.
+    assert_eq!(reason_of(Family::Keywords, false, &after("from")), None);
+    assert_eq!(reason_of(Family::Pairs, true, &after("from")), None);
+    assert_eq!(reason_of(Family::Keywords, true, &after("select")), None);
+    assert_eq!(
+        reason_of(
+            Family::Pairs,
+            false,
+            "function call starting with '(' (not in the seed grammar yet)"
+        ),
+        None
+    );
+    let unsupported: pg_parser::Result<pg_parser::protobuf::ParseResult> =
+        Err(pg_parser::Error::Unsupported {
+            feature: "a subquery after IN or ANY starting with '(' (not in the seed grammar yet)"
+                .to_owned(),
+            offset: 0,
+        });
+    let mut reasons = Reasons::new();
+    reasons.record(Family::Pairs, "SELECT a IN (SELECT 1)", true, &unsupported);
+    assert_eq!(reasons.unexplained.len(), 1);
+    let failed = std::panic::catch_unwind(|| reasons.check(Family::Pairs));
+    assert!(failed.is_err(), "an unexplained case fails the check");
+    // A case that is not Unsupported is not counted.
+    let mut reasons = Reasons::new();
+    let ok = pg_parser::parse("SELECT 1").map(|r| r.protobuf);
+    reasons.record(Family::Pairs, "SELECT 1", true, &ok);
+    assert!(reasons.unexplained.is_empty() && reasons.counts.iter().all(|&n| n == 0));
 }
