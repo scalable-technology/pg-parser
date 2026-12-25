@@ -710,7 +710,7 @@ fn gate_fails_on_every_failure_bucket() {
     let accepted = pg_parser::parse("SELECT 1").map(|r| r.protobuf);
     let open = classify(sql, &rejected, &accepted);
     assert!(matches!(open, Outcome::FailOpen(_)), "{open:?}");
-    let generous = [usize::MAX / 2; 16];
+    let generous = [usize::MAX / 2; 24];
     for family in FAMILIES {
         for outcome in [
             differs.clone(),

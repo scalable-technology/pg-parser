@@ -238,7 +238,6 @@
 //! | Stops at | Example | Oracle accepts | Why |
 //! | --- | --- | --- | --- |
 //! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN coalesce(k) AND b`, `SELECT a IN (between(k), b)` | both | a call (M2e); after a keyword that is no function name the oracle rejects, which needs the call grammar to prove |
-//! | a SQL value function | `SELECT current_date + a` | both | M2e |
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
@@ -249,6 +248,9 @@
 //! M2e-2 built function calls (parser/func.rs): the row "a call's `(`"
 //! (`SELECT abort(k) + a`) had no case left and was removed, and the
 //! family's Unsupported cases fell from 293786 to 60926.
+//! M2e-5 built the SQL value functions (parser/special.rs): the rows "a SQL
+//! value function (M2e)" (`SELECT current_date + a`) and "a SQL value
+//! function, then a call" had no case left and were removed.
 //!
 //! No case of the first four families stops at a subquery, a row, `IS
 //! JSON`, a function call or `ARRAY`: the form table writes none of them.
@@ -391,20 +393,6 @@ const REASONS: &[Reason] = &[
     Reason {
         family: Family::Operands,
         context: "expression",
-        tokens: VALUE_FUNCTIONS,
-        oracle_ok: true,
-        label: "a SQL value function (M2e)",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "expression",
-        tokens: VALUE_FUNCTIONS,
-        oracle_ok: false,
-        label: "a SQL value function, then a call",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "expression",
         tokens: &[
             "ALL", "DISTINCT", "FROM", "HAVING", "LIMIT", "OFFSET", "WHERE",
         ],
@@ -480,23 +468,6 @@ const REASONS: &[Reason] = &[
 /// subquery after IN or ANY.
 const SUBQUERY_OPS: &[&str] = &[
     "IN", "NOT", "=", "<", "<>", ">=", "LIKE", "ILIKE", "OPERATOR",
-];
-
-/// The SQL value functions of gram.y's `func_expr_common_subexpr` that
-/// are reserved keywords: `SELECT current_date + a`.
-const VALUE_FUNCTIONS: &[&str] = &[
-    "CURRENT_CATALOG",
-    "CURRENT_DATE",
-    "CURRENT_ROLE",
-    "CURRENT_SCHEMA",
-    "CURRENT_TIME",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_USER",
-    "LOCALTIME",
-    "LOCALTIMESTAMP",
-    "SESSION_USER",
-    "SYSTEM_USER",
-    "USER",
 ];
 
 /// The reserved keywords that start no operand here but another construct
