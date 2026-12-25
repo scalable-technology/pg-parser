@@ -238,7 +238,7 @@
 //!
 //! | Stops at | Example | Oracle accepts | Why |
 //! | --- | --- | --- | --- |
-//! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN coalesce(k) AND b`, `SELECT a IN (between(k), b)` | both | a call (M2e); after a keyword that is no function name the oracle rejects, which needs the call grammar to prove |
+//! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN null(k) AND b`, `SELECT a IN (between(k), b)` | oracle rejects | after a keyword that is no function name; proving the syntax error needs the call grammar to know every keyword (every call the oracle accepts parses since M2e-11) |
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
@@ -367,22 +367,8 @@ const REASONS: &[Reason] = &[
         family: Family::Operands,
         context: AFTER_TARGET,
         tokens: &["("],
-        oracle_ok: true,
-        label: "( after a whole target, a call (M2e)",
-    },
-    Reason {
-        family: Family::Operands,
-        context: AFTER_TARGET,
-        tokens: &["("],
         oracle_ok: false,
         label: "( after a whole target, no function name",
-    },
-    Reason {
-        family: Family::Operands,
-        context: AFTER_OPERAND,
-        tokens: &["("],
-        oracle_ok: true,
-        label: "( in a lower bound, a call (M2e)",
     },
     Reason {
         family: Family::Operands,
@@ -420,13 +406,6 @@ const REASONS: &[Reason] = &[
         tokens: &["AND", "OR", "BETWEEN", "LIKE", "ILIKE"],
         oracle_ok: false,
         label: "a label keyword before a clause keyword, then a name",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "token inside parentheses",
-        tokens: &["("],
-        oracle_ok: true,
-        label: "( in a list element, a call (M2e)",
     },
     Reason {
         family: Family::Operands,
