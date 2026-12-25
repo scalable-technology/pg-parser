@@ -725,11 +725,7 @@ mod tests {
                 unsupported("subquery", "with", 8),
             ),
             ("SELECT (values (1))", unsupported("subquery", "values", 8)),
-            // xml.rs
-            (
-                "SELECT xmlconcat(a)",
-                unsupported("token after a target", "(", 16),
-            ),
+            // xml.rs: built (M2e-9); its rows are in parser/xml.rs's tests.
             // json.rs
             (
                 "SELECT json_object()",
