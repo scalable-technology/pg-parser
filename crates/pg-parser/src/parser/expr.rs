@@ -3,7 +3,7 @@
 
 use super::indirection::is_star;
 use super::names::{is_col_id, is_type_func_name_keyword};
-use super::{is_keyword, offset_i32, sconst_value, Parser};
+use super::{internal, is_keyword, offset_i32, sconst_value, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -102,9 +102,11 @@ pub(super) fn ends_expression(token: &Token) -> bool {
 // are: a target after `SELECT` or after `,`; after `(`; a subscript's bound
 // after `[` or `:`; `CAST(`; a type modifier after `(` or `,`; and a typed
 // literal's (or a function call's) argument after `(`, `,`, `=>` or `:=`.
-// A rule here holds in all of them. (A later slice that reads an operand
-// after an operator must read `ANY`, `SOME` and `ALL` before it calls
-// `parse_expr`: `a = ANY (...)` is `sub_type`, not an `a_expr`.)
+// A rule here holds in all of them, and after a prefix or binary operator
+// (M2d-1), where gram.y also expects an `a_expr`: the one exception,
+// `ANY`, `SOME` or `ALL` after a binary operator (`a + ANY (...)` is
+// `subquery_Op sub_type`), is read in parser/operators.rs before
+// `parse_operand` is called.
 
 /// Reserved keywords that start nothing in any context `parse_atom` is
 /// called in: none is in FIRST(`a_expr`), none starts a clause after
@@ -192,6 +194,9 @@ fn starts_no_expression(token: Option<&Token>) -> bool {
 }
 
 impl Parser<'_> {
+    /// An operand of [`Parser::parse_expr`] (parser/operators.rs): what
+    /// binds tighter than every operator built so far.
+    ///
     /// (constant | name | `$n` | '(' expr ')'), then the indirection list
     /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
     /// `:: Typename` ([`Parser::parse_typecasts`] reads both); or
@@ -200,14 +205,14 @@ impl Parser<'_> {
     /// `:: Typename` ([`Parser::parse_typed_literal`]). Parentheses make no
     /// `Node`. Sets [`Parser::height`].
     ///
-    /// The recursion (this, [`Parser::parse_paren_expr`],
+    /// The recursion ([`Parser::parse_expr`], this, [`Parser::parse_paren_expr`],
     /// [`Parser::parse_cast_expr`], [`Parser::parse_typed_literal`] and the
     /// type modifiers of a cast or a typed literal) passes
     /// only a `Box`: a `Node` is 584 bytes, and a
     /// debug frame holding a few of them costs kilobytes of stack per level.
     /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
     /// returned, in frames that are never part of it.
-    pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
+    pub(super) fn parse_operand(&mut self) -> Result<Box<Node>> {
         let operand = match self.peek() {
             // The inner parse_expr sets the height.
             Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
@@ -309,8 +314,11 @@ impl Parser<'_> {
                 token: PgToken::NullsLa | PgToken::WithoutLa | PgToken::FormatLa | PgToken::As,
                 ..
             } => return Err(self.syntax(Some(token))),
+            // parser/operators.rs reads every prefix `qual_Op` before the
+            // operand, so `OPERATOR '('` never gets here; if it did, it is
+            // never a column named `operator`.
             _ if self.at_qual_op() => {
-                return Err(self.unsupported(token, "a qualified operator OPERATOR(...)"));
+                return Err(internal(token.span.start, "qual_Op at an operand"));
             }
             _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {
                 fields: vec![Node {
@@ -329,17 +337,20 @@ impl Parser<'_> {
         Ok(Box::new(Node { node: Some(node) }))
     }
 
-    /// Whether `OPERATOR '('` is at the cursor, at the start of an
-    /// expression: gram.y's `qual_Op: OPERATOR '(' any_operator ')'` (a
-    /// prefix operator, `OPERATOR(pg_catalog.-) 1`), not built yet (M2d).
+    /// Whether `OPERATOR '('` is at the cursor: gram.y's
+    /// `qual_Op: OPERATOR '(' any_operator ')'`, which parser/operators.rs
+    /// reads (M2d-3), prefix at the start of an expression
+    /// (`OPERATOR(pg_catalog.-) 1`) and binary after an operand
+    /// (`a OPERATOR(pg_catalog.+) b`).
     ///
     /// It is never a `func_name` there, though OPERATOR is an unreserved
     /// keyword (so a `type_function_name`): after `OPERATOR` with `(` next,
     /// the parser could reduce it to a name or shift the `(` into qual_Op,
     /// and gram.y declares `%left Op OPERATOR` below `%left '(' ')'`, so
     /// the `(` binds tighter and is shifted. The oracle rejects
-    /// `SELECT operator(a) 'x'` and `SELECT operator(1) $1`, and makes
-    /// `SELECT operator(t.*) $1` an A_Expr. Every expression pg-parser reads
+    /// `SELECT operator(a) 'x'` at the `)` and `SELECT operator(1) $1` at
+    /// the `1`, and makes `SELECT operator(t.*) $1` an A_Expr (the prefix
+    /// operator `t.*` over `$1`). Every expression pg-parser reads
     /// is an `a_expr`, where qual_Op may start one, so this holds at each
     /// expression start. Elsewhere `OPERATOR '('` is a name: a type
     /// (`1::operator(54)`, no qual_Op after `::`) or a part of one

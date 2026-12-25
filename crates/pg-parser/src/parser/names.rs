@@ -39,6 +39,36 @@ impl Parser<'_> {
         name.then_some(end)
     }
 
+    /// gram.y's `any_name: ColId | ColId attrs` at the cursor, whose token
+    /// the caller found to be a ColId ([`is_col_id`]), with `attrs: '.'
+    /// attr_name | attrs '.' attr_name` (`attr_name` is a `ColLabel`, any
+    /// keyword: [`is_col_label`]). Each name's value is
+    /// [`Parser::name_value`]'s; the cursor ends past the last one.
+    ///
+    /// Every `.` is the name's: a `.` cannot follow an `any_name` in any
+    /// rule that has one, so after a `.` a token that is no `ColLabel` is
+    /// the oracle's syntax error at it (`SELECT a COLLATE c.` at the end,
+    /// `c.*` at `*`, `c.nulls first` at `nulls`, which is `NULLS_LA`).
+    /// `attrs` is left recursive, so this is a loop, and the name list
+    /// adds no tree height.
+    pub(super) fn parse_any_name(&mut self) -> Result<Vec<String>> {
+        let Some(first) = self.peek().filter(|t| is_col_id(&t.kind)) else {
+            return Err(internal(
+                self.peek().map_or(self.sql.len(), |t| t.span.start),
+                "any_name at a token that is no ColId",
+            ));
+        };
+        let mut names = vec![self.take_name(first)?];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+            self.bump();
+            match self.peek() {
+                Some(attr) if is_col_label(&attr.kind) => names.push(self.take_name(attr)?),
+                attr => return Err(self.syntax(attr)),
+            }
+        }
+        Ok(names)
+    }
+
     /// The name of the name token `token` at the cursor ([`Parser::name_value`]),
     /// and move past it.
     pub(super) fn take_name(&mut self, token: &Token) -> Result<String> {

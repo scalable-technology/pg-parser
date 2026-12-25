@@ -1,0 +1,2 @@
+-- M2d-9: AT takes TIME ZONE or LOCAL.
+SELECT a AT ZONE b

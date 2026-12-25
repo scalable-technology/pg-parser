@@ -1,0 +1,2 @@
+-- M2d-6: SIMILAR takes TO.
+SELECT a SIMILAR b

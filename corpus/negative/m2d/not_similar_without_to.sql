@@ -1,0 +1,2 @@
+-- M2d-6: NOT SIMILAR takes TO.
+SELECT a NOT SIMILAR b
