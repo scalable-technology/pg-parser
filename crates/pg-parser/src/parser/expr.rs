@@ -805,9 +805,10 @@ mod tests {
                 unsupported("token after a target", "(", 20),
             ),
             // func.rs
-            ("SELECT f(1)", unsupported("function call", "(", 8)),
-            ("SELECT f()", unsupported("function call", "(", 8)),
-            ("SELECT a.f(*)", unsupported("function call", "(", 10)),
+            // M2e-2 built plain calls; a named argument is M2e-3's.
+            ("SELECT f(a => 1)", unsupported("function call", "(", 8)),
+            ("SELECT f(b := 1)", unsupported("function call", "(", 8)),
+            ("SELECT a.f(b => 1)", unsupported("function call", "(", 10)),
             // sort.rs
             (
                 "SELECT f(a ORDER BY b)",
