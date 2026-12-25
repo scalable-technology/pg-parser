@@ -69,6 +69,7 @@ crates/pg-parser/src/
 │   ├── names.rs           # [M2] name values, ColId, ColLabel, AttrName, qualified_name, any_name
 │   ├── indirection.rs     # [M2c] columnref / PARAM / '(' a_expr ')' indirection (`.name`, `.*`, `[i]`, `[a:b]`)
 │   ├── typename.rs        # [M2c] TypeName (GenericType, Numeric, Bit, Character, datetime, INTERVAL, JSON, SETOF, array bounds), the postfix `::` cast and `CAST(expr AS type)`
+│   ├── operators.rs       # [M2d] gram.y's precedence table as data; the explicit-stack a_expr operator loop, doNegate, the operator height bound
 │   ├── expr.rs            # [M2] Pratt expression parser (a_expr, b_expr, c_expr, func_expr, JSON exprs)
 │   ├── select.rs          # [M3] SELECT / VALUES / TABLE / set ops / WITH [RECURSIVE] / FROM / JOIN / LATERAL / GROUPING SETS / WINDOW / ORDER / LIMIT / FETCH / FOR UPDATE
 │   ├── dml.rs             # [M3] INSERT / ON CONFLICT / OVERRIDING / UPDATE / DELETE / MERGE / RETURNING

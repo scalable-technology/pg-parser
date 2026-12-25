@@ -2,12 +2,12 @@
 # (62 op2 forms, plus the form alone, x 2 variants = 126 cases per line). A ratchet:
 # a count above its line fails the test; a count below it passes with a notice.
 # Lower the line (and total) in the slice that makes the cases parse.
-plus unsupported=126
-minus unsupported=126
-mul unsupported=126
-div unsupported=126
-mod unsupported=126
-pow unsupported=126
+plus unsupported=106
+minus unsupported=106
+mul unsupported=106
+div unsupported=106
+mod unsupported=106
+pow unsupported=106
 lt unsupported=126
 gt unsupported=126
 eq unsupported=126
@@ -52,9 +52,9 @@ is-nfc-normalized unsupported=126
 is-not-nfkd-normalized unsupported=126
 collate unsupported=126
 at-local unsupported=126
-cast unsupported=116
-neg unsupported=126
-pos unsupported=126
+cast unsupported=102
+neg unsupported=106
+pos unsupported=106
 not unsupported=126
 prefix-tilde unsupported=126
 operator-minus unsupported=126
@@ -64,4 +64,4 @@ eq-any unsupported=126
 lt-all unsupported=126
 like-any unsupported=126
 eq-some unsupported=126
-total unsupported=7802
+total unsupported=7628

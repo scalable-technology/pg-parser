@@ -102,9 +102,11 @@ pub(super) fn ends_expression(token: &Token) -> bool {
 // are: a target after `SELECT` or after `,`; after `(`; a subscript's bound
 // after `[` or `:`; `CAST(`; a type modifier after `(` or `,`; and a typed
 // literal's (or a function call's) argument after `(`, `,`, `=>` or `:=`.
-// A rule here holds in all of them. (A later slice that reads an operand
-// after an operator must read `ANY`, `SOME` and `ALL` before it calls
-// `parse_expr`: `a = ANY (...)` is `sub_type`, not an `a_expr`.)
+// A rule here holds in all of them, and after a prefix or binary operator
+// (M2d-1), where gram.y also expects an `a_expr`: the one exception,
+// `ANY`, `SOME` or `ALL` after a binary operator (`a + ANY (...)` is
+// `subquery_Op sub_type`), is read in parser/operators.rs before
+// `parse_operand` is called.
 
 /// Reserved keywords that start nothing in any context `parse_atom` is
 /// called in: none is in FIRST(`a_expr`), none starts a clause after
@@ -192,6 +194,9 @@ fn starts_no_expression(token: Option<&Token>) -> bool {
 }
 
 impl Parser<'_> {
+    /// An operand of [`Parser::parse_expr`] (parser/operators.rs): what
+    /// binds tighter than every operator built so far.
+    ///
     /// (constant | name | `$n` | '(' expr ')'), then the indirection list
     /// of a name, a `$n` or a `)` (parser/indirection.rs) and any number of
     /// `:: Typename` ([`Parser::parse_typecasts`] reads both); or
@@ -200,14 +205,14 @@ impl Parser<'_> {
     /// `:: Typename` ([`Parser::parse_typed_literal`]). Parentheses make no
     /// `Node`. Sets [`Parser::height`].
     ///
-    /// The recursion (this, [`Parser::parse_paren_expr`],
+    /// The recursion ([`Parser::parse_expr`], this, [`Parser::parse_paren_expr`],
     /// [`Parser::parse_cast_expr`], [`Parser::parse_typed_literal`] and the
     /// type modifiers of a cast or a typed literal) passes
     /// only a `Box`: a `Node` is 584 bytes, and a
     /// debug frame holding a few of them costs kilobytes of stack per level.
     /// The `Node` is built in [`Parser::parse_atom`] or after the recursion
     /// returned, in frames that are never part of it.
-    pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
+    pub(super) fn parse_operand(&mut self) -> Result<Box<Node>> {
         let operand = match self.peek() {
             // The inner parse_expr sets the height.
             Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
