@@ -18,9 +18,8 @@
 //! line 16971).
 //!
 //! Lane: M2e-10 (the constructors and aggregates, built here), M2e-11
-//! (`JSON_QUERY`, `JSON_EXISTS`, `JSON_VALUE`: read as before M2e-0,
-//! [`Parser::parse_unbuilt_c_expr`]) and M2e-12 (`IS JSON`, still
-//! Unsupported in parser/operators.rs's `read_is_form`). parser/expr.rs
+//! (`JSON_QUERY`, `JSON_EXISTS`, `JSON_VALUE`, built here) and M2e-12
+//! (`IS JSON`, still Unsupported in parser/operators.rs's `read_is_form`). parser/expr.rs
 //! routes each keyword here only before `(` ([`Parser::parse_c_expr`]):
 //! alone each is a column (`SELECT json_object`, `json_object.a`).
 //!
@@ -56,6 +55,27 @@
 //!   `OVER` is M3: Unsupported once the token after it can start a window
 //!   ([`Parser::over_error`]), never Ok.
 //!
+//! **Built (M2e-11):** `JSON_QUERY`, `JSON_EXISTS` and `JSON_VALUE`
+//! `(json_value_expr, a_expr [PASSING v AS ColLabel, ...] ...)`: a
+//! `JsonFuncExpr` (op `JSON_QUERY_OP`, `JSON_EXISTS_OP`, `JSON_VALUE_OP`),
+//! its context item a `JsonValueExpr`, its path the `a_expr`, each
+//! PASSING argument a `JsonArgument` (`AS` and a `ColLabel` required: any
+//! keyword, no string, no `_LA` token). Then, each once and in this order
+//! ([`Parser::json_func_clauses`]): RETURNING (JSON_QUERY and JSON_VALUE);
+//! `WITHOUT [ARRAY] WRAPPER` or `WITH [CONDITIONAL | UNCONDITIONAL]
+//! [ARRAY] WRAPPER` and `KEEP | OMIT QUOTES [ON SCALAR STRING]`
+//! (JSON_QUERY); `json_behavior ON EMPTY` (not JSON_EXISTS) and
+//! `json_behavior ON ERROR`, a `JsonBehavior` at its first token
+//! (`DEFAULT a_expr`, `ERROR`, `NULL`, `TRUE`, `FALSE`, `UNKNOWN`, `EMPTY
+//! [ARRAY | OBJECT]`; `EMPTY` alone is `EMPTY ARRAY`). gram.y's actions
+//! raise no error for these: the raw parse accepts `WITH WRAPPER OMIT
+//! QUOTES`, `EMPTY ON ERROR` in JSON_VALUE, `DEFAULT 1 ON ERROR` in
+//! JSON_EXISTS and `DEFAULT DEFAULT` (parse analysis rejects some). The
+//! wrapper and the quotes are `UNSPEC` unless given, `column_name` is
+//! empty. A clause the function does not take, one out of order or a
+//! second time, a second `ON EMPTY` or one after `ON ERROR` is the
+//! oracle's syntax error at its first token that cannot be there.
+//!
 //! Each `v` is a `json_value_expr`: an `a_expr` then `FORMAT JSON
 //! [ENCODING name]` (a `JsonFormat` at the `FORMAT`, `JS_FORMAT_JSON`) or
 //! nothing (`JS_FORMAT_DEFAULT`, `JS_ENC_DEFAULT`, location -1). `RETURNING
@@ -83,7 +103,12 @@
 //! expression; the RETURNING type's modifiers count as a cast's do; a
 //! `SortBy` is one over its expression; the query's `SelectStmt` is two
 //! over its tallest target (parser/sublink.rs). `JsonFormat`, `JsonOutput`
-//! and `JsonAggConstructor` are no Nodes and add nothing. Past `max_depth`
+//! and `JsonAggConstructor` are no Nodes and add nothing. A `JsonFuncExpr`
+//! is one higher than its context item's expression, its path, its
+//! `DEFAULT` expressions and its RETURNING type's modifiers, and two
+//! higher than a PASSING value (a `JsonArgument` Node is one over it; its
+//! `JsonValueExpr`, the `JsonBehavior`s and the `JsonOutput` are no
+//! Nodes). Past `max_depth`
 //! the form is RecursionLimit at its keyword. Every expression is one
 //! [`Parser::parse_expr`] (the query one [`Parser::read_targets`]) from the
 //! loop of [`Parser::parse_json_expr`], whose state is on the heap
@@ -102,20 +127,25 @@
 //! (1820 B, two levels each: 910 B a level). `json_array(SELECT ...)` costs
 //! 1040 B a level (252 levels), over the 1000 a level that `max_depth`
 //! levels allow (decision D-c), so its `(` opens two levels: 128 levels at
-//! most, RecursionLimit at the `(` of the next.
+//! most, RecursionLimit at the `(` of the next. M2e-11 (same probe):
+//! JSON_VALUE nested in the context item, in a PASSING value and in
+//! `DEFAULT ... ON ERROR`, 303 levels each (865 B a level, one level
+//! each: D-c does not apply; in PASSING the height bound allows 128).
 
 use super::expr::{ends_expression, starts_no_expression};
-use super::names::{is_col_id, is_type_function_name};
+use super::names::{is_col_id, is_col_label, is_type_function_name};
 use super::sort::SortList;
 use super::sublink::{bare_select, starts_select, AFTER_INNER_SELECT};
 use super::{internal, is_keyword, offset_i32, select_stmt, Parser, Targets};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, CoercionForm, FuncCall, JsonAggConstructor, JsonArrayAgg, JsonArrayConstructor,
-    JsonArrayQueryConstructor, JsonEncoding, JsonFormat, JsonFormatType, JsonKeyValue,
-    JsonObjectAgg, JsonObjectConstructor, JsonOutput, JsonParseExpr, JsonReturning, JsonScalarExpr,
-    JsonSerializeExpr, JsonValueExpr, Node, String as PgString, Token as PgToken, TypeName,
+    node, CoercionForm, FuncCall, JsonAggConstructor, JsonArgument, JsonArrayAgg,
+    JsonArrayConstructor, JsonArrayQueryConstructor, JsonBehavior, JsonBehaviorType, JsonEncoding,
+    JsonExprOp, JsonFormat, JsonFormatType, JsonFuncExpr, JsonKeyValue, JsonObjectAgg,
+    JsonObjectConstructor, JsonOutput, JsonParseExpr, JsonQuotes, JsonReturning, JsonScalarExpr,
+    JsonSerializeExpr, JsonValueExpr, JsonWrapper, Node, String as PgString, Token as PgToken,
+    TypeName,
 };
 
 /// The form being read, by its keyword.
@@ -135,6 +165,12 @@ enum Form {
     Scalar,
     /// `JSON_SERIALIZE`.
     Serialize,
+    /// `JSON_QUERY`.
+    Query,
+    /// `JSON_EXISTS`.
+    Exists,
+    /// `JSON_VALUE`.
+    Value,
 }
 
 impl Form {
@@ -147,12 +183,20 @@ impl Form {
             PgToken::Json => Form::Parse,
             PgToken::JsonScalar => Form::Scalar,
             PgToken::JsonSerialize => Form::Serialize,
+            PgToken::JsonQuery => Form::Query,
+            PgToken::JsonExists => Form::Exists,
+            PgToken::JsonValue => Form::Value,
             _ => return None,
         })
     }
 
     fn is_aggregate(self) -> bool {
         matches!(self, Form::ObjectAgg | Form::ArrayAgg)
+    }
+
+    /// JSON_QUERY, JSON_EXISTS or JSON_VALUE: a `JsonFuncExpr`.
+    fn is_function(self) -> bool {
+        matches!(self, Form::Query | Form::Exists | Form::Value)
     }
 }
 
@@ -178,6 +222,15 @@ enum Stage {
     Typmod,
     /// FILTER's expression.
     Filter,
+    /// The context item's expression (a `json_value_expr`) of JSON_QUERY,
+    /// JSON_EXISTS or JSON_VALUE.
+    Context,
+    /// Their path specification, an `a_expr`.
+    Path,
+    /// The expression of a PASSING argument (a `json_value_expr`).
+    Passing,
+    /// The `a_expr` of a `DEFAULT a_expr` behavior.
+    Behavior,
     /// The query's target list was read: `FORMAT JSON`, RETURNING or `)`.
     Query,
     /// The clauses after the list, up to the form's `)`.
@@ -206,6 +259,17 @@ const NULL_CLAUSE: u8 = 0;
 const UNIQUE_CLAUSE: u8 = 1;
 const RETURNING_CLAUSE: u8 = 2;
 const CLOSE: u8 = 3;
+
+/// The clause [`Parser::json_func_clauses`] may read next in JSON_QUERY,
+/// JSON_EXISTS and JSON_VALUE, in gram.y's order: each follows the ones
+/// before it, once, where the function takes it.
+const PASSING_CLAUSE: u8 = 0;
+const FUNC_RETURNING_CLAUSE: u8 = 1;
+const WRAPPER_CLAUSE: u8 = 2;
+const QUOTES_CLAUSE: u8 = 3;
+const ON_EMPTY_CLAUSE: u8 = 4;
+const ON_ERROR_CLAUSE: u8 = 5;
+const FUNC_CLOSE: u8 = 6;
 
 /// The form [`Parser::parse_json_expr`] reads. On the heap: the frame that
 /// holds it is on the recursion.
@@ -262,6 +326,24 @@ struct Json {
     query_format: Option<JsonFormat>,
     /// The query's `(` opened a second nesting level.
     query_level: bool,
+    /// JSON_QUERY's, JSON_EXISTS's or JSON_VALUE's path specification (its
+    /// context item is [`Json::value`], its PASSING arguments
+    /// [`Json::items`]).
+    path: Option<Box<Node>>,
+    /// The clause they may read next ([`PASSING_CLAUSE`] ...).
+    func_clause: u8,
+    /// The path was read right before the cursor, and no clause after it:
+    /// the token at the cursor may go on with the path in grammar not
+    /// built ([`Parser::json_func_error`]).
+    after_path: bool,
+    /// `json_wrapper_behavior` and `json_quotes_clause_opt`.
+    wrapper: JsonWrapper,
+    quotes: JsonQuotes,
+    /// The location of the `DEFAULT` whose expression is being parsed.
+    behavior_at: i32,
+    /// The `json_behavior ON EMPTY` and `json_behavior ON ERROR` clauses.
+    on_empty: Option<Box<JsonBehavior>>,
+    on_error: Option<Box<JsonBehavior>>,
     /// [`Parser::subquery`] and [`Parser::json_query`] outside the query.
     outer: (Option<usize>, Option<usize>),
     /// The error that ended the form, if any.
@@ -297,6 +379,39 @@ fn is_clause_keyword(token: &Token) -> bool {
     CLAUSE_KEYWORDS.iter().any(|&id| is_keyword(token, id))
 }
 
+/// The keywords of JSON_QUERY's, JSON_EXISTS's and JSON_VALUE's clauses
+/// (and of the other SQL/JSON forms' that [`CLAUSE_KEYWORDS`] does not
+/// name). None goes on with an `a_expr`: right after each of their
+/// expressions (`json_value(a <kw>`, `json_value(a, '$' <kw>`,
+/// `json_exists(a, '$' <kw>`, `... PASSING b <kw>`, `... DEFAULT b <kw>`)
+/// the oracle rejects each at the keyword where the form does not take it
+/// there (pg_query 6.1.1).
+const FUNC_KEYWORDS: [PgToken; 23] = [
+    PgToken::Passing,
+    PgToken::Returning,
+    PgToken::With,
+    PgToken::Without,
+    PgToken::Keep,
+    PgToken::Omit,
+    PgToken::Default,
+    PgToken::ErrorP,
+    PgToken::TrueP,
+    PgToken::FalseP,
+    PgToken::Unknown,
+    PgToken::EmptyP,
+    PgToken::As,
+    PgToken::Wrapper,
+    PgToken::Quotes,
+    PgToken::Array,
+    PgToken::ObjectP,
+    PgToken::Conditional,
+    PgToken::Unconditional,
+    PgToken::Scalar,
+    PgToken::StringP,
+    PgToken::Unique,
+    PgToken::Keys,
+];
+
 /// `makeJsonFormat(JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1)`.
 fn default_format() -> JsonFormat {
     JsonFormat {
@@ -321,20 +436,10 @@ impl Parser<'_> {
     /// `JSON`, `JSON_SCALAR`, `JSON_SERIALIZE`, `JSON_QUERY`, `JSON_EXISTS`
     /// or `JSON_VALUE`, before `(`; then zero or more `:: Typename`.
     ///
-    /// `JSON_QUERY`, `JSON_EXISTS` and `JSON_VALUE` are not built yet
-    /// (M2e-11): read as before M2e-0 ([`Parser::parse_unbuilt_c_expr`]).
-    ///
     /// **Stack.** One level is this frame and one [`Parser::parse_expr`]
     /// (or [`Parser::read_targets`]); see the module docs.
     #[inline(never)]
     pub(super) fn parse_json_expr(&mut self) -> Result<Box<Node>> {
-        if self.peek().is_some_and(|t| {
-            is_keyword(t, PgToken::JsonQuery)
-                || is_keyword(t, PgToken::JsonExists)
-                || is_keyword(t, PgToken::JsonValue)
-        }) {
-            return self.parse_unbuilt_c_expr();
-        }
         let mut json = self.open_json();
         loop {
             match self.json_step(&mut json) {
@@ -385,6 +490,14 @@ impl Parser<'_> {
             query: None,
             query_format: None,
             query_level: false,
+            path: None,
+            func_clause: PASSING_CLAUSE,
+            after_path: false,
+            wrapper: JsonWrapper::JswUnspec,
+            quotes: JsonQuotes::JsQuotesUnspec,
+            behavior_at: -1,
+            on_empty: None,
+            on_error: None,
             outer: (None, None),
             error: None,
         })
@@ -457,6 +570,7 @@ impl Parser<'_> {
                     json.clause = RETURNING_CLAUSE;
                     None
                 }
+                Stage::Clauses if json.form.is_function() => self.json_func_clauses(json)?,
                 Stage::Clauses => self.json_clauses(json)?,
                 Stage::After => Some(self.json_after(json)?),
                 Stage::Done => Some(Next::Done),
@@ -529,6 +643,7 @@ impl Parser<'_> {
             }
             Form::ObjectAgg => self.next_item(json, Stage::Key),
             Form::Scalar => self.next_item(json, Stage::Scalar),
+            Form::Query | Form::Exists | Form::Value => self.next_item(json, Stage::Context),
         }
     }
 
@@ -653,7 +768,306 @@ impl Parser<'_> {
                     t => Err(self.after_filter(t)),
                 }
             }
+            Stage::Context => self.json_context(json, node, height),
+            Stage::Path => {
+                json.tallest = json.tallest.max(height);
+                json.path = Some(node);
+                json.stage = Stage::Clauses;
+                json.func_clause = PASSING_CLAUSE;
+                json.after_path = true;
+                Ok(None)
+            }
+            Stage::Passing => self.json_passing_argument(json, node, height),
+            Stage::Behavior => {
+                json.tallest = json.tallest.max(height);
+                let location = json.behavior_at;
+                self.finish_behavior(
+                    json,
+                    JsonBehaviorType::JsonBehaviorDefault,
+                    Some(node),
+                    location,
+                    true,
+                )?;
+                Ok(None)
+            }
             _ => Err(internal(self.sql.len(), "a SQL/JSON form took an item")),
+        }
+    }
+
+    /// The context item `node` of JSON_QUERY, JSON_EXISTS or JSON_VALUE
+    /// (`json_value_expr ','`): its `FORMAT JSON` if any, the `,`, and the
+    /// path next.
+    fn json_context(
+        &mut self,
+        json: &mut Json,
+        node: Box<Node>,
+        height: usize,
+    ) -> Result<Option<Next>> {
+        let (format, formatted) = self.optional_json_format()?;
+        json.tallest = json.tallest.max(height);
+        json.value = Some(value_expr(node, format));
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::Comma => {
+                self.bump();
+                self.next_item(json, Stage::Path)
+            }
+            t if formatted => Err(self.syntax(t)),
+            t => Err(self.json_func_error(t)),
+        }
+    }
+
+    /// `json_format_clause_opt` at the cursor: the `FORMAT JSON` read, or
+    /// the default; and whether one was read.
+    fn optional_json_format(&mut self) -> Result<(JsonFormat, bool)> {
+        if self
+            .peek()
+            .is_some_and(|t| is_keyword(t, PgToken::FormatLa))
+        {
+            Ok((self.read_json_format()?, true))
+        } else {
+            Ok((default_format(), false))
+        }
+    }
+
+    /// The value `node` of a PASSING argument (`json_argument:
+    /// json_value_expr AS ColLabel`): its `FORMAT JSON` if any, `AS` and
+    /// the name, a `JsonArgument` one higher than the value; then `,` and
+    /// the next argument, or the clauses after PASSING.
+    fn json_passing_argument(
+        &mut self,
+        json: &mut Json,
+        node: Box<Node>,
+        height: usize,
+    ) -> Result<Option<Next>> {
+        let (format, formatted) = self.optional_json_format()?;
+        match self.peek() {
+            Some(t) if is_keyword(t, PgToken::As) => self.bump(),
+            t if formatted => return Err(self.syntax(t)),
+            t => return Err(self.json_func_error(t)),
+        }
+        let name = match self.peek() {
+            Some(t) if is_col_label(&t.kind) => self.take_name(t)?,
+            t => return Err(self.syntax(t)),
+        };
+        json.tallest = json.tallest.max(height + 1);
+        json.items.push(Node {
+            node: Some(node::Node::JsonArgument(Box::new(JsonArgument {
+                val: Some(value_expr(node, format)),
+                name,
+            }))),
+        });
+        if self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            return self.next_item(json, Stage::Passing);
+        }
+        json.stage = Stage::Clauses;
+        json.func_clause = FUNC_RETURNING_CLAUSE;
+        Ok(None)
+    }
+
+    /// The clauses after the path of JSON_QUERY, JSON_EXISTS and
+    /// JSON_VALUE, each once and in gram.y's order, where the function
+    /// takes it: `PASSING json_arguments` (all three), RETURNING (not
+    /// JSON_EXISTS), `json_wrapper_behavior` and `json_quotes_clause_opt`
+    /// (JSON_QUERY), `json_behavior ON EMPTY` (not JSON_EXISTS) and
+    /// `json_behavior ON ERROR`; then the form's `)`. Anything else is the
+    /// oracle's syntax error at it ([`Parser::json_func_error`] right
+    /// after the path).
+    fn json_func_clauses(&mut self, json: &mut Json) -> Result<Option<Next>> {
+        let form = json.form;
+        let token = self.peek();
+        let at = |id: PgToken| token.is_some_and(|t| is_keyword(t, id));
+        let clause = json.func_clause;
+        let after_path = std::mem::take(&mut json.after_path);
+        if clause == PASSING_CLAUSE && at(PgToken::Passing) {
+            self.bump();
+            json.func_clause = FUNC_RETURNING_CLAUSE;
+            return self.next_item(json, Stage::Passing);
+        }
+        if clause <= FUNC_RETURNING_CLAUSE && form != Form::Exists && at(PgToken::Returning) {
+            json.func_clause = WRAPPER_CLAUSE;
+            return self.read_returning(json);
+        }
+        if clause <= WRAPPER_CLAUSE
+            && form == Form::Query
+            && (at(PgToken::With) || at(PgToken::Without))
+        {
+            json.wrapper = self.read_wrapper()?;
+            json.func_clause = QUOTES_CLAUSE;
+            return Ok(None);
+        }
+        if clause <= QUOTES_CLAUSE
+            && form == Form::Query
+            && (at(PgToken::Keep) || at(PgToken::Omit))
+        {
+            json.quotes = if at(PgToken::Keep) {
+                JsonQuotes::JsQuotesKeep
+            } else {
+                JsonQuotes::JsQuotesOmit
+            };
+            self.read_quotes()?;
+            json.func_clause = ON_EMPTY_CLAUSE;
+            return Ok(None);
+        }
+        if clause <= ON_ERROR_CLAUSE {
+            if let Some(t) = token {
+                if is_keyword(t, PgToken::Default) {
+                    json.behavior_at = offset_i32(t.span.start)?;
+                    self.bump();
+                    return self.next_item(json, Stage::Behavior);
+                }
+                if let Some(btype) = self.read_behavior_type()? {
+                    let location = offset_i32(t.span.start)?;
+                    self.finish_behavior(json, btype, None, location, false)?;
+                    return Ok(None);
+                }
+            }
+        }
+        match token {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.json_close(json)?;
+                Ok(None)
+            }
+            t if after_path => Err(self.json_func_error(t)),
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `json_wrapper_behavior` at the cursor (`WITH` or `WITHOUT`):
+    /// `WITHOUT [ARRAY] WRAPPER` or `WITH [CONDITIONAL | UNCONDITIONAL]
+    /// [ARRAY] WRAPPER` (`ARRAY` is a noise word).
+    fn read_wrapper(&mut self) -> Result<JsonWrapper> {
+        let with = self.peek().is_some_and(|t| is_keyword(t, PgToken::With));
+        self.bump();
+        let mut wrapper = if with {
+            JsonWrapper::JswUnconditional
+        } else {
+            JsonWrapper::JswNone
+        };
+        if with {
+            match self.peek() {
+                Some(t) if is_keyword(t, PgToken::Conditional) => {
+                    wrapper = JsonWrapper::JswConditional;
+                    self.bump();
+                }
+                Some(t) if is_keyword(t, PgToken::Unconditional) => self.bump(),
+                _ => {}
+            }
+        }
+        if self.peek().is_some_and(|t| is_keyword(t, PgToken::Array)) {
+            self.bump();
+        }
+        self.expect_json_keyword(PgToken::Wrapper)?;
+        Ok(wrapper)
+    }
+
+    /// `json_quotes_clause_opt` at the cursor (`KEEP` or `OMIT`): `QUOTES
+    /// [ON SCALAR STRING]` after it.
+    fn read_quotes(&mut self) -> Result<()> {
+        self.bump();
+        self.expect_json_keyword(PgToken::Quotes)?;
+        if self.peek().is_some_and(|t| is_keyword(t, PgToken::On)) {
+            self.bump();
+            self.expect_json_keyword(PgToken::Scalar)?;
+            self.expect_json_keyword(PgToken::StringP)?;
+        }
+        Ok(())
+    }
+
+    /// `json_behavior_type` at the cursor, read: `ERROR`, `NULL`, `TRUE`,
+    /// `FALSE`, `UNKNOWN`, `EMPTY ARRAY`, `EMPTY OBJECT`, or `EMPTY` alone
+    /// (`JSON_BEHAVIOR_EMPTY_ARRAY`, "for Oracle compatibility"). `None`
+    /// at any other token, the cursor where it was.
+    fn read_behavior_type(&mut self) -> Result<Option<JsonBehaviorType>> {
+        let Some(t) = self.peek() else {
+            return Ok(None);
+        };
+        let btype = match &t.kind {
+            TokenKind::Keyword { token: id, .. } => match id {
+                PgToken::ErrorP => JsonBehaviorType::JsonBehaviorError,
+                PgToken::NullP => JsonBehaviorType::JsonBehaviorNull,
+                PgToken::TrueP => JsonBehaviorType::JsonBehaviorTrue,
+                PgToken::FalseP => JsonBehaviorType::JsonBehaviorFalse,
+                PgToken::Unknown => JsonBehaviorType::JsonBehaviorUnknown,
+                PgToken::EmptyP => JsonBehaviorType::JsonBehaviorEmptyArray,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        self.bump();
+        if btype == JsonBehaviorType::JsonBehaviorEmptyArray {
+            match self.peek() {
+                Some(t) if is_keyword(t, PgToken::Array) => self.bump(),
+                Some(t) if is_keyword(t, PgToken::ObjectP) => {
+                    self.bump();
+                    return Ok(Some(JsonBehaviorType::JsonBehaviorEmptyObject));
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(btype))
+    }
+
+    /// The behavior `btype` (its `DEFAULT` expression `expr`) at
+    /// `location`, read: `ON EMPTY` where the form takes it and no
+    /// behavior came before, else `ON ERROR`; the clause it is, kept.
+    /// `after_expr`: the cursor is right after the `DEFAULT` expression,
+    /// where a token other than `ON` may go on with it in grammar not
+    /// built ([`Parser::json_func_error`]).
+    fn finish_behavior(
+        &mut self,
+        json: &mut Json,
+        btype: JsonBehaviorType,
+        expr: Option<Box<Node>>,
+        location: i32,
+        after_expr: bool,
+    ) -> Result<()> {
+        match self.peek() {
+            Some(t) if is_keyword(t, PgToken::On) => self.bump(),
+            t if after_expr => return Err(self.json_func_error(t)),
+            t => return Err(self.syntax(t)),
+        }
+        let behavior = Some(Box::new(JsonBehavior {
+            btype: btype.into(),
+            expr,
+            coerce: false,
+            location,
+        }));
+        match self.peek() {
+            Some(t)
+                if is_keyword(t, PgToken::EmptyP)
+                    && json.form != Form::Exists
+                    && json.func_clause <= ON_EMPTY_CLAUSE =>
+            {
+                self.bump();
+                json.on_empty = behavior;
+                json.func_clause = ON_ERROR_CLAUSE;
+            }
+            Some(t) if is_keyword(t, PgToken::ErrorP) => {
+                self.bump();
+                json.on_error = behavior;
+                json.func_clause = FUNC_CLOSE;
+            }
+            t => return Err(self.syntax(t)),
+        }
+        json.stage = Stage::Clauses;
+        Ok(())
+    }
+
+    /// The error for `token` right after an expression of JSON_QUERY,
+    /// JSON_EXISTS or JSON_VALUE (the context item, the path, a PASSING
+    /// value, a `DEFAULT` expression), where it is none of the tokens the
+    /// form takes: [`Parser::json_error`]'s, and the oracle's syntax error
+    /// at each keyword of their clauses ([`FUNC_KEYWORDS`]), which no
+    /// `a_expr` goes on with (`json_value(a, '$' WITH WRAPPER)`,
+    /// `json_value(a PASSING b AS x, '$')`, `json_query(a, '$' DEFAULT b
+    /// KEEP QUOTES)`, each at the keyword).
+    #[cold]
+    #[inline(never)]
+    fn json_func_error(&self, token: Option<&Token>) -> Error {
+        match token {
+            Some(t) if FUNC_KEYWORDS.iter().any(|&id| is_keyword(t, id)) => self.syntax(Some(t)),
+            t => self.json_error(t),
         }
     }
 
@@ -761,7 +1175,12 @@ impl Parser<'_> {
                     return Ok(Some(Next::Expr));
                 }
             }
-            Form::Scalar => return Err(internal(self.sql.len(), "JSON_SCALAR took a JSON value")),
+            Form::Scalar | Form::Query | Form::Exists | Form::Value => {
+                return Err(internal(
+                    self.sql.len(),
+                    "a SQL/JSON form took a JSON value",
+                ))
+            }
         }
         json.stage = Stage::Clauses;
         Ok(None)
@@ -1161,6 +1580,34 @@ fn json_node(json: &mut Json, location: i32) -> Result<Box<Node>> {
             output,
             location,
         })),
+        Form::Query | Form::Exists | Form::Value => {
+            node::Node::JsonFuncExpr(Box::new(JsonFuncExpr {
+                op: match json.form {
+                    Form::Query => JsonExprOp::JsonQueryOp,
+                    Form::Exists => JsonExprOp::JsonExistsOp,
+                    _ => JsonExprOp::JsonValueOp,
+                }
+                .into(),
+                column_name: String::new(),
+                context_item: Some(
+                    json.value
+                        .take()
+                        .ok_or_else(|| lost("a JSON function lost its context item"))?,
+                ),
+                pathspec: Some(
+                    json.path
+                        .take()
+                        .ok_or_else(|| lost("a JSON function lost its path"))?,
+                ),
+                passing: exprs,
+                output,
+                on_empty: json.on_empty.take(),
+                on_error: json.on_error.take(),
+                wrapper: json.wrapper.into(),
+                quotes: json.quotes.into(),
+                location,
+            }))
+        }
     };
     Ok(Box::new(Node { node: Some(node) }))
 }
@@ -1262,6 +1709,36 @@ mod tests {
             t.location,
             format
         )
+    }
+
+    /// ` on <label> <type>@at [<expr>]` for a JSON_QUERY, JSON_EXISTS or
+    /// JSON_VALUE behavior, or nothing.
+    fn behavior(label: &str, b: &Option<Box<crate::protobuf::JsonBehavior>>) -> String {
+        let Some(b) = b else {
+            return String::new();
+        };
+        let types = [
+            "?",
+            "null",
+            "error",
+            "empty",
+            "true",
+            "false",
+            "unknown",
+            "empty-array",
+            "empty-object",
+            "default",
+        ];
+        let btype = usize::try_from(b.btype)
+            .ok()
+            .and_then(|t| types.get(t))
+            .unwrap_or(&"?");
+        let expr = b
+            .expr
+            .as_deref()
+            .map_or(String::new(), |e| format!(" {}", shape(e)));
+        let coerce = if b.coerce { " coerce" } else { "" };
+        format!(" on {label} {btype}@{}{expr}{coerce}", b.location)
     }
 
     /// A compact text of a SQL/JSON tree: each node, its fields as the
@@ -1370,6 +1847,46 @@ mod tests {
                     .collect();
                 format!("{}@{}({})", names.join("."), f.location, list(&f.args))
             }
+            Some(N::JsonFuncExpr(f)) => {
+                let op = ["?", "exists", "query", "value", "table"];
+                let wrapper = match f.wrapper {
+                    1 => "",
+                    2 => " without wrapper",
+                    3 => " conditional wrapper",
+                    4 => " unconditional wrapper",
+                    _ => " ?wrapper",
+                };
+                let quotes = match f.quotes {
+                    1 => "",
+                    2 => " keep quotes",
+                    3 => " omit quotes",
+                    _ => " ?quotes",
+                };
+                let passing = if f.passing.is_empty() {
+                    String::new()
+                } else {
+                    format!(" passing {}", list(&f.passing))
+                };
+                format!(
+                    "{}@{}({}, {}{passing}{}{wrapper}{quotes}{}{}){}",
+                    usize::try_from(f.op)
+                        .ok()
+                        .and_then(|o| op.get(o))
+                        .unwrap_or(&"?"),
+                    f.location,
+                    value(&f.context_item),
+                    opt(&f.pathspec),
+                    output(&f.output),
+                    behavior("empty", &f.on_empty),
+                    behavior("error", &f.on_error),
+                    if f.column_name.is_empty() {
+                        ""
+                    } else {
+                        " ?column"
+                    }
+                )
+            }
+            Some(N::JsonArgument(a)) => format!("{} as {}", value(&a.val), a.name),
             Some(N::NamedArgExpr(a)) => format!("{}@{} => {}", a.name, a.location, opt(&a.arg)),
             Some(N::SelectStmt(s)) => format!("select({})", list(&s.target_list)),
             Some(N::ResTarget(t)) => opt(&t.val),
@@ -1468,6 +1985,186 @@ mod tests {
             ("SELECT json_arrayagg(a)", "arrayagg@7(a@21 - absent)"),
         ] {
             assert_eq!(shape(&target(sql)), want, "{sql}");
+        }
+    }
+
+    /// JSON_QUERY, JSON_EXISTS and JSON_VALUE as `dump-ast` prints them
+    /// (pg_query 6.1.1): a `JsonFuncExpr` at its keyword, its context item
+    /// a `JsonValueExpr`, each PASSING argument a `JsonArgument` with its
+    /// `ColLabel`, each behavior at its first token (`EMPTY` alone is
+    /// `EMPTY ARRAY`), the wrapper and the quotes `UNSPEC` unless given.
+    /// corpus/sql/m2e/json_functions.sql compares every field with the
+    /// oracle.
+    #[test]
+    fn json_function_trees_match_the_oracle_dump() {
+        for (sql, want) in [
+            ("SELECT json_value(a, '$')", "value@7(a@18 -, '$'@21)"),
+            (
+                "SELECT json_exists(a FORMAT JSON ENCODING utf8, b PASSING c AS x, d FORMAT JSON AS \"Y\" ERROR ON ERROR)",
+                "exists@7(a@19 json@21 utf8, b@48 passing c@58 - as x, d@66 json@68 as Y on error error@87)",
+            ),
+            (
+                "SELECT json_query(a, '$' RETURNING text FORMAT JSON WITH CONDITIONAL ARRAY WRAPPER KEEP QUOTES ON SCALAR STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+                "query@7(a@18 -, '$'@21 returning text()@35 json@40 conditional wrapper keep quotes on empty empty-array@112 on error empty-object@133)",
+            ),
+            (
+                "SELECT json_value(a, '$' PASSING b AS select RETURNING int DEFAULT 1 ON EMPTY DEFAULT c ON ERROR)",
+                "value@7(a@18 -, '$'@21 passing b@33 - as select returning pg_catalog.int4()@55 - on empty default@59 1@67 on error default@78 c@86)",
+            ),
+            (
+                "SELECT json_query(a, '$' WITHOUT WRAPPER OMIT QUOTES NULL ON EMPTY)",
+                "query@7(a@18 -, '$'@21 without wrapper omit quotes on empty null@53)",
+            ),
+            (
+                "SELECT json_query(a, '$' WITH WRAPPER TRUE ON ERROR)",
+                "query@7(a@18 -, '$'@21 unconditional wrapper on error true@38)",
+            ),
+            (
+                "SELECT json_value(a, '$' UNKNOWN ON EMPTY FALSE ON ERROR)",
+                "value@7(a@18 -, '$'@21 on empty unknown@25 on error false@42)",
+            ),
+            (
+                "SELECT json_query(a, '$' WITH UNCONDITIONAL WRAPPER EMPTY ON EMPTY)",
+                "query@7(a@18 -, '$'@21 unconditional wrapper on empty empty-array@52)",
+            ),
+            (
+                "SELECT json_exists(a, '$' NULL ON ERROR)",
+                "exists@7(a@19 -, '$'@22 on error null@26)",
+            ),
+        ] {
+            assert_eq!(shape(&target(sql)), want, "{sql}");
+        }
+    }
+
+    /// The oracle's rejections of JSON_QUERY, JSON_EXISTS and JSON_VALUE
+    /// (pg_query 6.1.1), each at the token after `^`: a clause another
+    /// function owns, a clause out of gram.y's order or twice, a second
+    /// `ON EMPTY`, `ON EMPTY` after `ON ERROR`, `DEFAULT` with no
+    /// expression, a PASSING argument without `AS` or with no `ColLabel`.
+    /// Each alone and as a BETWEEN lower bound (`b_expr`: the form is a
+    /// `c_expr`), at the same token.
+    #[test]
+    fn invalid_json_function_forms_are_the_oracle_errors() {
+        for (form, text) in [
+            ("json_exists(a, '$' ^RETURNING int)", "RETURNING"),
+            ("json_exists(a, '$' ^WITH WRAPPER)", "WITH"),
+            ("json_exists(a, '$' ^KEEP QUOTES)", "KEEP"),
+            ("json_exists(a, '$' NULL ON ^EMPTY)", "EMPTY"),
+            ("json_exists(a, '$' DEFAULT 1 ON ^EMPTY)", "EMPTY"),
+            (
+                "json_exists(a, '$' ERROR ON ^EMPTY ERROR ON ERROR)",
+                "EMPTY",
+            ),
+            ("json_exists(a, '$' DEFAULT ^ON ERROR)", "ON"),
+            (
+                "json_exists(a, '$' ERROR ON ERROR ^ERROR ON ERROR)",
+                "ERROR",
+            ),
+            ("json_value(a, '$' ^WITH WRAPPER)", "WITH"),
+            ("json_value(a, '$' ^OMIT QUOTES)", "OMIT"),
+            ("json_value(a, '$' NULL ON EMPTY NULL ON ^EMPTY)", "EMPTY"),
+            (
+                "json_value(a, '$' DEFAULT 1 ON EMPTY DEFAULT 2 ON ^EMPTY)",
+                "EMPTY",
+            ),
+            ("json_value(a, '$' ERROR ON ERROR ^NULL ON EMPTY)", "NULL"),
+            ("json_value(a, '$' NULL ON ERROR ^NULL ON ERROR)", "NULL"),
+            ("json_value(a, '$' DEFAULT ^ON ERROR)", "ON"),
+            ("json_value(a, '$' DEFAULT^)", ")"),
+            ("json_value(a, '$' PASSING b^)", ")"),
+            ("json_value(a, '$' PASSING b ^x)", "x"),
+            ("json_value(a, '$' PASSING b FORMAT JSON^)", ")"),
+            ("json_value(a, '$' PASSING b AS x,^)", ")"),
+            ("json_value(a, '$' PASSING^)", ")"),
+            ("json_value(a, '$' PASSING b AS ^'x')", "'x'"),
+            ("json_value(a, '$' PASSING b AS x ^FORMAT JSON)", "FORMAT"),
+            (
+                "json_value(a, '$' PASSING b AS x ^PASSING c AS y)",
+                "PASSING",
+            ),
+            ("json_value(a, '$' PASSING b AS ^format json)", "format"),
+            ("json_value(a, '$' PASSING b AS ^with time)", "with"),
+            ("json_value(a, '$' PASSING b AS ^nulls first)", "nulls"),
+            ("json_value(a, '$' PASSING b AS x ^AS y)", "AS"),
+            ("json_value(a, '$' ^AS x)", "AS"),
+            ("json_value(a, '$' ^FORMAT JSON)", "FORMAT"),
+            ("json_value(a^)", ")"),
+            ("json_value(^)", ")"),
+            ("json_value(a, ^)", ")"),
+            ("json_value(a '$'^)", ")"),
+            ("json_value(a, '$'^, b)", ","),
+            (
+                "json_value(a, '$' RETURNING int ^RETURNING int)",
+                "RETURNING",
+            ),
+            ("json_value(a, '$' RETURNING int^(1))", "("),
+            ("json_value(a, '$' RETURNING^)", ")"),
+            ("json_value(a, '$' ^ON ERROR)", "ON"),
+            ("json_value(a, '$' NULL ON^)", ")"),
+            ("json_value(a, '$' NULL^)", ")"),
+            ("json_value(a, '$' NULL ON ^NULL)", "NULL"),
+            ("json_value(a, '$' ^ABSENT ON NULL)", "ABSENT"),
+            ("json_value(a, '$' EMPTY ARRAY ^OBJECT ON ERROR)", "OBJECT"),
+            ("json_value(a, '$' TRUE ON EMPTY ERROR^)", ")"),
+            ("json_value(a, '$' ERROR ON ERROR ^x)", "x"),
+            ("json_value(a, '$' ^x)", "x"),
+            ("json_value(a, '$' TRUE ^x)", "x"),
+            ("json_value(a, '$' DEFAULT b ON ^x)", "x"),
+            ("json_value(a ^WRAPPER, '$')", "WRAPPER"),
+            ("json_value(a ^PASSING b AS x, '$')", "PASSING"),
+            ("json_value(a, '$' PASSING b ^UNKNOWN AS x)", "UNKNOWN"),
+            ("json_value(a, '$' DEFAULT b ^QUOTES ON ERROR)", "QUOTES"),
+            ("json_value(a, '$')^.x", "."),
+            ("json_value(a, '$')^[1]", "["),
+            ("json_value(a, '$')^(1)", "("),
+            ("json_query(a, '$' KEEP QUOTES ^WITH WRAPPER)", "WITH"),
+            (
+                "json_query(a, '$' WITH WRAPPER ^RETURNING text)",
+                "RETURNING",
+            ),
+            ("json_query(a, '$' ERROR ON ERROR ^WITH WRAPPER)", "WITH"),
+            ("json_query(a, '$' DEFAULT b ^WITH WRAPPER)", "WITH"),
+            ("json_query(a, '$' DEFAULT b ^KEEP QUOTES)", "KEEP"),
+            ("json_query(a, '$' KEEP QUOTES ON SCALAR^)", ")"),
+            ("json_query(a, '$' KEEP QUOTES ON^)", ")"),
+            ("json_query(a, '$' KEEP^)", ")"),
+            ("json_query(a, '$' OMIT QUOTES ON ^STRING)", "STRING"),
+            ("json_query(a, '$' WITH^)", ")"),
+            ("json_query(a, '$' WITH ARRAY^)", ")"),
+            ("json_query(a, '$' WITH CONDITIONAL^)", ")"),
+            (
+                "json_query(a, '$' WITH CONDITIONAL ^UNCONDITIONAL WRAPPER)",
+                "UNCONDITIONAL",
+            ),
+            (
+                "json_query(a, '$' WITHOUT ^CONDITIONAL WRAPPER)",
+                "CONDITIONAL",
+            ),
+            ("json_query(a, '$' WITHOUT^)", ")"),
+            ("json_query(a, '$' WITH WRAPPER ^WITH WRAPPER)", "WITH"),
+            ("json_query(a, '$' KEEP QUOTES ^KEEP QUOTES)", "KEEP"),
+            ("json_query(a, '$' EMPTY ARRAY ^ARRAY ON EMPTY)", "ARRAY"),
+            ("json_query(a, '$' RETURNING text WITH ^UNIQUE)", "UNIQUE"),
+            ("json_query(a, '$' DEFAULT 1^, 2 ON ERROR)", ","),
+        ] {
+            let at = form.find('^').expect("a ^ in the form");
+            let form = form.replacen('^', "", 1);
+            for (before, after) in [("SELECT ", ""), ("SELECT a BETWEEN ", " AND c")] {
+                let sql = format!("{before}{form}{after}");
+                assert_eq!(
+                    parse(&sql).map(|_| ()),
+                    Err(syntax(text, before.len() + at)),
+                    "{sql}"
+                );
+            }
+        }
+        for sql in [
+            "SELECT json_value(a, '$'",
+            "SELECT json_value(a, '$' PASSING b AS",
+            "SELECT json_query(a, '$' WITH CONDITIONAL",
+            "SELECT json_value(a, '$' DEFAULT 1 ON",
+        ] {
+            assert_eq!(parse(sql).map(|_| ()), Err(end(sql)), "{sql}");
         }
     }
 
@@ -1677,8 +2374,8 @@ mod tests {
     }
 
     /// What the oracle accepts that is M3 (a window, a FROM, a set
-    /// operation, a TABLE, VALUES or WITH query), or M2e-11 (JSON_QUERY,
-    /// JSON_EXISTS, JSON_VALUE, as before M2e-0): Unsupported, never Ok.
+    /// operation, a TABLE, VALUES or WITH query), or M2e-12 (`IS JSON`):
+    /// Unsupported, never Ok.
     #[test]
     fn unbuilt_json_forms_are_unsupported() {
         for (sql, offset) in [
@@ -1692,9 +2389,24 @@ mod tests {
             ("SELECT json_array(with x as (select 1) select 1)", 18),
             ("SELECT json_array((select 1) union select 2)", 29),
             ("SELECT json_array((select 1) order by 1)", 29),
-            ("SELECT json_query(a, '$')", 17),
-            ("SELECT json_exists(a, '$')", 18),
-            ("SELECT json_value(a, '$')", 17),
+            // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
+            // were here; M3's FROM and OVER and M2e-12's IS JSON in each of
+            // their expressions stay unbuilt.
+            ("SELECT json_value((select a from t), '$')", 28),
+            ("SELECT json_value(a, (select '$' from t))", 33),
+            (
+                "SELECT json_query(a, '$' PASSING (select 1 from t) AS x)",
+                43,
+            ),
+            (
+                "SELECT json_exists(a, '$' DEFAULT f(b) OVER () ON ERROR)",
+                39,
+            ),
+            (
+                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t) ON EMPTY)",
+                57,
+            ),
+            ("SELECT json_value(a IS JSON, '$')", 20),
             ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),
         ] {
             let result = parse(sql);
@@ -1803,7 +2515,7 @@ mod tests {
         mark: &'static str,
     }
 
-    pub(super) const SHAPES: [Shape; 11] = [
+    pub(super) const SHAPES: [Shape; 14] = [
         // JsonObjectConstructor over a JsonKeyValue Node.
         Shape {
             name: "object",
@@ -1911,6 +2623,36 @@ mod tests {
             doubled: false,
             mark: "(",
         },
+        // JSON_VALUE in the context item: its JsonValueExpr is no Node.
+        Shape {
+            name: "value-context",
+            open: "json_value(",
+            close: ", '$')",
+            height: 1,
+            parens: 1,
+            doubled: false,
+            mark: "(",
+        },
+        // JSON_VALUE in a PASSING argument: a JsonArgument Node over it.
+        Shape {
+            name: "value-passing",
+            open: "json_value(a, '$' PASSING ",
+            close: " AS x)",
+            height: 2,
+            parens: 1,
+            doubled: false,
+            mark: "(",
+        },
+        // JSON_VALUE in DEFAULT ... ON ERROR: its JsonBehavior is no Node.
+        Shape {
+            name: "value-default",
+            open: "json_value(a, '$' DEFAULT ",
+            close: " ON ERROR)",
+            height: 1,
+            parens: 1,
+            doubled: false,
+            mark: "(",
+        },
     ];
 
     pub(super) fn shape_named(name: &str) -> &'static Shape {
@@ -1996,13 +2738,25 @@ mod tests {
             }
         }
         // The children that count: the key, the RETURNING type's
-        // modifiers, the ORDER BY and the FILTER expression.
+        // modifiers, the ORDER BY and the FILTER expression; JSON_VALUE's,
+        // JSON_QUERY's and JSON_EXISTS's context item, path, PASSING
+        // argument (a JsonArgument Node over its value) and DEFAULT
+        // expressions.
         for (sql, max_depth) in [
             ("SELECT json_object(a + 1 : 1)", 2),
             ("SELECT json_object(RETURNING t(a + 1 + 1))", 2),
             ("SELECT json_arrayagg(a ORDER BY b)", 1),
             ("SELECT json_arrayagg(a) FILTER (WHERE b + 1)", 1),
             ("SELECT json_objectagg(k : a + 1)", 1),
+            ("SELECT json_value(a + 1, '$')", 1),
+            ("SELECT json_query(a, '$' || b)", 1),
+            ("SELECT json_exists(a, '$' PASSING b AS x)", 1),
+            ("SELECT json_value(a, '$' DEFAULT b + 1 ON EMPTY)", 1),
+            (
+                "SELECT json_query(a, '$' NULL ON EMPTY DEFAULT b + 1 ON ERROR)",
+                1,
+            ),
+            ("SELECT json_value(a, '$' RETURNING t(a + 1 + 1))", 2),
         ] {
             assert_eq!(
                 parse_with_options(sql, ParserOptions { max_depth }).map(|_| ()),
