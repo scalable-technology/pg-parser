@@ -1,7 +1,9 @@
 //! Type names (`gram.y`'s `Typename`), the postfix cast
 //! `a_expr TYPECAST Typename`, `CAST(a_expr AS Typename)` and the typed
 //! literals of `AexprConst` (`text 'x'`, `INTERVAL '1' DAY`, `N'x'`,
-//! `a.b(1) $1`: [`Parser::parse_typed_literal`]).
+//! `a.b(1) $1`: [`Parser::parse_typed_literal`]). The typed-literal reader
+//! also reads a function call's name and arguments, and hands the call to
+//! parser/func.rs (M2e-2).
 //!
 //! Built here (vendored `third_party/postgresql/gram.y`, REL_17_4; the
 //! libpg_query patches do not touch these rules):
@@ -41,6 +43,7 @@
 //! the oracle rejects `SELECT 1::nulls first` and `SELECT 1::a.with time`.
 
 use super::expr::{class, ends_expression, Class};
+use super::func::Call;
 use super::indirection::{is_star, Indirection};
 use super::names::{is_col_label, is_type_function_name};
 use super::{internal, is_keyword, offset_i32, Parser};
@@ -206,8 +209,15 @@ struct OpenCast {
 struct Literal {
     /// The token index of a `func_name`'s `(`. Its `func_arg_list` is also a
     /// function call's (`func_application`), so with no string or `$n`
-    /// after the `)` it is a function call, not built yet (M2e).
+    /// after the `)` it is a function call (parser/func.rs).
     call: Option<usize>,
+    /// `()`, `(*)` or `(ALL ...)` after the `func_name`: only
+    /// `func_application` has them, so it is a call, and a string or `$n`
+    /// after the `)` is a syntax error at it (the oracle: `SELECT a() 'x'`,
+    /// `SELECT count(*) 'x'`, `SELECT f(ALL a) 'x'`).
+    only_call: bool,
+    /// `func_name '(' '*' ')'`: the call's `agg_star`.
+    star: bool,
     /// The byte offset of the first named argument (`param_name => a_expr`
     /// or `param_name := a_expr`), which gram.y's action rejects once the
     /// string is read: "type modifier cannot have parameter name".
@@ -464,13 +474,15 @@ impl Parser<'_> {
     ///
     /// **Typed literal or function call.** A `func_name '('` is a typed
     /// literal only if a string or `$n` follows its `)`; otherwise the same
-    /// tokens are `func_application` (a function call, M2e). Both read the
-    /// same `func_arg_list`, so the arguments are read once, as type
-    /// modifiers, and the token after the `)` decides; with no string or
-    /// `$n` there it is Unsupported at the `(`. What only a function call
-    /// takes is Unsupported where it is: `()`, `*`, `ALL`, `DISTINCT`,
-    /// `VARIADIC`, `ORDER BY`. A named argument is kept and rejected once
-    /// the string is read, as gram.y's action does.
+    /// tokens are `func_application`, a function call (parser/func.rs,
+    /// [`Parser::finish_call`]). Both read the same `func_arg_list`, so the
+    /// arguments are read once, each a whole `a_expr` ([`Parser::parse_expr`],
+    /// as a type modifier is), and the token after the `)` decides. `()`,
+    /// `*` and `ALL` are only a call's, so a string or `$n` after them is a
+    /// syntax error ([`Literal::only_call`]). `DISTINCT`, `VARIADIC` and
+    /// `ORDER BY` are Unsupported where they are (M2e-3). A named argument
+    /// is kept: rejected once the string is read, as gram.y's action does,
+    /// or Unsupported at the `(` in a call (M2e-3).
     ///
     /// **Stack.** One level of type modifiers is this frame and one
     /// [`Parser::parse_expr`], with the loop of [`Parser::parse_cast_expr`];
@@ -560,15 +572,19 @@ impl Parser<'_> {
                 self.enter(open)?;
                 self.bump();
                 if literal.call.is_some() {
-                    // `name()` is only a function call: the oracle rejects
-                    // `SELECT a() 'x'`.
-                    // `func_name '(' '*' ')'` too, before `parse_atom`
-                    // rejects a `*` that starts an expression.
-                    if self
-                        .peek()
-                        .is_some_and(|t| t.kind == TokenKind::RParen || is_star(self.sql, t))
-                    {
-                        return Err(self.func_application(open));
+                    match self.peek() {
+                        // `func_name '(' ')'` and `func_name '(' '*' ')'`
+                        // (before `parse_atom` rejects a `*` that starts an
+                        // expression): no argument to read.
+                        Some(t) if t.kind == TokenKind::RParen || is_star(self.sql, t) => {
+                            return self.close_bare_call(casts, type_at, *type_name, literal);
+                        }
+                        // `func_name '(' ALL func_arg_list ...`.
+                        Some(t) if is_keyword(t, PgToken::All) => {
+                            self.bump();
+                            literal.only_call = true;
+                        }
+                        _ => {}
                     }
                     self.named_argument(&mut literal);
                 }
@@ -583,6 +599,33 @@ impl Parser<'_> {
             }
             _ => self.finish_literal(casts, type_at, *type_name, 0, literal),
         }
+    }
+
+    /// `func_name '(' ')'` or `func_name '(' '*' ')'`, after the `(` (the
+    /// cursor is at the `)` or the `*`): a call with no arguments. After the
+    /// `*` only the `)` may follow: the oracle rejects `SELECT f(*, 1)` at
+    /// the `,`, `SELECT count(* 1)` at the `1`, `SELECT count(*` at the
+    /// end.
+    fn close_bare_call(
+        &mut self,
+        casts: &mut Casts,
+        type_at: usize,
+        type_name: TypeName,
+        mut literal: Literal,
+    ) -> Result<()> {
+        literal.only_call = true;
+        if self.peek().is_some_and(|t| is_star(self.sql, t)) {
+            self.bump();
+            literal.star = true;
+        }
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                self.leave();
+            }
+            t => return Err(self.syntax(t)),
+        }
+        self.finish_literal(casts, type_at, type_name, 0, literal)
     }
 
     /// `ConstTypename` at `first`, the cursor (at `location`), up to its
@@ -636,9 +679,11 @@ impl Parser<'_> {
     /// Anything but a string or `$n` there is a syntax error at it (the
     /// oracle: `SELECT int 'x'` takes one, `SELECT char(3)`,
     /// `SELECT numeric(1) 1`, `SELECT interval(3) 1`), except after a
-    /// `func_name`'s `)`: that is a function call, Unsupported at its `(`.
-    /// gram.y rejects a named argument after the string is read, so a
-    /// syntax error before it wins (`SELECT a(b => 1 2) 'x'`).
+    /// `func_name`'s `)`: that is a function call ([`Parser::finish_call`]).
+    /// After a form only a call has (`()`, `*`, `ALL`), a string or `$n` is
+    /// a syntax error at it. gram.y rejects a named argument after the
+    /// string is read, so a syntax error before it wins
+    /// (`SELECT a(b => 1 2) 'x'`).
     fn finish_literal(
         &mut self,
         casts: &mut Casts,
@@ -650,13 +695,13 @@ impl Parser<'_> {
         let value = match (self.peek(), literal.call) {
             (Some(t), _) if is_literal_value(t) => t,
             (_, Some(open)) => {
-                return Err(match self.tokens.get(open) {
-                    Some(open) => self.func_application(open),
-                    None => self.cast_internal(),
-                })
+                return self.finish_call(casts, type_at, type_name, typmods_height, literal, open)
             }
             (t, None) => return Err(self.syntax(t)),
         };
+        if literal.only_call {
+            return Err(self.syntax(Some(value)));
+        }
         if let Some(offset) = literal.named {
             return Err(Error::Syntax {
                 message: "type modifier cannot have parameter name".into(),
@@ -683,6 +728,41 @@ impl Parser<'_> {
             }
         }
         casts.arg = Some(type_cast(arg, type_name, -1));
+        casts.height = height;
+        Ok(())
+    }
+
+    /// The `func_name` (first token `type_at`) and the arguments read as the
+    /// type modifiers of `type_name` (`typmods_height` high), its `(` at
+    /// token `open`, with no string or `$n` after the `)`: gram.y's
+    /// `func_application`, which parser/func.rs builds. A call is one node
+    /// higher than its tallest argument, and RecursionLimit at its first
+    /// token past `max_depth`, as a typed literal is.
+    fn finish_call(
+        &mut self,
+        casts: &mut Casts,
+        type_at: usize,
+        type_name: TypeName,
+        typmods_height: usize,
+        literal: Literal,
+        open: usize,
+    ) -> Result<()> {
+        let Some(first) = self.tokens.get(type_at) else {
+            return Err(self.cast_internal());
+        };
+        let height = typmods_height + 1;
+        if height > self.max_depth {
+            return Err(self.recursion_limit(first));
+        }
+        let call = Call {
+            funcname: type_name.names,
+            args: type_name.typmods,
+            agg_star: literal.star,
+            location: type_name.location,
+            open,
+            named: literal.named.is_some(),
+        };
+        casts.arg = Some(self.func_application(call)?);
         casts.height = height;
         Ok(())
     }
@@ -1942,22 +2022,22 @@ pub(super) mod tests {
     }
 
     /// A `func_name` and its arguments with no string or `$n` after the `)`
-    /// is a function call (M2e), Unsupported at the `(`, and so is what only
-    /// a function call takes.
+    /// is a function call (parser/func.rs). What M2e-3 and M3 build in or
+    /// after one is Unsupported: a named argument (at the `(`), `DISTINCT`,
+    /// `VARIADIC`, `ORDER BY`, `OVER`; also inside a typed literal's
+    /// arguments.
     #[test]
     fn function_calls_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a(1)", 8),
-            ("SELECT a.b(1, b 'x')", 10),
             ("SELECT a(b => 1)", 8),
-            ("SELECT a(1) + 1", 8),
-            ("SELECT a()", 8),
-            ("SELECT a() 'x'", 8),
-            ("SELECT a(*)", 8),
+            ("SELECT a.b(1, c => b 'x')", 10),
+            ("SELECT a(b := 1) + 1", 8),
+            ("SELECT a(1) OVER ()", 12),
             ("SELECT a(DISTINCT 1) 'x'", 9),
+            ("SELECT a(VARIADIC b)", 9),
             ("SELECT a(1 ORDER BY 1) 'x'", 11),
-            ("SELECT a(a(1)) 'x'", 10),
-            ("SELECT left(1)", 11),
+            ("SELECT a(a(b => 1)) 'x'", 10),
+            ("SELECT left(a => 1)", 11),
         ] {
             let result = parse(sql);
             assert!(
@@ -2231,7 +2311,10 @@ pub(super) mod tests {
     /// - `literal_cast_exprs`: `CAST(a(CAST(a(1) 'x' AS t)) 'x' AS t)`, two
     ///   levels and two nodes per repeat;
     /// - `literal_casts`: `a(a(1) 'x'::b) 'x'::b`, one level and two nodes
-    ///   per `(`.
+    ///   per `(`;
+    /// - `calls`: `f(f(1))`, function calls (M2e-2) nested in their first
+    ///   argument, one level and one node per `(`;
+    /// - `call_args`: `f(1, f(1, 1))`, the same in a later argument.
     fn deep_sql(case: &str) -> String {
         let fields: Vec<&str> = case.split(' ').collect();
         let [shape, levels, casts] = fields.as_slice() else {
@@ -2273,6 +2356,9 @@ pub(super) mod tests {
             "literal_typmods" => nest("1::t(a(", ") 'x')", levels / 2),
             "literal_cast_exprs" => nest("CAST(a(", ") 'x' AS t)", levels / 2),
             "literal_casts" => nest("a(", ") 'x'::b", levels),
+            // M2e-2: function calls nested in their arguments.
+            "calls" => nest("f(", ")", levels),
+            "call_args" => nest("f(1, ", ")", levels),
             // M2c-12: the innermost expression is a keyword rule's syntax
             // error, raised at the deepest level of each recursion.
             "parens_case" => nest_around("(", "case 'x'", ")", levels),

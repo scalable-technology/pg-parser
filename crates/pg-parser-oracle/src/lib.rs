@@ -1507,7 +1507,8 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            check_parse_block("SELECT f('a'); -- c\nSELECT f('b');"),
+            // A named argument is not built yet (M2e-3).
+            check_parse_block("SELECT f(a => 'a'); -- c\nSELECT f(a => 'b');"),
             vec![Outcome::Unsupported, Outcome::Unsupported]
         );
         assert_eq!(

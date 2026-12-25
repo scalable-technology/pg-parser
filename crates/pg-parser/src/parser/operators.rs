@@ -4858,8 +4858,9 @@ mod tests {
             "SELECT a BETWEEN - least(1) AND c",
             "SELECT a BETWEEN exists (SELECT 1) AND c",
             "SELECT a BETWEEN substring() AND c",
-            "SELECT a BETWEEN b IS DISTINCT FROM f(1) AND c",
-            "SELECT a BETWEEN x.f(1) AND c",
+            // M2e-2 built plain calls; a named argument is M2e-3's.
+            "SELECT a BETWEEN b IS DISTINCT FROM f(a => 1) AND c",
+            "SELECT a BETWEEN x.f(a => 1) AND c",
         ] {
             let offset = sql.find('(').expect("a (");
             unsupported_at(sql, offset);
@@ -4916,7 +4917,7 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a BETWEEN b AND c = ANY (SELECT d)", 25),
             ("SELECT a between from t", 9),
-            ("SELECT a BETWEEN b(1) AND c", 18),
+            ("SELECT a BETWEEN b(c => 1) AND c", 18),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
         ] {
@@ -5443,10 +5444,10 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
-            ("SELECT a IN (f(1))", 14),
+            ("SELECT a IN (f(a => 1))", 14),
             ("SELECT a = ANY ((b, c))", 18),
             ("SELECT 1 + any(array[1])", 15),
-            ("SELECT a IN (b) COLLATE \"C\" + f(1)", 31),
+            ("SELECT a IN (b) COLLATE \"C\" + f(a => 1)", 31),
             // A `(` after an element, as after a parenthesis (`close_paren`):
             // the oracle rejects these two at the `(`, but a `(` after a
             // name is a call (M2e).

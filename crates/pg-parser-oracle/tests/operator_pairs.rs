@@ -237,7 +237,6 @@
 //!
 //! | Stops at | Example | Oracle accepts | Why |
 //! | --- | --- | --- | --- |
-//! | a call's `(` | `SELECT abort(k) + a` | both | function calls are M2e |
 //! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN coalesce(k) AND b`, `SELECT a IN (between(k), b)` | both | a call (M2e); after a keyword that is no function name the oracle rejects, which needs the call grammar to prove |
 //! | a SQL value function | `SELECT current_date + a` | both | M2e |
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
@@ -247,6 +246,10 @@
 //! | the operator of a `List` form before `(select` | `SELECT a IN (select)` | both | a subquery (M3) |
 //! | `::` after `SYMMETRIC` | `SELECT a BETWEEN asymmetric::int AND b` | no | the lower bound starts at `::` |
 //! | a binary operator after `NOT` | `SELECT not / a` | no | an operator token at an expression start |
+//!
+//! M2e-2 built function calls (parser/func.rs): the row "a call's `(`"
+//! (`SELECT abort(k) + a`) had no case left and was removed, and the
+//! family's Unsupported cases fell from 293786 to 60926.
 //!
 //! No case of the first four families stops at a subquery, a row, `IS
 //! JSON`, a function call or `ARRAY`: the form table writes none of them.
@@ -357,20 +360,6 @@ const REASONS: &[Reason] = &[
         tokens: &["."],
         oracle_ok: false,
         label: ". after NOT_LA BETWEEN",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "function call",
-        tokens: &["("],
-        oracle_ok: true,
-        label: "a call (M2e)",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "function call",
-        tokens: &["("],
-        oracle_ok: false,
-        label: "a call, rejected around it",
     },
     Reason {
         family: Family::Operands,

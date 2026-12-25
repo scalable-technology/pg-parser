@@ -1,60 +1,64 @@
 # Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/func.rs
 # (lane M2e-2, M2e-3: parser/func.rs), swept by tests/special_forms.rs.
+# M2e-2 built the plain calls (call-empty, call-arg, call-qualified, call-star).
+# What is left of theirs: kw, the 16 clause keywords (FROM, WHERE, ..., OVER b,
+# OPERATOR b) after a call, lower and upper case, completed (M3); operand, the
+# keyword kinds that are themselves unbuilt (CASE, coalesce(k), ...).
 # A ratchet: a count above its line fails the test; a count below it passes
 # with a notice. Lower the line (and its total) in the slice that makes the
 # cases parse.
 
 # Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
-alone:call-empty unsupported=2
-alone:call-arg unsupported=2
-alone:call-qualified unsupported=2
-alone:call-star unsupported=2
+alone:call-empty unsupported=0
+alone:call-arg unsupported=0
+alone:call-qualified unsupported=0
+alone:call-star unsupported=0
 alone:call-named unsupported=2
 alone:call-variadic unsupported=2
 alone:call-distinct unsupported=2
 alone:call-order-by unsupported=2
 alone:call-filter-over unsupported=2
 alone:call-within-group unsupported=2
-alone:total unsupported=20
+alone:total unsupported=12
 
 # Family op: the form as an operand in each of the 222 operand slots of the M2d
 # operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
-op:call-empty unsupported=228
-op:call-arg unsupported=228
-op:call-qualified unsupported=228
-op:call-star unsupported=228
+op:call-empty unsupported=0
+op:call-arg unsupported=0
+op:call-qualified unsupported=0
+op:call-star unsupported=0
 op:call-named unsupported=228
 op:call-variadic unsupported=228
 op:call-distinct unsupported=228
 op:call-order-by unsupported=228
 op:call-filter-over unsupported=228
 op:call-within-group unsupported=228
-op:total unsupported=2280
+op:total unsupported=1368
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
 operand:call-empty unsupported=0
-operand:call-arg unsupported=1771
-operand:call-qualified unsupported=1771
+operand:call-arg unsupported=279
+operand:call-qualified unsupported=279
 operand:call-star unsupported=0
 operand:call-named unsupported=1771
 operand:call-variadic unsupported=2011
 operand:call-distinct unsupported=2011
-operand:call-order-by unsupported=1771
-operand:call-filter-over unsupported=1771
+operand:call-order-by unsupported=1769
+operand:call-filter-over unsupported=1769
 operand:call-within-group unsupported=2011
-operand:total unsupported=14888
+operand:total unsupported=11900
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
-kw:call-empty unsupported=1964
-kw:call-arg unsupported=1964
-kw:call-qualified unsupported=1964
-kw:call-star unsupported=1964
+kw:call-empty unsupported=32
+kw:call-arg unsupported=32
+kw:call-qualified unsupported=32
+kw:call-star unsupported=32
 kw:call-named unsupported=1964
 kw:call-variadic unsupported=1964
 kw:call-distinct unsupported=1964
 kw:call-order-by unsupported=1964
 kw:call-filter-over unsupported=1964
 kw:call-within-group unsupported=1964
-kw:total unsupported=19640
+kw:total unsupported=11912

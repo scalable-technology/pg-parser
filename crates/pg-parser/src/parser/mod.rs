@@ -1377,7 +1377,7 @@ mod tests {
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
             ("SELECT 1 in (SELECT 2, 3)", 9),
-            ("SELECT a.b(1)", 10),
+            ("SELECT a.b(c => 1)", 10),
             ("SELECT a::int in (SELECT 1)", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
@@ -1388,16 +1388,16 @@ mod tests {
             ("SELECT (SELECT 1)", 8),
             ("SELECT (1 in (SELECT 2))", 10),
             ("SELECT -1 in (SELECT 2)", 10),
-            // A func_name and its arguments with no string or $n after the
-            // `)` is a function call (M2e), Unsupported at the `(`.
-            ("SELECT a(1)", 8),
-            ("SELECT a(b 'x')", 8),
+            // A function call with a named argument (M2e-3), Unsupported
+            // at the `(`, and OVER after a call (M3).
+            ("SELECT a(b := 1)", 8),
+            ("SELECT a(b, c => 1)", 8),
             ("SELECT a(b => 1) + 1", 8),
-            ("SELECT a()", 8),
+            ("SELECT a() OVER ()", 11),
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
-            ("SELECT 1 collate \"C\" + f(1)", 24),
+            ("SELECT 1 collate \"C\" + f(a => 1)", 24),
             ("SELECT 1 not in (SELECT b)", 9),
             ("SELECT 1 in (SELECT 1)", 9),
             ("SELECT 1 not in (SELECT b, c)", 9),
