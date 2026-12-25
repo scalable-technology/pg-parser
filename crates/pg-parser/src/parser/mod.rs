@@ -43,6 +43,11 @@
 //!     `INTERVAL(p) 'x'`, and `N'x'`; then any number of `::type`, and no
 //!     indirection. A name and `(arguments)` with no string or `$n` after
 //!     the `)` is a function call, which is not built yet;
+//!   - any of these joined by the binary operators `+ - * / % ^` and
+//!     prefixed by `+` or `-` (an `A_Expr` at the operator, M2d-1), with
+//!     gram.y's precedence and associativity (`parser/operators.rs`); a
+//!     prefix minus over a number folds into the constant (`doNegate`:
+//!     `-1` is ival -1 at the minus);
 //! - a name (and an alias) is an identifier that is not a keyword
 //!   (downcased), a `"..."` name, or a `U&"..."` name, each cut to 63 bytes
 //!   as PostgreSQL cuts it, or a keyword, whose value is its `kwlist.h`
@@ -58,8 +63,9 @@
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
 //! [`Error::Unsupported`] at the first token that could not be handled: a
-//! function call (`SELECT f(1)`, at its `(`), an operator, a keyword that
-//! starts another construct (`SELECT current_date`, `SELECT 1 isnull`).
+//! function call (`SELECT f(1)`, at its `(`), an operator not built yet
+//! (`SELECT 1 < 2`, at the `<`), a keyword that starts another construct
+//! (`SELECT current_date`, `SELECT 1 isnull`).
 //!
 //! Every recursive descent goes through one depth guard, which bounds it by
 //! [`ParserOptions::max_depth`], so hostile nesting is
@@ -68,6 +74,7 @@
 mod expr;
 mod indirection;
 mod names;
+mod operators;
 mod typename;
 
 use self::expr::{ends_expression, Class};
@@ -114,7 +121,8 @@ pub struct ParserOptions {
     ///
     /// The unit is one nesting level: today one `(` that opens a
     /// parenthesized expression, a `CAST`, or the type modifiers of a cast
-    /// or a typed literal, or one `[` that opens a subscript. An expression
+    /// or a typed literal, one `[` that opens a subscript, or one prefix
+    /// `+` or `-` (open until its operand ends). An expression
     /// not inside parentheses is at level 0, so `SELECT` with exactly
     /// `max_depth` nested parentheses parses, and one more is
     /// `RecursionLimit` at the `(` past the bound. A level is released when
@@ -123,7 +131,10 @@ pub struct ParserOptions {
     /// bracket of their own (`a::b::c`; `a[a[1]]` is four nodes high in two
     /// brackets): `max_depth` casts nested in one another parse, and one more
     /// is `RecursionLimit` at its `::`; an `A_Indirection` higher than the
-    /// bound is `RecursionLimit` at its first `.` or `[`. This
+    /// bound is `RecursionLimit` at its first `.` or `[`. Operators grow it
+    /// too: an `A_Expr` is one node higher than its tallest operand, so
+    /// `1 + 1 + ...` with `max_depth` operators parses, and one more is
+    /// `RecursionLimit` at that operator, though PostgreSQL accepts it. This
     /// bound is on the parser's own recursion, not on PostgreSQL's tree depth
     /// (parentheses make no tree node), so input PostgreSQL accepts can be
     /// rejected here: always as a rejection, never a different tree.
@@ -1357,18 +1368,18 @@ mod tests {
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
-            ("SELECT 1 + 2", 9),
+            ("SELECT 1 < 2", 9),
             ("SELECT a.b(1)", 10),
-            ("SELECT a::int + 1", 14),
+            ("SELECT a::int < 1", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
             ("SELECT (1, 2)", 9),
-            ("SELECT (a).b + 1", 13),
+            ("SELECT (a).b < 1", 13),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
             ("SELECT (SELECT 1)", 8),
-            ("SELECT (1 + 2)", 10),
-            ("SELECT -1", 7),
+            ("SELECT (1 < 2)", 10),
+            ("SELECT -1 < 2", 10),
             // A func_name and its arguments with no string or $n after the
             // `)` is a function call (M2e), Unsupported at the `(`.
             ("SELECT a(1)", 8),
@@ -1383,7 +1394,7 @@ mod tests {
             ("SELECT 1 in (1)", 9),
             ("SELECT 1 is null", 9),
             ("SELECT 1 abort from t", 15),
-            ("SELECT 1; SELECT 'x'::int + 1; SELECT 1 1", 26),
+            ("SELECT 1; SELECT 'x'::int < 1; SELECT 1 1", 26),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
