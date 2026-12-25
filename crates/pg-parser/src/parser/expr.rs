@@ -641,7 +641,8 @@ impl Parser<'_> {
         let inner = self.parse_expr();
         self.leave();
         match inner {
-            Ok(inner) => self.close_paren(inner),
+            // `)`, or `,` and an implicit row (parser/array_row.rs, M2e-7).
+            Ok(inner) => self.close_paren_or_row(open, inner),
             Err(e) => Err(e),
         }
     }
@@ -653,12 +654,13 @@ impl Parser<'_> {
     /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`), the
     /// end of input (`SELECT (1`) and `]` (`SELECT (a]`): a `]` closes only
     /// a `[` opened after this `(`, and the inner expression closed all of
-    /// its own. Anything else may be valid (`,` makes a
-    /// row, an operator, ...), so it is Unsupported. (`.` and `[` never get
+    /// its own. (`,` makes an implicit row, which
+    /// [`Parser::close_paren_or_row`] reads.) Anything else may be valid (an
+    /// operator, ...), so it is Unsupported. (`.` and `[` never get
     /// here: the inner expression's indirection list took them, or rejected
     /// them after a constant, a cast or a typed literal.)
     #[inline(never)]
-    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
+    pub(super) fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
@@ -760,13 +762,8 @@ mod tests {
                 "SELECT 1 + trim(a)",
                 unsupported("token after a target", "(", 15),
             ),
-            // array_row.rs
-            ("SELECT array[1]", unsupported("expression", "array", 7)),
+            // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
-            (
-                "SELECT row(1)",
-                unsupported("token after a target", "(", 10),
-            ),
             // sublink.rs
             (
                 "SELECT exists (select 1)",

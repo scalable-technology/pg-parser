@@ -949,18 +949,18 @@ mod tests {
 
     /// A statement the oracle accepts but the seed grammar does not cover is
     /// rejected as Unsupported at the first token it cannot handle (here
-    /// `ARRAY`, not built yet; it was `LIKE` until M2d-6 built it, then `IN`
-    /// until M2d-8, then `COLLATE` until M2d-9), and diff_parse reports that
-    /// as a mismatch.
+    /// the `(` of `xmlconcat(`, a call not built yet; it was `LIKE` until
+    /// M2d-6 built it, then `IN` until M2d-8, then `COLLATE` until M2d-9,
+    /// then `ARRAY` until M2e-7), and diff_parse reports that as a mismatch.
     /// deparse is Unsupported until M6, so diff_deparse fails on every input.
     #[test]
     fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
-        let sql = "SELECT 1 AS one, ARRAY['hi'], true, NULL, $1";
+        let sql = "SELECT 1 AS one, xmlconcat('hi'), true, NULL, $1";
         let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 17, .. })),
+            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 26, .. })),
             "{pure:?}"
         );
         let d = diff_parse(sql);
@@ -1533,14 +1533,15 @@ mod tests {
             check_parse_block("SELECT 1; SELECT 'unterminated"),
             vec![Outcome::Equal]
         );
-        // Rejected by both, but pg_parser only for a missing grammar (an
-        // ARRAY constructor, not built yet; `SELECT FROM;` is a proven
+        // Rejected by both, but pg_parser only for a missing grammar (a
+        // call, not built yet; `SELECT array[1 2];` was this case until
+        // M2e-7 built ARRAY; `SELECT FROM;` is a proven
         // syntax error since M2c-12, `SELECT 1 + ;` since M2d-1,
         // `SELECT 1 < ;` since M2d-2, `SELECT 1 and );` since M2d-4,
         // `SELECT 1 like );` since M2d-6, `SELECT 1 between );` since M2d-7,
         // `SELECT 1 in );` since M2d-8, `SELECT 1 collate );` since M2d-9).
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT array[1 2];"),
+            check_parse_block("SELECT 1; SELECT xmlconcat(1 2);"),
             vec![Outcome::Unsupported]
         );
     }

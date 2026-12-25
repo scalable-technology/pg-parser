@@ -746,7 +746,8 @@ const SELECT_CLAUSES: [PgToken; 14] = [
 ///   parentheses, and `utility_option_name`;
 /// - `FILTER`, `OVER`, `WITHIN`: a `func_application` (a function call,
 ///   not built: Unsupported before it ends);
-/// - `OVERLAPS`: a `row` (`ROW (...)` or `(a, b)`, not built);
+/// - `OVERLAPS`: a `row` (`ROW (...)` or `(a, b)`; parser/operators.rs
+///   reads it after an operand, M2e-7);
 /// - `WITH`, `ON`, `CREATE`, `GRANT`, `RETURNING`: other statements and
 ///   clauses only (`DISTINCT ON`, `JOIN ... ON`, `WITH CHECK OPTION`).
 ///
@@ -1381,7 +1382,8 @@ mod tests {
             ("SELECT a::int in (SELECT 1)", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
-            ("SELECT (1, 2)", 9),
+            // M2e-7 built `(1, 2)`: a call in a row is not.
+            ("SELECT (1, xmlconcat(2))", 20),
             ("SELECT (a).b in (SELECT 1)", 13),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),

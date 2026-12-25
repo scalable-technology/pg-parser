@@ -487,6 +487,12 @@ struct Operators<'a> {
     lower_bound: bool,
     /// How many [`Open`] barriers are on the stack (M2d-8).
     lists: usize,
+    /// The token index where the operand being read starts (M2e-7): a
+    /// `row` that `OVERLAPS` follows starts there ([`Parser::is_row`]).
+    operand_start: usize,
+    /// `OVERLAPS` was read after a row, at this byte offset: its right row
+    /// is read next ([`Parser::operator_step`]).
+    overlaps: Option<usize>,
 }
 
 /// gram.y's `doNegate` over the operand of a prefix minus at `location`:
@@ -701,6 +707,8 @@ impl<'a> Parser<'a> {
             error: None,
             lower_bound: false,
             lists: 0,
+            operand_start: 0,
+            overlaps: None,
         })
     }
 
@@ -716,6 +724,12 @@ impl<'a> Parser<'a> {
     /// recursion through this frame.
     #[inline(never)]
     fn operator_step(&mut self, ops: &mut Operators<'a>) -> bool {
+        // The row after `OVERLAPS` (M2e-7), read from here as a recast's
+        // type modifier is: the only recursion through this frame.
+        if let Some(at) = ops.overlaps.take() {
+            let right = self.parse_overlaps_row();
+            self.push_overlaps(ops, right, at);
+        }
         while let Some(form) = ops.recast.take() {
             let operand = self.parse_typecasts(form);
             self.push_operand(ops, operand);
@@ -732,6 +746,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        ops.operand_start = self.pos;
         true
     }
 
@@ -982,6 +997,8 @@ impl<'a> Parser<'a> {
                 return Err(self.unsupported(token, "token after an operand"));
             }
             return Err(self.syntax(next));
+        } else if is_keyword(token, PgToken::Overlaps) {
+            return self.overlaps_step(ops, token);
         } else if let Some((name, symbol)) = bool_operator(token) {
             (Some(name), symbol)
         } else if let Some((kind, symbol)) = pattern_keyword(token) {
@@ -1747,6 +1764,63 @@ impl<'a> Parser<'a> {
             None => timezone_call(vec![*arg], -1),
         };
         self.push_form(ops, Box::new(Node { node: Some(form) }), height)
+    }
+
+    /// `OVERLAPS` at `token` (the cursor) after an operand (M2e-7): gram.y's
+    /// `a_expr: row OVERLAPS row`, where a `row` is `ROW (...)` or an
+    /// implicit row as it is, with nothing around it or after it. So the
+    /// operand on top must be a row that starts where the operand did
+    /// ([`Parser::is_row`]); anything else (no row, a row in parentheses, a
+    /// cast or a form over one, an OVERLAPS form) is the oracle's syntax
+    /// error at `OVERLAPS` (`SELECT a overlaps`, `SELECT ((a, b)) OVERLAPS
+    /// (c, d)`, `SELECT ROW(a, b)::t OVERLAPS (c, d)`). OVERLAPS is no
+    /// `BARE_LABEL`, and b_expr has no OVERLAPS (the lower-bound branch of
+    /// [`Parser::after_operand`] rejects it first).
+    ///
+    /// Nothing reduces first: the rule takes the row itself, so whatever
+    /// is pending takes the whole form (`x + (a, b) OVERLAPS (c, d)` is
+    /// `x + overlaps(...)`, `- (a, b) OVERLAPS (c, d)` the minus over it).
+    /// The right row is read next ([`Operators::overlaps`]).
+    fn overlaps_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<()> {
+        let row = ops
+            .operands
+            .last()
+            .is_some_and(|(operand, _)| self.is_row(operand, ops.operand_start));
+        if !row {
+            return Err(self.syntax(Some(token)));
+        }
+        self.bump();
+        ops.overlaps = Some(token.span.start);
+        Ok(())
+    }
+
+    /// The `right` row of the `OVERLAPS` at byte `at` (its height is
+    /// [`Parser::height`]) over the row on top: the call
+    /// ([`Parser::overlaps_call`]), a postfix form ([`Parser::push_form`]:
+    /// `::` casts the whole form, `[` and `.` are the oracle's syntax
+    /// error), then the token after it, as after an operand.
+    #[inline(never)]
+    fn push_overlaps(&mut self, ops: &mut Operators<'a>, right: Result<Box<Node>>, at: usize) {
+        if let Err(e) = self.overlaps_form(ops, right, at) {
+            ops.error = Some(e);
+        }
+    }
+
+    fn overlaps_form(
+        &mut self,
+        ops: &mut Operators<'a>,
+        right: Result<Box<Node>>,
+        at: usize,
+    ) -> Result<()> {
+        let right = (right?, self.height);
+        let Some(left) = ops.operands.pop() else {
+            return Err(internal(at, "OVERLAPS lost its row"));
+        };
+        let (form, height) = self.overlaps_call(left, right, at)?;
+        if self.push_form(ops, form, height)? {
+            self.after_operand(ops)?;
+        }
+        Ok(())
     }
 
     /// In a BETWEEN's lower bound (M2d-7), the IS form at the cursor
@@ -4852,7 +4926,7 @@ mod tests {
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
         for sql in [
             "SELECT a BETWEEN coalesce(b) AND c",
-            "SELECT a BETWEEN row(1) AND c",
+            "SELECT a BETWEEN xmlconcat(b) AND c",
             "SELECT a BETWEEN nullif(b, 1) AND c",
             "SELECT a BETWEEN b + greatest(1) AND c",
             "SELECT a BETWEEN - least(1) AND c",
@@ -5444,8 +5518,9 @@ mod tests {
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
             ("SELECT a IN (f(1))", 14),
-            ("SELECT a = ANY ((b, c))", 18),
-            ("SELECT 1 + any(array[1])", 15),
+            // M2e-7 built `((b, c))` and `array[1]` here.
+            ("SELECT a = ANY ((b, xmlconcat(c)))", 29),
+            ("SELECT 1 + any(xmlconcat(b))", 24),
             ("SELECT a IN (b) COLLATE \"C\" + f(1)", 31),
             // A `(` after an element, as after a parenthesis (`close_paren`):
             // the oracle rejects these two at the `(`, but a `(` after a
@@ -5964,11 +6039,11 @@ mod tests {
             ("SELECT a || some (TABLE b)", 9),
             ("SELECT a < b not in ((SELECT c))", 13),
             ("SELECT - 1 in (SELECT b)", 11),
-            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; `ARRAY` in
-            // its operand is not (M2e).
-            ("SELECT 1 + any(array[1])", 15),
-            ("SELECT 1 * some(array[1])", 16),
-            ("SELECT 1 - all(array[1])", 15),
+            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a call in
+            // its operand is not (M2e; M2e-7 built the `array[1]` these had).
+            ("SELECT 1 + any(xmlconcat(b))", 24),
+            ("SELECT 1 * some(xmlconcat(b))", 25),
+            ("SELECT 1 - all(xmlconcat(b))", 24),
             ("SELECT 1 + current_date", 11),
         ] {
             unsupported_at(sql, offset);
