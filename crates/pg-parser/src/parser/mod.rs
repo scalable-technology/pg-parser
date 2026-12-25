@@ -1368,18 +1368,18 @@ mod tests {
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
-            ("SELECT 1 like 2", 9),
+            ("SELECT 1 between 2 and 3", 9),
             ("SELECT a.b(1)", 10),
-            ("SELECT a::int like 1", 14),
+            ("SELECT a::int in (1)", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
             ("SELECT (1, 2)", 9),
-            ("SELECT (a).b like 1", 13),
+            ("SELECT (a).b in (1)", 13),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
             ("SELECT (SELECT 1)", 8),
-            ("SELECT (1 like 2)", 10),
-            ("SELECT -1 like 2", 10),
+            ("SELECT (1 in (2))", 10),
+            ("SELECT -1 in (2)", 10),
             // A func_name and its arguments with no string or $n after the
             // `)` is a function call (M2e), Unsupported at the `(`.
             ("SELECT a(1)", 8),
@@ -1390,11 +1390,11 @@ mod tests {
             // expression, are not built yet.
             ("SELECT current_date", 7),
             ("SELECT 1 between b and c", 9),
-            ("SELECT 1 like b", 9),
+            ("SELECT 1 not in (b)", 9),
             ("SELECT 1 in (1)", 9),
-            ("SELECT 1 ilike b", 9),
+            ("SELECT 1 not between b and c", 9),
             ("SELECT 1 abort from t", 15),
-            ("SELECT 1; SELECT 'x'::int like 1; SELECT 1 1", 26),
+            ("SELECT 1; SELECT 'x'::int in (1); SELECT 1 1", 26),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
