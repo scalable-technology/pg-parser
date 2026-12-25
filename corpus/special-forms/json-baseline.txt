@@ -42,8 +42,8 @@ operand:json-value unsupported=2011
 operand:json-query unsupported=2011
 operand:json-exists unsupported=2011
 operand:json-arrayagg unsupported=2011
-operand:is-json unsupported=1754
-operand:total unsupported=19853
+operand:is-json unsupported=1704
+operand:total unsupported=19803
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
