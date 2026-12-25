@@ -86,9 +86,12 @@
 //! Unsupported cannot hide under a baseline line; a row a family's cases
 //! never reach prints a `NOTICE`. `M3` rows are cases the oracle accepts
 //! that hold an M3 construct; `FailClosed` rows are cases the oracle
-//! rejects where pg-parser does not prove the error's place; a `Gap` row is
-//! a case the oracle accepts with no M3 construct in it, which an M2e form
-//! should parse: reported, and never to grow. At M2e-13 (base 042299d):
+//! rejects where pg-parser does not prove the error's place. No row is a
+//! case the oracle accepts with no M3 construct in it: M2e-13b parsed the
+//! last such cases (the call `operator(k)` first in an XMLEXISTS operand,
+//! `xmlexists(operator(k) passing a)`), and a new one is a bug to fix, not
+//! a row to add. At M2e-13 (base 042299d), less the two XMLEXISTS rows that
+//! M2e-13b removed:
 //!
 //! | Family | Why | Example | Cases |
 //! | --- | --- | --- | --- |
@@ -107,8 +110,6 @@
 //! | operand | FailClosed | a subquery start that is no seed SELECT: `(table, 1)` | 42 |
 //! | operand | M3 | a VALUES subquery: `json_array(values(k))` | 2 |
 //! | operand | FailClosed | `xmlparse(content not preserve whitespace)` | 2 |
-//! | operand | FailClosed | `xmlexists(OPERATOR(pg_catalog.-) k passing a)` | 3 |
-//! | operand | **Gap** | the call `operator(k)` first in XMLEXISTS: `xmlexists(operator(k) passing a)`, `xmlexists(a passing operator(k, 1))` | 9 |
 //!
 //! At M2e-0b (base 5b48bf7, no special form built) every case is
 //! Unsupported but 339 of the op family, which pg-parser and the oracle
@@ -201,9 +202,6 @@ enum Why {
     /// The oracle rejects the case; pg-parser does not prove where, so it
     /// fails closed.
     FailClosed,
-    /// The oracle accepts the case, it holds no M3 construct, and an M2e
-    /// form does not parse it: a gap, reported, never to grow.
-    Gap,
 }
 
 impl Why {
@@ -412,20 +410,6 @@ const REASONS: &[Reason] = &[
         tokens: &["WHITESPACE"],
         why: Why::FailClosed,
         label: "`not` as an operand before PRESERVE: `xmlparse(content not preserve whitespace)`",
-    },
-    Reason {
-        families: &[Operand],
-        contexts: &["operator in an XMLEXISTS operand"],
-        tokens: &["OPERATOR"],
-        why: Why::FailClosed,
-        label: "a qualified operator first in XMLEXISTS: `xmlexists(OPERATOR(pg_catalog.-) k passing a)`",
-    },
-    Reason {
-        families: &[Operand],
-        contexts: &["operator in an XMLEXISTS operand"],
-        tokens: &["OPERATOR"],
-        why: Why::Gap,
-        label: "GAP (reported): the call `operator(k)` first in XMLEXISTS: `xmlexists(operator(k) passing a)`",
     },
 ];
 

@@ -461,8 +461,10 @@ impl Parser<'_> {
             _ => {}
         }
         // `OPERATOR '('` is qual_Op, never a one-token func_name
-        // ([`Parser::at_qual_op`]).
-        if self.at_qual_op() {
+        // ([`Parser::at_qual_op`]), except first in an XMLEXISTS operand: a
+        // `c_expr`, which no qual_Op starts, so there it is the func_name
+        // `operator` (parser/xml.rs, [`Parser::parse_xml_c_expr`]).
+        if self.at_qual_op() && self.c_expr_at != Some(self.depth) {
             return None;
         }
         let end = self.func_name_end()?;
