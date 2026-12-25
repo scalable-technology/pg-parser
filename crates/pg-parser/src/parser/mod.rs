@@ -211,6 +211,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         max_depth: opts.max_depth,
         height: 0,
         subquery: None,
+        json_query: None,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -337,6 +338,12 @@ struct Parser<'a> {
     /// The rules after a target that name the end of the statement there
     /// take the subquery's `)` instead ([`Parser::ends_target_list`]).
     subquery: Option<usize>,
+    /// The depth the target list of a `JSON_ARRAY(SELECT ...)` starts at
+    /// (parser/json.rs, M2e-10), while it is read: there gram.y's
+    /// `select_no_parens` is followed by `json_format_clause_opt` and
+    /// `json_returning_clause_opt`, so `FORMAT_LA` and `RETURNING` end its
+    /// target list as its `)` does ([`Parser::closes_subquery`]).
+    json_query: Option<usize>,
 }
 
 /// The target list [`Parser::read_targets`] is reading. On the heap: in a
@@ -604,8 +611,25 @@ impl<'a> Parser<'a> {
     fn ends_target_list(&self, token: Option<&Token>) -> bool {
         match self.subquery {
             None => token.is_none_or(|t| t.kind == TokenKind::Semicolon),
-            Some(_) => token.is_some_and(|t| t.kind == TokenKind::RParen),
+            Some(_) => token.is_some_and(|t| self.closes_subquery(t)),
         }
+    }
+
+    /// Whether `token` ends the target list of the subquery being read
+    /// ([`Parser::subquery`]): its `)`; in the `select_no_parens` of
+    /// `JSON_ARRAY(SELECT ...)` (M2e-10, [`Parser::json_query`]) also
+    /// `FORMAT_LA` and `RETURNING`, which gram.y lets follow it there (the
+    /// oracle: `json_array(select 1 format json)`,
+    /// `json_array(select 1 returning text)`, and the target named `and`
+    /// in `json_array(select 1 and returning text)`). `false` outside a
+    /// subquery.
+    pub(super) fn closes_subquery(&self, token: &Token) -> bool {
+        self.subquery.is_some()
+            && (token.kind == TokenKind::RParen
+                || (self.json_query.is_some()
+                    && self.json_query == self.subquery
+                    && (is_keyword(token, PgToken::FormatLa)
+                        || is_keyword(token, PgToken::Returning))))
     }
 
     /// The error for a keyword at the start of a target that no target
@@ -671,7 +695,7 @@ impl<'a> Parser<'a> {
         let bad = match next {
             None => needs_more,
             Some(t) if t.kind == TokenKind::Semicolon => needs_more,
-            Some(t) if t.kind == TokenKind::RParen && self.subquery.is_some() => needs_more,
+            Some(t) if self.closes_subquery(t) => needs_more,
             Some(t) if t.kind == TokenKind::Dot => needs_more || id == PgToken::All,
             Some(t) => {
                 clause
@@ -705,7 +729,7 @@ impl<'a> Parser<'a> {
             Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) => {}
             // The `)` of a subquery (`SELECT (SELECT *)`); the end and `;`
             // there are [`Parser::after_target_el`]'s errors.
-            Some(t) if t.kind == TokenKind::RParen && self.subquery.is_some() => {}
+            Some(t) if self.closes_subquery(t) => {}
             Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
             Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
                 return Err(self.after_target(t, true))
@@ -756,7 +780,7 @@ impl<'a> Parser<'a> {
         }
         self.tokens.get(self.pos + 1).is_none_or(|next| {
             matches!(next.kind, TokenKind::Comma | TokenKind::Semicolon)
-                || (next.kind == TokenKind::RParen && self.subquery.is_some())
+                || self.closes_subquery(next)
         })
     }
 
@@ -816,9 +840,7 @@ impl<'a> Parser<'a> {
             return match self.tokens.get(self.pos + 1) {
                 None => self.syntax(None),
                 Some(next) if next.kind == TokenKind::Semicolon => self.syntax(Some(next)),
-                Some(next) if next.kind == TokenKind::RParen && self.subquery.is_some() => {
-                    self.syntax(Some(next))
-                }
+                Some(next) if self.closes_subquery(next) => self.syntax(Some(next)),
                 Some(_) => self.unsupported(token, "token after a target"),
             };
         }

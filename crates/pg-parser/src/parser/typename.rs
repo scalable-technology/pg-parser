@@ -282,7 +282,7 @@ fn is_literal_value(token: &Token) -> bool {
 /// no rule's at all: these are no `func_name`, and no rule lets `(` follow
 /// a column reference, so the type is read and the oracle's syntax error is
 /// at the `(` (`SELECT int(1)`, `SELECT boolean(1) 'x'`). `JSON '('` is the
-/// JSON constructor (`SELECT json(1)`), not built yet, and `DOUBLE` without
+/// JSON constructor (`SELECT json(1)`, parser/json.rs), and `DOUBLE` without
 /// `PRECISION` is a `func_name` (`SELECT double 'x'`).
 fn const_type_start(id: PgToken, next: &Token) -> Option<LiteralStart> {
     let value = is_literal_value(next);
@@ -1162,7 +1162,7 @@ impl Parser<'_> {
     /// [`Parser::parse_simple_type_name`]): `[SETOF] SimpleTypename`. With
     /// `SETOF` the type name is still at the `SimpleTypename`.
     #[inline(never)]
-    fn parse_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
+    pub(super) fn parse_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
         let setof = self.peek().is_some_and(|t| is_keyword(t, PgToken::Setof));
         if setof {
             self.bump();
@@ -1285,7 +1285,7 @@ impl Parser<'_> {
     /// [`Parser::read_casts`].)
     #[cold]
     #[inline(never)]
-    fn after_type_modifier(&self, token: Option<&Token>) -> Error {
+    pub(super) fn after_type_modifier(&self, token: Option<&Token>) -> Error {
         match token {
             Some(t)
                 if matches!(
@@ -1540,7 +1540,7 @@ impl Parser<'_> {
     /// `opt_array_bounds` (`[]` is -1, `[n]` is n, any number of them), or
     /// with none of them `ARRAY` (-1) or `ARRAY '[' Iconst ']'`, at the
     /// cursor.
-    fn parse_array_bounds(&mut self) -> Result<Vec<Node>> {
+    pub(super) fn parse_array_bounds(&mut self) -> Result<Vec<Node>> {
         let bound = |ival| Node {
             node: Some(node::Node::Integer(Integer { ival })),
         };

@@ -730,14 +730,12 @@ mod tests {
                 "SELECT xmlconcat(a)",
                 unsupported("token after a target", "(", 16),
             ),
-            // json.rs
+            // json.rs: M2e-10 built the constructors and aggregates, which
+            // were here (their rows are in parser/json.rs's tests); OVER after
+            // an aggregate is M3's.
             (
-                "SELECT json_object()",
-                unsupported("token after a target", "(", 18),
-            ),
-            (
-                "SELECT json_arrayagg(a)",
-                unsupported("token after a target", "(", 20),
+                "SELECT json_arrayagg(a) OVER ()",
+                unsupported("call clause", "OVER", 24),
             ),
             // func.rs
             // M2e-2 built plain calls and M2e-3 their decorations (named

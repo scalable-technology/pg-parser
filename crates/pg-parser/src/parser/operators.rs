@@ -1716,7 +1716,7 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + 1).is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
-                || (t.kind == TokenKind::RParen && self.subquery == Some(self.depth))
+                || (self.subquery == Some(self.depth) && self.closes_subquery(t))
         })
     }
 
@@ -5076,11 +5076,10 @@ mod tests {
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
         for sql in [
             // M2e-5 built coalesce, nullif, greatest and least, which were
-            // here: XML and JSON forms are not built.
+            // here: XML forms are not built.
             "SELECT a BETWEEN xmlforest(b) AND c",
             "SELECT a BETWEEN xmlconcat(b) AND c",
             "SELECT a BETWEEN xmlconcat(b, 1) AND c",
-            "SELECT a BETWEEN b + json_array(1) AND c",
             "SELECT a BETWEEN - xmlconcat(1) AND c",
             // M2e-8 built `exists (SELECT 1)` here (parser/sublink.rs).
             "SELECT a BETWEEN substring() AND c",
@@ -5092,6 +5091,10 @@ mod tests {
             let offset = sql.find('(').expect("a (");
             unsupported_at(sql, offset);
         }
+        // M2e-10 built `json_array(1)`, which was here; a call's window
+        // (M3) is Unsupported at its OVER in a lower bound.
+        let sql = "SELECT a BETWEEN b + f(1) OVER () AND c";
+        unsupported_at(sql, sql.find("OVER").expect("OVER"));
     }
 
     /// BETWEEN is `%nonassoc` with `IN`, the LIKE family and `NOT_LA`, so

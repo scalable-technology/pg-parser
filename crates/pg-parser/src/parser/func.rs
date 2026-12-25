@@ -357,6 +357,15 @@ impl Parser<'_> {
     /// `a_expr`, the `(` one nesting level deeper; else a syntax error at
     /// the first token that cannot go on.
     fn open_filter(&mut self, clauses: &mut CallClauses) -> Result<()> {
+        self.open_filter_clause()?;
+        clauses.stage = Stage::Filter;
+        Ok(())
+    }
+
+    /// [`Parser::open_filter`] without the call's state: `FILTER '('
+    /// WHERE` at the cursor, the `(` one nesting level deeper (also the
+    /// `filter_clause` of the SQL/JSON aggregates, parser/json.rs).
+    pub(super) fn open_filter_clause(&mut self) -> Result<()> {
         self.bump();
         let Some(open) = self.peek().filter(|t| t.kind == TokenKind::LParen) else {
             return Err(self.syntax(self.peek()));
@@ -367,9 +376,7 @@ impl Parser<'_> {
             Some(t) if is_keyword(t, PgToken::Where) => self.bump(),
             t => return Err(self.syntax(t)),
         }
-        self.expect_expression_start()?;
-        clauses.stage = Stage::Filter;
-        Ok(())
+        self.expect_expression_start()
     }
 
     /// The error for `token`, after the FILTER clause's expression, when it
@@ -379,7 +386,7 @@ impl Parser<'_> {
     /// not built yet, so it is Unsupported.
     #[cold]
     #[inline(never)]
-    fn after_filter(&self, token: Option<&Token>) -> Error {
+    pub(super) fn after_filter(&self, token: Option<&Token>) -> Error {
         match token {
             Some(t)
                 if matches!(
@@ -401,7 +408,7 @@ impl Parser<'_> {
     /// `f(1) over FROM t`, `f(1) over left`).
     #[cold]
     #[inline(never)]
-    fn over_error(&self, token: &Token) -> Error {
+    pub(super) fn over_error(&self, token: &Token) -> Error {
         match self.tokens.get(self.pos + 1) {
             Some(t) if t.kind == TokenKind::LParen || is_col_id(&t.kind) => {
                 self.unsupported(token, "call clause")
