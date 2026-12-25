@@ -63,14 +63,14 @@ op:total unsupported=1
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
-operand:case-searched unsupported=158
-operand:case-simple unsupported=474
-operand:coalesce unsupported=158
-operand:nullif unsupported=316
-operand:greatest unsupported=316
-operand:least unsupported=474
-operand:grouping unsupported=316
-operand:collation-for unsupported=158
+operand:case-searched unsupported=128
+operand:case-simple unsupported=384
+operand:coalesce unsupported=128
+operand:nullif unsupported=256
+operand:greatest unsupported=256
+operand:least unsupported=384
+operand:grouping unsupported=256
+operand:collation-for unsupported=128
 operand:merge-action unsupported=0
 operand:current-date unsupported=0
 operand:current-time unsupported=0
@@ -87,7 +87,7 @@ operand:system-user unsupported=0
 operand:user unsupported=0
 operand:current-catalog unsupported=0
 operand:current-schema unsupported=0
-operand:total unsupported=2370
+operand:total unsupported=1920
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.

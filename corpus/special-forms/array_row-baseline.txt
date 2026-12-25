@@ -33,17 +33,17 @@ op:total unsupported=2
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
-operand:array unsupported=158
-operand:array-nested unsupported=158
+operand:array unsupported=128
+operand:array-nested unsupported=128
 operand:array-empty unsupported=0
-operand:row unsupported=158
+operand:row unsupported=128
 operand:row-empty unsupported=0
-operand:row-implicit unsupported=154
-operand:overlaps unsupported=154
-operand:array-of-arrays unsupported=158
-operand:row-one unsupported=158
-operand:overlaps-explicit unsupported=316
-operand:total unsupported=1414
+operand:row-implicit unsupported=124
+operand:overlaps unsupported=124
+operand:array-of-arrays unsupported=128
+operand:row-one unsupported=128
+operand:overlaps-explicit unsupported=256
+operand:total unsupported=1144
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
