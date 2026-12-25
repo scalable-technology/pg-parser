@@ -1,0 +1,2 @@
+-- M2e-3: func_expr's action: VARIADIC with WITHIN GROUP.
+SELECT f(VARIADIC a) WITHIN GROUP (ORDER BY b);

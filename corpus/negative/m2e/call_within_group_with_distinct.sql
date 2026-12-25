@@ -1,0 +1,2 @@
+-- M2e-3: func_expr's action: DISTINCT with WITHIN GROUP.
+SELECT f(DISTINCT a) WITHIN GROUP (ORDER BY b);
