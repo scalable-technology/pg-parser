@@ -1398,7 +1398,8 @@ mod tests {
             ("SELECT a() OVER ()", 11),
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
-            ("SELECT current_date", 7),
+            // (M2e-5 built `current_date`, which was here.)
+            ("SELECT xmlconcat(a)", 16),
             ("SELECT 1 collate \"C\" + f(a => 1)", 24),
             ("SELECT 1 not in (SELECT b)", 9),
             ("SELECT 1 in (SELECT 1)", 9),

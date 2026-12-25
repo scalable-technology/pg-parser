@@ -4920,16 +4920,18 @@ mod tests {
     }
 
     /// `(` after an operand of a lower bound may open a call's arguments,
-    /// which the oracle accepts (`a BETWEEN coalesce(b) AND c`): Unsupported
+    /// which the oracle accepts (`a BETWEEN xmlforest(b) AND c`): Unsupported
     /// at the `(`, as after a target, never a syntax error.
     #[test]
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
         for sql in [
-            "SELECT a BETWEEN coalesce(b) AND c",
+            // M2e-5 built coalesce, nullif, greatest and least, which were
+            // here: XML and JSON forms are not built.
+            "SELECT a BETWEEN xmlforest(b) AND c",
             "SELECT a BETWEEN xmlconcat(b) AND c",
-            "SELECT a BETWEEN nullif(b, 1) AND c",
-            "SELECT a BETWEEN b + greatest(1) AND c",
-            "SELECT a BETWEEN - least(1) AND c",
+            "SELECT a BETWEEN xmlconcat(b, 1) AND c",
+            "SELECT a BETWEEN b + json_array(1) AND c",
+            "SELECT a BETWEEN - xmlconcat(1) AND c",
             "SELECT a BETWEEN exists (SELECT 1) AND c",
             "SELECT a BETWEEN substring() AND c",
             // M2e-2 built plain calls; a named argument is M2e-3's.
@@ -6045,7 +6047,8 @@ mod tests {
             ("SELECT 1 + any(xmlconcat(b))", 24),
             ("SELECT 1 * some(xmlconcat(b))", 25),
             ("SELECT 1 - all(xmlconcat(b))", 24),
-            ("SELECT 1 + current_date", 11),
+            // (M2e-5 built `current_date`, which was here.)
+            ("SELECT 1 + xmlconcat(b)", 20),
         ] {
             unsupported_at(sql, offset);
         }

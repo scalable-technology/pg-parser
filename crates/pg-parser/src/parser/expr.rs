@@ -159,7 +159,8 @@ const NEVER_STARTS: [PgToken; 37] = [
 
 /// The SQL value functions of `func_expr_common_subexpr`: a whole
 /// `func_expr` alone (`CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME` and
-/// `LOCALTIMESTAMP` also with `'(' Iconst ')'`). Not built yet (M2e).
+/// `LOCALTIMESTAMP` also with `'(' Iconst ')'`). parser/special.rs reads
+/// each (M2e-5).
 const SQL_VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::CurrentCatalog,
     PgToken::CurrentDate,
@@ -401,8 +402,8 @@ impl Parser<'_> {
     /// `SetToDefault`. Any other token is
     /// [`Parser::expression_start_error`]'s: a syntax error where gram.y
     /// proves one (M2c-12), else Unsupported, since it may start another
-    /// construct (a SQL value function, `NOT`, a clause after an empty
-    /// target list as in `SELECT FROM t`).
+    /// construct (`NOT`, a clause after an empty target list as in
+    /// `SELECT FROM t`).
     ///
     /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
     /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
@@ -537,14 +538,15 @@ impl Parser<'_> {
     ///   `func_name '(' '*' ')'`, whose `*` the typed literal reads before
     ///   its first argument. The oracle: `SELECT (*)`, `SELECT a[*]`,
     ///   `SELECT CAST(* AS int)`, `SELECT 1::t(*)`, `SELECT f(1, *)`.
-    /// - A `type_func_name_keyword` (`left`, `is`, `join`, ...; not
-    ///   `CURRENT_SCHEMA`, a SQL value function too): no `ColId`, so it can
-    ///   only begin `func_name` (`type_function_name`), which only
-    ///   `func_application` (`'('`) and `AexprConst` (`Sconst`, `'('`, and
-    ///   patch 01's `PARAM`) start with, and `param_name` (`=>`, `:=`) in a
-    ///   function argument. Any other token after it is a syntax error at
-    ///   that token (`SELECT left`, `SELECT left.a`, `SELECT (is 1)`).
-    ///   `COLLATION` also takes `FOR` (`COLLATION FOR '(' a_expr ')'`).
+    /// - A `type_func_name_keyword` (`left`, `is`, `join`, ...): no
+    ///   `ColId`, so it can only begin `func_name` (`type_function_name`),
+    ///   which only `func_application` (`'('`) and `AexprConst` (`Sconst`,
+    ///   `'('`, and patch 01's `PARAM`) start with, and `param_name` (`=>`,
+    ///   `:=`) in a function argument. Any other token after it is a syntax
+    ///   error at that token (`SELECT left`, `SELECT left.a`,
+    ///   `SELECT (is 1)`). (`COLLATION FOR` and `CURRENT_SCHEMA`, a SQL
+    ///   value function too, never get here: parser/special.rs reads them,
+    ///   M2e-5.)
     /// - `ARRAY`: `ARRAY select_with_parens | ARRAY array_expr` (`'['`), so
     ///   anything but `(` or `[` after it (`SELECT array`, `array 'x'`).
     /// - `UNIQUE`: `UNIQUE opt_unique_null_treatment select_with_parens`,
@@ -554,11 +556,9 @@ impl Parser<'_> {
     ///   (`CASE` never gets here: parser/special.rs reads it, M2e-4, with
     ///   the M2c-12 rules for `SELECT case`, `SELECT case 'x'` and
     ///   `SELECT (case a)`.)
-    /// - A SQL value function ([`SQL_VALUE_FUNCTIONS`]): a whole `func_expr`
-    ///   (or `'(' Iconst ')'` first), and `func_expr` takes no indirection,
-    ///   so `.` and `[` after it, and a constant or `$n` after it, as after
-    ///   any whole expression ([`ends_expression`]): `SELECT current_date.a`,
-    ///   `SELECT user[1]`, `SELECT localtime 'x'`.
+    ///   (A SQL value function never gets here either: parser/special.rs
+    ///   reads it, M2e-5, and `SELECT current_date.a`, `SELECT user[1]`
+    ///   and `SELECT localtime 'x'` stay syntax errors.)
     ///
     /// Anything else is Unsupported at `token`.
     #[cold]
@@ -575,23 +575,13 @@ impl Parser<'_> {
             return self.syntax(Some(token));
         }
         let follows = |ok: &dyn Fn(&Token) -> bool| next.is_some_and(ok);
-        let next_is_bad = if SQL_VALUE_FUNCTIONS.contains(&id) {
-            next.is_some_and(|t| {
-                matches!(t.kind, TokenKind::Dot | TokenKind::LBracket)
-                    || matches!(class(t), Class::Number | Class::BitString)
-                    // `current_schema 'x'` is a typed literal (it is a
-                    // `type_function_name`), read before `parse_atom`.
-                    || (id != PgToken::CurrentSchema
-                        && matches!(class(t), Class::String | Class::Param))
-            })
-        } else if is_type_func_name_keyword(&token.kind) {
+        let next_is_bad = if is_type_func_name_keyword(&token.kind) {
             !follows(&|t| {
                 matches!(class(t), Class::String | Class::Param)
                     || matches!(
                         t.kind,
                         TokenKind::LParen | TokenKind::EqualsGt | TokenKind::ColonEq
                     )
-                    || (id == PgToken::Collation && is_keyword(t, PgToken::For))
             })
         } else {
             match id {
@@ -694,51 +684,11 @@ mod tests {
             offset: sql.len(),
         };
         let cases: Vec<(&str, Error)> = vec![
-            // special.rs (CASE is built, M2e-4: its rows are in
-            // parser/special.rs's tests; NULLIF is not)
-            (
-                "SELECT nullif(a, 1)",
-                unsupported("token after a target", "(", 13),
-            ),
+            // special.rs (CASE is built, M2e-4, and the other forms, M2e-5:
+            // their rows are in parser/special.rs's tests)
             ("SELECT case", end("SELECT case")),
             ("SELECT (case a)", syntax(")", 14)),
-            (
-                "SELECT coalesce(1)",
-                unsupported("token after a target", "(", 15),
-            ),
-            (
-                "SELECT (coalesce(1))",
-                unsupported("token inside parentheses", "(", 16),
-            ),
-            (
-                "SELECT a BETWEEN coalesce(b) AND c",
-                unsupported("token after an operand", "(", 25),
-            ),
-            (
-                "SELECT grouping(a)",
-                unsupported("token after a target", "(", 15),
-            ),
-            (
-                "SELECT merge_action()",
-                unsupported("token after a target", "(", 19),
-            ),
-            (
-                "SELECT current_date",
-                unsupported("expression", "current_date", 7),
-            ),
             ("SELECT current_date.a", syntax(".", 19)),
-            (
-                "SELECT localtime(1)",
-                unsupported("expression", "localtime", 7),
-            ),
-            (
-                "SELECT current_schema",
-                unsupported("expression", "current_schema", 7),
-            ),
-            (
-                "SELECT collation for (a)",
-                unsupported("expression", "collation", 7),
-            ),
             // sqlfunc.rs
             (
                 "SELECT extract(year from a)",
