@@ -242,7 +242,7 @@
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
-//! | the operator of a `List` form before `(select` | `SELECT a IN (select)` | both | a subquery (M3) |
+//! | `TABLE`, `VALUES` or `WITH` right after the `(` of a `List` form | `SELECT a IN (values(k))`, `SELECT a IN (table)` | both | a subquery that is no seed SELECT (M3; M2e-8 built `a IN (select)`) |
 //! | `::` after `SYMMETRIC` | `SELECT a BETWEEN asymmetric::int AND b` | no | the lower bound starts at `::` |
 //! | a binary operator after `NOT` | `SELECT not / a` | no | an operator token at an expression start |
 //!
@@ -448,17 +448,17 @@ const REASONS: &[Reason] = &[
     },
     Reason {
         family: Family::Operands,
-        context: "a subquery after IN or ANY",
-        tokens: SUBQUERY_OPS,
+        context: "subquery",
+        tokens: SUBQUERY_STARTS,
         oracle_ok: true,
-        label: "a subquery, `a IN (select)` (M3)",
+        label: "a VALUES subquery, `a IN (values(k))` (M3)",
     },
     Reason {
         family: Family::Operands,
-        context: "a subquery after IN or ANY",
-        tokens: SUBQUERY_OPS,
+        context: "subquery",
+        tokens: SUBQUERY_STARTS,
         oracle_ok: false,
-        label: "a subquery start, `a IN (select())`",
+        label: "a subquery start, `a IN (table)`",
     },
     Reason {
         family: Family::Operands,
@@ -478,9 +478,9 @@ const REASONS: &[Reason] = &[
 
 /// The first token of each `List` form, where pg-parser reports a
 /// subquery after IN or ANY.
-const SUBQUERY_OPS: &[&str] = &[
-    "IN", "NOT", "=", "<", "<>", ">=", "LIKE", "ILIKE", "OPERATOR",
-];
+/// The first keywords of a subquery that is no seed `SELECT` (M2e-8:
+/// parser/sublink.rs reads `SELECT` and is Unsupported at these).
+const SUBQUERY_STARTS: &[&str] = &["TABLE", "VALUES", "WITH"];
 
 /// The SQL value functions of gram.y's `func_expr_common_subexpr` that
 /// are reserved keywords: `SELECT current_date + a`.
