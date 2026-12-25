@@ -71,6 +71,7 @@
 //! stays shallow enough to drop and walk on a small stack.
 
 use super::expr::ends_expression;
+use super::json::json_is_predicate;
 use super::names::is_col_id;
 use super::sublink::{bare_select, starts_select, sublink};
 use super::{internal, is_keyword, offset_i32, Parser, SELECT_CLAUSES};
@@ -78,8 +79,8 @@ use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
-    CoercionForm, CollateClause, FuncCall, List, Node, NullTest, NullTestType, String as PgString,
-    SubLinkType, Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
+    CoercionForm, CollateClause, FuncCall, JsonValueType, List, Node, NullTest, NullTestType,
+    String as PgString, SubLinkType, Token as PgToken, XmlExpr, XmlExprOp, XmlOptionType,
 };
 
 /// How the operators of one level group (`%left`, `%right`, `%nonassoc`).
@@ -382,6 +383,11 @@ struct Open {
     /// that is a whole `select_with_parens` starting there makes the form
     /// a SubLink ([`Parser::build_open`], M2e-8).
     first: usize,
+    /// The byte offset of the first token of the element being read:
+    /// `first`, then the token after each `,` ([`Parser::close_step`]).
+    /// An `IS JSON` over the element is there ([`Parser::operand_start`],
+    /// M2e-12).
+    element: usize,
 }
 
 /// An IN or ANY whose `(` starts a `select_with_parens` (M2e-8), its
@@ -441,12 +447,16 @@ enum Test {
     /// `IS [form] NORMALIZED`: a `FuncCall` of `is_normalized`, with the
     /// form's name and byte offset.
     Normalized(Option<(&'static str, usize)>),
+    /// `IS JSON [type] [WITH | WITHOUT UNIQUE [KEYS]]` (M2e-12): a
+    /// `JsonIsPredicate` of this item type, and whether keys are unique.
+    Json(JsonValueType, bool),
 }
 
 /// What follows `IS` ([`Parser::read_is_form`]).
 enum IsForm {
     /// A postfix form, and whether a `NOT` is over it (`IS NOT DOCUMENT`,
-    /// `IS NOT [form] NORMALIZED`: `makeNotExpr` at the `IS`).
+    /// `IS NOT [form] NORMALIZED`: `makeNotExpr` at the `IS`; `IS NOT
+    /// JSON`: at the operand's first token, the predicate's location).
     Postfix(Test, bool),
     /// `IS [NOT] DISTINCT FROM`, a binary operator.
     Distinct(AExprKind),
@@ -482,6 +492,9 @@ impl<'a> Pending<'a> {
 /// each with its height, and the operators not reduced yet.
 struct Operators<'a> {
     operands: Vec<(Box<Node>, usize)>,
+    /// The byte offset of the expression's first token (M2e-12): where an
+    /// operand that nothing pending binds starts ([`Parser::operand_start`]).
+    start: usize,
     pending: Vec<Pending<'a>>,
     /// The expression ended.
     done: bool,
@@ -591,8 +604,11 @@ fn pick<T>(not: bool, yes: T, no: T) -> T {
 /// (`argisrow` false), a `BooleanTest`, `makeXmlExpr(IS_DOCUMENT, NULL,
 /// NIL, list_make1($1), @2)` (whose `xmloption` is 0, `XMLOPTION_DOCUMENT`)
 /// or `makeFuncCall(SystemFuncName("is_normalized"), args,
-/// COERCE_SQL_SYNTAX, @2)` with the form as `makeStringConst` at its token;
-/// with `negated`, `makeNotExpr` over it at the same location.
+/// COERCE_SQL_SYNTAX, @2)` with the form as `makeStringConst` at its token,
+/// or `makeJsonIsPredicate($1, format, type, unique, @1)`
+/// (parser/json.rs's [`json_is_predicate`]: `location` is then the
+/// operand's first token, [`Parser::operand_start`]); with `negated`,
+/// `makeNotExpr` over it at the same location.
 fn test_node(arg: Box<Node>, test: Test, negated: bool, location: i32) -> Result<Box<Node>> {
     let node = match test {
         Test::Null(nulltesttype) => node::Node::NullTest(Box::new(NullTest {
@@ -640,6 +656,9 @@ fn test_node(arg: Box<Node>, test: Test, negated: bool, location: i32) -> Result
                 location,
                 ..FuncCall::default()
             }))
+        }
+        Test::Json(item_type, unique_keys) => {
+            json_is_predicate(arg, item_type, unique_keys, location)
         }
     };
     let node = Box::new(Node { node: Some(node) });
@@ -728,6 +747,7 @@ impl<'a> Parser<'a> {
     fn start_operators(&self) -> Box<Operators<'a>> {
         Box::new(Operators {
             operands: Vec::new(),
+            start: self.peek().map_or(self.sql.len(), |t| t.span.start),
             pending: Vec::new(),
             done: false,
             more: false,
@@ -1494,6 +1514,7 @@ impl<'a> Parser<'a> {
                 kind,
                 start: ops.operands.len(),
                 first,
+                element: first,
             }),
             prefix: false,
             rank,
@@ -1628,6 +1649,14 @@ impl<'a> Parser<'a> {
                         return Err(self.syntax(Some(token)));
                     }
                     self.bump();
+                    let next = self.peek().map_or(self.sql.len(), |t| t.span.start);
+                    if let Some(Pending {
+                        name: OpName::Open(open),
+                        ..
+                    }) = ops.pending.last_mut()
+                    {
+                        open.element = next;
+                    }
                     return Ok(false);
                 }
                 Some(_) => self.reduce(ops)?,
@@ -1869,7 +1898,7 @@ impl<'a> Parser<'a> {
         let (test, negated) = match symbol {
             "ISNULL" => (Test::Null(NullTestType::IsNull), false),
             "NOTNULL" => (Test::Null(NullTestType::IsNotNull), false),
-            _ => match self.read_is_form(token)? {
+            _ => match self.read_is_form()? {
                 IsForm::Postfix(test, negated) => (test, negated),
                 IsForm::Distinct(kind) => {
                     ops.pending.push(Pending {
@@ -1887,8 +1916,44 @@ impl<'a> Parser<'a> {
         };
         let offset = token.span.start;
         let height = self.bounded_height(height + 1 + usize::from(negated), offset)?;
-        let form = test_node(arg, test, negated, offset_i32(offset)?)?;
+        let location = match test {
+            Test::Json(..) => self.operand_start(ops, offset)?,
+            _ => offset,
+        };
+        let form = test_node(arg, test, negated, offset_i32(location)?)?;
         self.push_form(ops, form, height)
+    }
+
+    /// The byte offset of the first token of the operand on top, which an
+    /// IS form at `is` takes (M2e-12): gram.y's `@1` of the `IS JSON`
+    /// rule. [`Parser::reduce_before`] at IS's level ran, so what is still
+    /// pending binds less tightly than IS, and the operand starts right
+    /// after it: after a prefix `NOT` (`NOT_LA`), `AND` or `OR` (one token
+    /// each), after an IN list's `(` or last `,` or ANY's `(`
+    /// ([`Open::element`]), or, with nothing pending, where the whole
+    /// expression does ([`Operators::start`]: `- a`, `x + (a)` and
+    /// `a IS NULL` start at their first token). A BETWEEN reading its lower
+    /// bound is a barrier too, but `b_expr` has no IS JSON
+    /// ([`Parser::b_expr_is_form`] rejected it). Anything else here is a
+    /// bug: an internal error, never a wrong location.
+    fn operand_start(&self, ops: &Operators<'a>, is: usize) -> Result<usize> {
+        let Some(top) = ops.pending.last() else {
+            return Ok(ops.start);
+        };
+        match &top.name {
+            OpName::Open(open) => Ok(open.element),
+            OpName::Not | OpName::And | OpName::Or => {
+                let after = self.tokens.partition_point(|t| t.span.start <= top.offset);
+                Ok(self
+                    .tokens
+                    .get(after)
+                    .map_or(self.sql.len(), |t| t.span.start))
+            }
+            _ => Err(internal(
+                is,
+                "an IS form over an operator that binds tighter",
+            )),
+        }
     }
 
     /// A postfix form just built (an IS form, an IN list, an ANY form), of
@@ -2119,9 +2184,10 @@ impl<'a> Parser<'a> {
     /// NULL` at the second `NOT`, and `SELECT a IS NOT LIKE b` at `NOT`,
     /// which is `NOT_LA` there).
     ///
-    /// `IS [NOT] JSON ...` (`JsonIsPredicate`) is M2e: Unsupported at the
-    /// `IS`.
-    fn read_is_form(&mut self, is: &Token) -> Result<IsForm> {
+    /// `[NOT] JSON ...` (M2e-12) is read by parser/json.rs's
+    /// [`Parser::read_json_predicate`]: `IS NOT JSON` is a `NOT` over the
+    /// predicate.
+    fn read_is_form(&mut self) -> Result<IsForm> {
         let not = self.peek().is_some_and(|t| is_keyword(t, PgToken::Not));
         if not {
             self.bump();
@@ -2169,7 +2235,10 @@ impl<'a> Parser<'a> {
                 let kind = pick(not, AExprKind::AexprDistinct, AExprKind::AexprNotDistinct);
                 return Ok(IsForm::Distinct(kind));
             }
-            PgToken::Json => return Err(self.unsupported(is, "an IS JSON predicate")),
+            PgToken::Json => {
+                let (item_type, unique) = self.read_json_predicate()?;
+                return Ok(IsForm::Postfix(Test::Json(item_type, unique), not));
+            }
             _ => return Err(self.syntax(token)),
         };
         self.bump();
@@ -2629,7 +2698,8 @@ mod tests {
     use crate::error::Error;
     use crate::protobuf::{
         a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, Boolean,
-        BooleanTest, CoercionForm, CollateClause, ColumnRef, Float, FuncCall, Integer, List, Node,
+        BooleanTest, CoercionForm, CollateClause, ColumnRef, Float, FuncCall, Integer,
+        JsonEncoding, JsonFormat, JsonFormatType, JsonIsPredicate, JsonValueType, List, Node,
         NullTest, NullTestType, ParamRef, String as PgString, TypeCast, TypeName, XmlExpr,
         XmlExprOp, XmlOptionType,
     };
@@ -3891,21 +3961,176 @@ mod tests {
         }
     }
 
-    /// `IS [NOT] JSON ...` (`json_predicate_type_constraint`) is M2e: valid,
-    /// not built, so Unsupported at the `IS`, never Syntax and never Ok.
+    /// `makeNode(JsonIsPredicate)` (M2e-12): the format
+    /// `makeJsonFormat(JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1)`, at gram.y's
+    /// `@1`, the first token of the operand.
+    fn json_is(arg: Node, item_type: JsonValueType, unique_keys: bool, location: i32) -> Node {
+        wrap(node::Node::JsonIsPredicate(Box::new(JsonIsPredicate {
+            expr: Some(Box::new(arg)),
+            format: Some(JsonFormat {
+                format_type: JsonFormatType::JsFormatDefault.into(),
+                encoding: JsonEncoding::JsEncDefault.into(),
+                location: -1,
+            }),
+            item_type: item_type.into(),
+            unique_keys,
+            location,
+        })))
+    }
+
+    /// M2e-12: `a_expr IS [NOT] json_predicate_type_constraint
+    /// json_key_uniqueness_constraint_opt %prec IS`, a `JsonIsPredicate` at
+    /// the operand's first token (a `(` too, a prefix minus, the left
+    /// operand of a tighter operator), and `IS NOT` a `BoolExpr` NOT over
+    /// it at the same byte. It chains with the IS forms and takes a cast
+    /// over the whole form. Each tree is the one the oracle dumps (pg_query
+    /// 6.1.1).
     #[test]
-    fn is_json_stays_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a IS JSON", 9),
-            ("SELECT a is json", 9),
-            ("SELECT a IS NOT JSON", 9),
-            ("SELECT a IS JSON OBJECT", 9),
-            ("SELECT a IS NOT JSON ARRAY", 9),
-            ("SELECT a IS JSON garbage", 9),
-            ("SELECT a OR b IS JSON", 14),
-            ("SELECT a IS NULL IS JSON", 17),
+    fn is_json_trees_match_the_oracle_dump() {
+        use JsonValueType::{JsTypeAny as Any, JsTypeArray as Array};
+        use JsonValueType::{JsTypeObject as Object, JsTypeScalar as Scalar};
+        let (a, b, c) = (|at| col("a", at), |at| col("b", at), |at| col("c", at));
+        for (sql, want) in [
+            ("SELECT a IS JSON", json_is(a(7), Any, false, 7)),
+            ("SELECT a is json", json_is(a(7), Any, false, 7)),
+            ("SELECT a IS JSON VALUE", json_is(a(7), Any, false, 7)),
+            ("SELECT a IS JSON ARRAY", json_is(a(7), Array, false, 7)),
+            ("SELECT a IS JSON OBJECT", json_is(a(7), Object, false, 7)),
+            ("SELECT a IS JSON SCALAR", json_is(a(7), Scalar, false, 7)),
+            ("SELECT a IS JSON WITH UNIQUE", json_is(a(7), Any, true, 7)),
+            (
+                "SELECT a IS JSON WITH UNIQUE KEYS",
+                json_is(a(7), Any, true, 7),
+            ),
+            (
+                "SELECT a IS JSON WITHOUT UNIQUE",
+                json_is(a(7), Any, false, 7),
+            ),
+            (
+                "SELECT a IS JSON SCALAR WITHOUT UNIQUE KEYS",
+                json_is(a(7), Scalar, false, 7),
+            ),
+            ("SELECT a IS NOT JSON", not(json_is(a(7), Any, false, 7), 7)),
+            (
+                "SELECT a IS NOT JSON OBJECT WITH UNIQUE KEYS",
+                not(json_is(a(7), Object, true, 7), 7),
+            ),
+            // The location is the operand's first token: `(`, the minus
+            // (a folded constant's too), the tighter operator's left one.
+            ("SELECT (a) IS JSON", json_is(a(8), Any, false, 7)),
+            ("SELECT -1 IS JSON", json_is(int(-1, 7), Any, false, 7)),
+            (
+                "SELECT - a IS JSON",
+                json_is(op("-", None, a(9), 7), Any, false, 7),
+            ),
+            (
+                "SELECT x + (a) IS JSON SCALAR",
+                json_is(bin("+", col("x", 7), a(12), 9), Scalar, false, 7),
+            ),
+            (
+                "SELECT a = b IS JSON ARRAY WITHOUT UNIQUE KEYS",
+                json_is(bin("=", a(7), b(11), 9), Array, false, 7),
+            ),
+            // What binds less tightly than IS stays pending: the operand
+            // starts after NOT, AND, OR, an IN list's `(` or `,`, ANY's `(`.
+            (
+                "SELECT NOT a IS JSON",
+                not(json_is(a(11), Any, false, 11), 7),
+            ),
+            (
+                "SELECT a AND b IS NOT JSON",
+                and(vec![a(7), not(json_is(b(13), Any, false, 13), 13)], 9),
+            ),
+            (
+                "SELECT a OR NOT b IS JSON",
+                or(vec![a(7), not(json_is(b(16), Any, false, 16), 12)], 9),
+            ),
+            (
+                "SELECT a IN (b, c IS JSON)",
+                in_list("=", a(7), vec![b(13), json_is(c(16), Any, false, 16)], 9),
+            ),
+            (
+                "SELECT a = ANY (b IS JSON)",
+                sub_op(false, &["="], a(7), json_is(b(16), Any, false, 16), 9),
+            ),
+            // Chains: each form is built at once, over the one before.
+            (
+                "SELECT a IS JSON IS NOT JSON ARRAY",
+                not(json_is(json_is(a(7), Any, false, 7), Array, false, 7), 7),
+            ),
+            (
+                "SELECT a IS NULL IS JSON",
+                json_is(null_test(a(7), NullTestType::IsNull, 9), Any, false, 7),
+            ),
+            (
+                "SELECT a IS JSON IS NULL",
+                null_test(json_is(a(7), Any, false, 7), NullTestType::IsNull, 17),
+            ),
+            (
+                "SELECT a IS JSON = b",
+                bin("=", json_is(a(7), Any, false, 7), b(19), 17),
+            ),
+            (
+                "SELECT a IS JSON::int",
+                int4_cast(json_is(a(7), Any, false, 7), 18, 16),
+            ),
         ] {
-            unsupported_at(sql, offset);
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+        // A keyword after the form that the form does not take is the
+        // target's label.
+        for (sql, name) in [
+            ("SELECT a IS JSON keys", "keys"),
+            ("SELECT a IS JSON VALUE VALUE", "value"),
+            ("SELECT a IS JSON UNIQUE", "unique"),
+            ("SELECT a IS JSON WITH UNIQUE KEYS KEYS", "keys"),
+            ("SELECT a IS NOT JSON OBJECT x", "x"),
+            ("SELECT a IS JSON VALUE", ""),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+        }
+    }
+
+    /// M2e-12: what the oracle rejects around `IS JSON`, at the byte named.
+    /// gram.y has the rule in `a_expr` only: in a BETWEEN's lower bound and
+    /// in a SQL-syntax function's `b_expr` (POSITION) it is the error at
+    /// `JSON`. `WITH` and `WITHOUT` need `UNIQUE` (`WITH TIME`,
+    /// `WITHOUT TIME` and `WITH ORDINALITY` are scan.l's `WITH_LA`,
+    /// `WITHOUT_LA`: no form takes them); the commented-out
+    /// `a_expr json_format_clause IS ...` is not in gram.y; the form is no
+    /// `c_expr`; it is `%nonassoc` with a pending `IS DISTINCT FROM`.
+    #[test]
+    fn is_json_rejections_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT a BETWEEN b IS JSON AND c", 22),
+            ("SELECT a BETWEEN b IS NOT JSON AND c", 26),
+            ("SELECT a BETWEEN b IS NOT JSON OBJECT AND c", 26),
+            ("SELECT a BETWEEN (b) IS JSON AND c", 24),
+            ("SELECT a BETWEEN f(b) IS JSON AND c", 25),
+            ("SELECT position(a IS JSON in b)", 21),
+            ("SELECT position(a in b IS JSON)", 26),
+            ("SELECT a IS JSON WITH", 21),
+            ("SELECT a IS JSON OBJECT WITH", 28),
+            ("SELECT a IS JSON WITHOUT", 24),
+            ("SELECT a IS JSON WITH KEYS", 22),
+            ("SELECT a IS JSON WITHOUT KEYS", 25),
+            ("SELECT a IS JSON WITH TIME", 17),
+            ("SELECT a IS JSON WITHOUT TIME", 17),
+            ("SELECT a IS JSON WITH ORDINALITY", 17),
+            ("SELECT a IS JSON WITH UNIQUE KEYS WITH UNIQUE", 34),
+            ("SELECT a IS JSON FORMAT JSON", 17),
+            ("SELECT a FORMAT JSON IS JSON", 9),
+            ("SELECT a IS JSON[1]", 16),
+            ("SELECT a IS JSON.b", 16),
+            ("SELECT a IS NOT JSON ARRAY[1]", 26),
+            ("SELECT a IS JSON WITH UNIQUE KEYS[1]", 33),
+            ("SELECT a IS DISTINCT FROM b IS JSON", 28),
+            ("SELECT a IS NOT NOT JSON", 16),
+            ("SELECT a IS JSON ARRAY ARRAY", 23),
+            ("SELECT a IS JSON SCALAR ARRAY", 24),
+            ("SELECT a IS JSON OVERLAPS b", 17),
+        ] {
+            syntax_at(sql, offset);
         }
     }
 

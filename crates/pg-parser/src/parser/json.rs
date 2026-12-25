@@ -19,7 +19,8 @@
 //!
 //! Lane: M2e-10 (the constructors and aggregates, built here), M2e-11
 //! (`JSON_QUERY`, `JSON_EXISTS`, `JSON_VALUE`, built here) and M2e-12
-//! (`IS JSON`, still Unsupported in parser/operators.rs's `read_is_form`). parser/expr.rs
+//! (`IS JSON`: its keywords and node here, its precedence in
+//! parser/operators.rs's `test_step`). parser/expr.rs
 //! routes each keyword here only before `(` ([`Parser::parse_c_expr`]):
 //! alone each is a column (`SELECT json_object`, `json_object.a`).
 //!
@@ -90,6 +91,24 @@
 //! no `KEY k VALUE v` (gram.y comments it out): `key 'a' value 1` is the
 //! typed literal `key 'a'` as the key.
 //!
+//! **Built (M2e-12):** `a_expr IS [NOT] json_predicate_type_constraint
+//! json_key_uniqueness_constraint_opt %prec IS`
+//! ([`Parser::read_json_predicate`], [`json_is_predicate`]): a
+//! `JsonIsPredicate` (the default `JsonFormat`, `item_type`
+//! `JS_TYPE_ANY` for `JSON` and `JSON VALUE`, else `OBJECT`, `ARRAY`,
+//! `SCALAR`, `unique_keys` true after `WITH UNIQUE [KEYS]`) at gram.y's
+//! `@1`, the operand's first token; `IS NOT` is `makeNotExpr` over it at
+//! the same byte. Bison shifts each keyword the rules can take, so a
+//! keyword after one is the type or the clause, never a label (`a IS
+//! JSON VALUE` is no target named `value`; `a IS JSON VALUE VALUE` is);
+//! `WITH` and `WITHOUT` need `UNIQUE`. The form is an `a_expr` at IS's
+//! level, built at once over the operand, so it chains with the IS forms
+//! as they do; `b_expr` has no rule for it, so in a BETWEEN's lower bound
+//! and in [`Parser::parse_b_expr`] it is the oracle's syntax error at
+//! `JSON` (parser/operators.rs's `b_expr_is_form`). One node higher than
+//! its operand (`JsonFormat` is no Node), two with the `NOT`; no nesting
+//! level, as the other IS forms.
+//!
 //! **What may follow.** Each is a `func_expr` with no indirection: `.`,
 //! `[` and `(` after it are syntax errors at them; after an aggregate so
 //! are `WITHIN` and a second `FILTER` (no rule takes them). `::` casts it.
@@ -131,6 +150,12 @@
 //! JSON_VALUE nested in the context item, in a PASSING value and in
 //! `DEFAULT ... ON ERROR`, 303 levels each (865 B a level, one level
 //! each: D-c does not apply; in PASSING the height bound allows 128).
+//! M2e-12 (same probe): `((a IS JSON) IS JSON ...)` 361 levels (726 B a
+//! level, the `(`'s); a chain `a IS JSON IS JSON ...` opens no level, and
+//! only its drop recurses: 996 predicates (263 B each), 403 of `IS NOT
+//! JSON OBJECT WITH UNIQUE KEYS` (650 B, two nodes each). D-c does not
+//! apply. Plain parentheses around `a`: 375 levels (699 B) before and
+//! after M2e-12.
 
 use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_col_label, is_type_function_name};
@@ -142,10 +167,10 @@ use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, CoercionForm, FuncCall, JsonAggConstructor, JsonArgument, JsonArrayAgg,
     JsonArrayConstructor, JsonArrayQueryConstructor, JsonBehavior, JsonBehaviorType, JsonEncoding,
-    JsonExprOp, JsonFormat, JsonFormatType, JsonFuncExpr, JsonKeyValue, JsonObjectAgg,
-    JsonObjectConstructor, JsonOutput, JsonParseExpr, JsonQuotes, JsonReturning, JsonScalarExpr,
-    JsonSerializeExpr, JsonValueExpr, JsonWrapper, Node, String as PgString, Token as PgToken,
-    TypeName,
+    JsonExprOp, JsonFormat, JsonFormatType, JsonFuncExpr, JsonIsPredicate, JsonKeyValue,
+    JsonObjectAgg, JsonObjectConstructor, JsonOutput, JsonParseExpr, JsonQuotes, JsonReturning,
+    JsonScalarExpr, JsonSerializeExpr, JsonValueExpr, JsonValueType, JsonWrapper, Node,
+    String as PgString, Token as PgToken, TypeName,
 };
 
 /// The form being read, by its keyword.
@@ -421,6 +446,26 @@ fn default_format() -> JsonFormat {
     }
 }
 
+/// gram.y's `IS [NOT] JSON` rule (M2e-12): `makeJsonIsPredicate($1,
+/// format, type, unique, @1)`, the format `makeJsonFormat(
+/// JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1)`, at `location`, the operand's
+/// first token. Off the recursion: a builder of a `Node`.
+#[inline(never)]
+pub(super) fn json_is_predicate(
+    expr: Box<Node>,
+    item_type: JsonValueType,
+    unique_keys: bool,
+    location: i32,
+) -> node::Node {
+    node::Node::JsonIsPredicate(Box::new(JsonIsPredicate {
+        expr: Some(expr),
+        format: Some(default_format()),
+        item_type: item_type.into(),
+        unique_keys,
+        location,
+    }))
+}
+
 /// `makeJsonValueExpr(expr, NULL, format)`.
 fn value_expr(expr: Box<Node>, format: JsonFormat) -> Box<JsonValueExpr> {
     Box::new(JsonValueExpr {
@@ -431,6 +476,44 @@ fn value_expr(expr: Box<Node>, format: JsonFormat) -> Box<JsonValueExpr> {
 }
 
 impl Parser<'_> {
+    /// The `JSON` at the cursor and the keywords of gram.y's
+    /// `json_predicate_type_constraint json_key_uniqueness_constraint_opt`
+    /// after it (M2e-12): `JSON [VALUE | ARRAY | OBJECT | SCALAR]`, then
+    /// `[WITH | WITHOUT UNIQUE [KEYS]]`; the item type and whether keys
+    /// must be unique, the cursor past the last keyword. Bison shifts each
+    /// keyword these rules take, so none is a label here. After `WITH` or
+    /// `WITHOUT` anything but `UNIQUE` is the oracle's syntax error at it
+    /// (`a IS JSON WITH KEYS` at KEYS, `a IS JSON WITHOUT` at the end);
+    /// `WITH TIME` and `WITH ORDINALITY` are `WITH_LA` (`WITHOUT TIME`
+    /// `WITHOUT_LA`), which no rule here takes. Reads no expression.
+    pub(super) fn read_json_predicate(&mut self) -> Result<(JsonValueType, bool)> {
+        self.bump();
+        let at = |p: &Self, id: PgToken| p.peek().is_some_and(|t| is_keyword(t, id));
+        let item_type = if at(self, PgToken::ObjectP) {
+            Some(JsonValueType::JsTypeObject)
+        } else if at(self, PgToken::Array) {
+            Some(JsonValueType::JsTypeArray)
+        } else if at(self, PgToken::Scalar) {
+            Some(JsonValueType::JsTypeScalar)
+        } else if at(self, PgToken::ValueP) {
+            Some(JsonValueType::JsTypeAny)
+        } else {
+            None
+        };
+        if item_type.is_some() {
+            self.bump();
+        }
+        let with = at(self, PgToken::With);
+        if with || at(self, PgToken::Without) {
+            self.bump();
+            self.expect_json_keyword(PgToken::Unique)?;
+            if at(self, PgToken::Keys) {
+                self.bump();
+            }
+        }
+        Ok((item_type.unwrap_or(JsonValueType::JsTypeAny), with))
+    }
+
     /// The SQL/JSON constructor, function or aggregate at the cursor:
     /// `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`,
     /// `JSON`, `JSON_SCALAR`, `JSON_SERIALIZE`, `JSON_QUERY`, `JSON_EXISTS`
@@ -2373,9 +2456,48 @@ mod tests {
         }
     }
 
+    /// M2e-12: `IS [NOT] JSON` in the JSON forms' expressions, as the
+    /// oracle takes it (the trees: corpus/sql/m2e/json_is.sql). A key
+    /// before `:` is an `a_expr`, so `a IS JSON : 1` is a key; before
+    /// `VALUE` it is a `c_expr`, and the predicate's own `JSON VALUE` takes
+    /// the `VALUE` first, so the oracle rejects `a IS JSON VALUE 1` and
+    /// `(a) IS JSON VALUE 1` at the `1`. Each keyword the predicate takes
+    /// is its own before the form's (`json(a IS JSON WITH UNIQUE WITH
+    /// UNIQUE)`); `FORMAT JSON` after it is a `json_value_expr`'s, where
+    /// one may follow, and no key's (the error at FORMAT).
+    #[test]
+    fn is_json_in_json_forms() {
+        for sql in [
+            "SELECT json_value(a IS JSON, '$')",
+            "SELECT json_value(a IS JSON FORMAT JSON, '$')",
+            "SELECT json_value(a, '$' PASSING b IS JSON AS x DEFAULT c IS JSON ON ERROR)",
+            "SELECT json_object(a IS JSON : 1)",
+            "SELECT json_object(a IS JSON VALUE : 1)",
+            "SELECT json_object((a IS JSON) VALUE 1)",
+            "SELECT json_object(k : a IS JSON WITH UNIQUE KEYS WITH UNIQUE KEYS)",
+            "SELECT json(a IS JSON WITH UNIQUE WITH UNIQUE)",
+            "SELECT json_array(a IS JSON SCALAR FORMAT JSON)",
+            "SELECT json_arrayagg(a IS JSON ORDER BY b IS JSON)",
+            "SELECT json_objectagg(a IS JSON : b IS NOT JSON)",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
+        }
+        for (sql, error) in [
+            ("SELECT json_object(a IS JSON VALUE 1)", syntax("1", 35)),
+            ("SELECT json_object((a) IS JSON VALUE 1)", syntax("1", 37)),
+            (
+                "SELECT json_object(a IS JSON FORMAT JSON : 1)",
+                syntax("FORMAT", 29),
+            ),
+        ] {
+            assert_eq!(parse(sql).map(|_| ()), Err(error), "{sql}");
+        }
+    }
+
     /// What the oracle accepts that is M3 (a window, a FROM, a set
-    /// operation, a TABLE, VALUES or WITH query), or M2e-12 (`IS JSON`):
-    /// Unsupported, never Ok.
+    /// operation, a TABLE, VALUES or WITH query): Unsupported, never Ok.
+    /// (M2e-12 built `IS JSON`, whose row `json_value(a IS JSON, '$')` was
+    /// here: see [`is_json_in_json_forms`].)
     #[test]
     fn unbuilt_json_forms_are_unsupported() {
         for (sql, offset) in [
@@ -2390,8 +2512,8 @@ mod tests {
             ("SELECT json_array((select 1) union select 2)", 29),
             ("SELECT json_array((select 1) order by 1)", 29),
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
-            // were here; M3's FROM and OVER and M2e-12's IS JSON in each of
-            // their expressions stay unbuilt.
+            // were here; M3's FROM and OVER in each of their expressions
+            // stay unbuilt.
             ("SELECT json_value((select a from t), '$')", 28),
             ("SELECT json_value(a, (select '$' from t))", 33),
             (
@@ -2406,7 +2528,6 @@ mod tests {
                 "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t) ON EMPTY)",
                 57,
             ),
-            ("SELECT json_value(a IS JSON, '$')", 20),
             ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),
         ] {
             let result = parse(sql);
@@ -2515,7 +2636,7 @@ mod tests {
         mark: &'static str,
     }
 
-    pub(super) const SHAPES: [Shape; 14] = [
+    pub(super) const SHAPES: [Shape; 17] = [
         // JsonObjectConstructor over a JsonKeyValue Node.
         Shape {
             name: "object",
@@ -2653,6 +2774,38 @@ mod tests {
             doubled: false,
             mark: "(",
         },
+        // M2e-12: a chain `a IS JSON IS JSON ...`, each a JsonIsPredicate
+        // over the one before, built at once: no nesting level (no `(`),
+        // so only the height bounds it.
+        Shape {
+            name: "is-json-chain",
+            open: "",
+            close: " IS JSON",
+            height: 1,
+            parens: 0,
+            doubled: false,
+            mark: " IS",
+        },
+        // ... `IS NOT JSON`: a NOT over each, two high.
+        Shape {
+            name: "is-not-json-chain",
+            open: "",
+            close: " IS NOT JSON OBJECT WITH UNIQUE KEYS",
+            height: 2,
+            parens: 0,
+            doubled: false,
+            mark: " IS",
+        },
+        // `((a IS JSON) IS JSON ...)`: a parenthesis is no node.
+        Shape {
+            name: "is-json-paren",
+            open: "(",
+            close: " IS JSON)",
+            height: 1,
+            parens: 1,
+            doubled: false,
+            mark: "(",
+        },
     ];
 
     pub(super) fn shape_named(name: &str) -> &'static Shape {
@@ -2672,17 +2825,25 @@ mod tests {
     }
 
     /// The most levels of `shape` that `max_depth` allows: each level adds
-    /// its height and opens its parentheses.
+    /// its height and opens its parentheses (an IS JSON chain none).
     fn bound(shape: &Shape, max_depth: usize) -> usize {
-        (max_depth / shape.height).min(max_depth / shape.parens)
+        let by_parens = max_depth.checked_div(shape.parens).unwrap_or(usize::MAX);
+        (max_depth / shape.height).min(by_parens)
     }
 
     /// The error one level past [`bound`]: RecursionLimit at the `(` past
     /// `max_depth` levels if there is one, else (the height bound) at the
     /// outermost form's keyword, or for `array-sublink` at the node of its
-    /// outermost level that goes past.
+    /// outermost level that goes past; for an IS JSON chain, at the `IS`
+    /// of the first predicate past the bound (it is built at once).
     fn past_bound(shape: &Shape, max_depth: usize, n: usize) -> Option<usize> {
         let sql = nested(shape, n);
+        if shape.parens == 0 {
+            return sql
+                .match_indices(shape.mark)
+                .nth(bound(shape, max_depth))
+                .map(|(i, _)| i + 1);
+        }
         if n * shape.parens > max_depth {
             let nth = if shape.doubled {
                 max_depth / 2
@@ -2903,7 +3064,7 @@ mod tests {
                 shape.name,
                 SMALL_STACK / 1024,
                 SMALL_STACK / ok,
-                SMALL_STACK / (ok * shape.parens)
+                SMALL_STACK / (ok * shape.parens.max(1))
             );
         }
     }

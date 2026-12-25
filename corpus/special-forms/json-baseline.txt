@@ -28,11 +28,11 @@ alone:json-arrayagg-clauses unsupported=0
 alone:json-parse-unique unsupported=0
 alone:json-serialize-returning unsupported=0
 alone:json-value-behaviors unsupported=0
-alone:is-json unsupported=2
-alone:total unsupported=2
+alone:is-json unsupported=0
+alone:total unsupported=0
 
-# Family op: the form as an operand in each of the 222 operand slots of the M2d
-# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
 op:json-object unsupported=1
 op:json-array unsupported=0
 op:json-scalar unsupported=0
@@ -56,11 +56,11 @@ op:json-arrayagg-clauses unsupported=1
 op:json-parse-unique unsupported=1
 op:json-serialize-returning unsupported=1
 op:json-value-behaviors unsupported=1
-op:is-json unsupported=172
-op:total unsupported=187
+op:is-json unsupported=0
+op:total unsupported=15
 
-# Family operand: each of the 2011 operand kinds in each {} slot of the form =
-# slots x 2011 cases per line.
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
 operand:json-object unsupported=112
 operand:json-array unsupported=108
 operand:json-scalar unsupported=112
@@ -84,8 +84,8 @@ operand:json-arrayagg-clauses unsupported=338
 operand:json-parse-unique unsupported=112
 operand:json-serialize-returning unsupported=112
 operand:json-value-behaviors unsupported=448
-operand:is-json unsupported=1655
-operand:total unsupported=6327
+operand:is-json unsupported=112
+operand:total unsupported=4784
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
@@ -112,5 +112,5 @@ kw:json-arrayagg-clauses unsupported=32
 kw:json-parse-unique unsupported=30
 kw:json-serialize-returning unsupported=30
 kw:json-value-behaviors unsupported=30
-kw:is-json unsupported=1964
-kw:total unsupported=2662
+kw:is-json unsupported=30
+kw:total unsupported=728

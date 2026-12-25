@@ -27,8 +27,8 @@ alone:xmlexists unsupported=0
 alone:xmlexists-by-ref unsupported=0
 alone:total unsupported=0
 
-# Family op: the form as an operand in each of the 222 operand slots of the M2d
-# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
 op:xmlconcat unsupported=0
 op:xmlelement unsupported=0
 op:xmlelement-bare unsupported=0
@@ -51,8 +51,8 @@ op:xmlexists unsupported=1
 op:xmlexists-by-ref unsupported=1
 op:total unsupported=6
 
-# Family operand: each of the 2011 operand kinds in each {} slot of the form =
-# slots x 2011 cases per line.
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
 operand:xmlconcat unsupported=250
 operand:xmlelement unsupported=125
 operand:xmlelement-bare unsupported=0

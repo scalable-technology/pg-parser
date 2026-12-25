@@ -6,7 +6,8 @@
 //! Each row has a stable id, a [`Shape`] and its SQL text. Later M2d slices
 //! extend this table; they never add a second one. (The review fix of M2d
 //! added 22 rows, A2: the other BETWEEN, ESCAPE and IS spellings, prefix
-//! `NOT_LA`, and more operator and quantifier mixes.)
+//! `NOT_LA`, and more operator and quantifier mixes. M2e-12 added 7: `IS
+//! [NOT] JSON` with each type and uniqueness clause.)
 //!
 //! Since M2e-0b the table, its operand slots ([`operand_slots`],
 //! [`case_operand`]) and operand kinds ([`operand_kinds`]) are in
@@ -19,8 +20,8 @@
 //! the text, as one complete statement in two variants, and parses each case
 //! with both parsers. It also writes each form alone, in two variants.
 //! [`pg_parser_oracle::classify`] (the same function `check --mode parse`
-//! uses) sorts each case into a bucket. 84 forms x (84 op2 forms + the form
-//! alone) x 2 variants = 14280 cases: 14112 pairs and 168 single forms.
+//! uses) sorts each case into a bucket. 91 forms x (91 op2 forms + the form
+//! alone) x 2 variants = 16744 cases: 16562 pairs and 182 single forms.
 //!
 //! # Shapes
 //!
@@ -100,7 +101,7 @@
 //! more keywords: `AS c`, `COLLATE c` (`any_name`) and `FROM c` are valid,
 //! `AS 1`, `COLLATE 1` and `FROM 1` are not.
 //!
-//! 84 forms x 491 keywords x 2 spellings x 2 variants = 164976 cases,
+//! 91 forms x 491 keywords x 2 spellings x 2 variants = 178724 cases,
 //! 1964 a form. Every case runs (no sampling): about 9 s on a debug build
 //! (aarch64), so no sampling rule is needed.
 //!
@@ -146,8 +147,8 @@
 //! that reduced past the barrier, or a label inside the list, would show
 //! as a mismatch or a fail-open.
 //!
-//! (12 ternary + 12 list forms) x 84 op2 forms x 2 variants = 4032 cases,
-//! 168 a form.
+//! (12 ternary + 12 list forms) x 91 op2 forms x 2 variants = 4368 cases,
+//! 182 a form.
 //!
 //! # Every operand kind in every operand slot (the M2d review fix)
 //!
@@ -167,7 +168,7 @@
 //!   `k.l`; each `Prefix` form over `k` (`- k`, `NOT between . k`) and
 //!   each `Postfix` form (`k IS NULL`, `k ::int`); and every kwlist.h
 //!   keyword (lower case) alone (`default`, `abort`) and in three call
-//!   shapes, `kw(k)`, `kw(k, 1)` and `kw()`. 2011 kinds.
+//!   shapes, `kw(k)`, `kw(k, 1)` and `kw()`. 2018 kinds.
 //! - **slots**: the left operand; each `{}` inside the form (a BETWEEN's
 //!   lower bound, an ESCAPE form's pattern, the first and the later IN
 //!   element, the ANY operand); the right operand (a BETWEEN's upper bound,
@@ -175,9 +176,9 @@
 //!   operand); and, for a ternary form, six contexts in its first `{}`
 //!   ([`LOWER_CONTEXTS`]): after `-`, `m +`, `OPERATOR(+)` and
 //!   `m IS DISTINCT FROM`, before `::int` and `IS DOCUMENT`
-//!   (`SELECT a BETWEEN m + DEFAULT AND b`). 222 slots.
+//!   (`SELECT a BETWEEN m + DEFAULT AND b`). 229 slots.
 //!
-//! No sampling: 222 slots x 2011 kinds = 446442 cases, about 23 s on a
+//! No sampling: 229 slots x 2018 kinds = 462122 cases, about 23 s on a
 //! debug build (aarch64). The keyword kinds are lower case only: the
 //! keyword family above already sweeps both spellings, and the lexer folds
 //! case before the grammar sees a keyword.
@@ -189,7 +190,7 @@
 //!   nests more than a few nodes, so a RecursionLimit would be a bug.
 //! - `unsupported` per op1 form is pinned in
 //!   `corpus/operator-pairs-baseline.txt`, one line `<op1-id> unsupported=<n>`
-//!   per form (all op2 forms and the form alone, both variants: 126 cases a
+//!   per form (all op2 forms and the form alone, both variants: 184 cases a
 //!   line) plus
 //!   `total unsupported=<n>`.
 //! - The keyword family has its own lines in the same file:
@@ -197,10 +198,10 @@
 //!   `kw:total unsupported=<n>`, with the same gate and ratchet. One line
 //!   per form, so the slice that builds a form lowers that form's line.
 //! - The slot family too: `slot:<id> unsupported=<n>` per `Ternary` or
-//!   `List` form (168 cases a line) and `slot:total unsupported=<n>`. A
+//!   `List` form (182 cases a line) and `slot:total unsupported=<n>`. A
 //!   `slot:` line for a form of another shape is an error.
 //! - The operand-kind family: `operand:<id> unsupported=<n>` per form (its
-//!   slots x 2011 kinds a line) and `operand:total unsupported=<n>`.
+//!   slots x 2018 kinds a line) and `operand:total unsupported=<n>`.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
 //! `corpus/keyword-contexts-baseline.txt`: a count above its line fails; a

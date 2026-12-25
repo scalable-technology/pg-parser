@@ -20,9 +20,9 @@
 //! - **alone** (`alone:<id>`, 2 cases a form): `SELECT <form>` and
 //!   `SELECT (<form>)`. The oracle must accept the plain case: a table row
 //!   it rejects fails the test, so a seed cannot be invalid SQL.
-//! - **op** (`op:<id>`, 228 cases a form): the form as an operand of the
+//! - **op** (`op:<id>`, 235 cases a form): the form as an operand of the
 //!   M2d operator forms, with `k`, `l` in its slots. First in each of the
-//!   222 operand slots of `tests/common/operators.rs` (`operand_slots`:
+//!   229 operand slots of `tests/common/operators.rs` (`operand_slots`:
 //!   each form's left, inside and right operands, and six contexts in a
 //!   ternary form's first slot, so the BETWEEN lower bound), written by
 //!   the same `case_operand` as `operator_pairs.rs`' operand-kind family;
@@ -30,7 +30,7 @@
 //!   `- <f>`, `<f> IS JSON`, `<f> IS NOT JSON` and `b IS DISTINCT FROM
 //!   <f>` as the lower bound. gram.y's lower bound is a `b_expr`, which
 //!   takes every c_expr but has no `IS JSON`.
-//! - **operand** (`operand:<id>`, the form's slots x 2011 cases): each
+//! - **operand** (`operand:<id>`, the form's slots x 2018 cases): each
 //!   operand kind of `operand_kinds` (`tests/common/operators.rs`: DEFAULT,
 //!   the constants, a typed literal, a parenthesis, a cast, a subscript, a
 //!   qualified name, each prefix and postfix form, every kwlist.h keyword
@@ -52,7 +52,7 @@
 //!
 //! **Why the op family is here and not in `operator_pairs.rs`.** The M2e-0b
 //! brief also asked `operator_pairs.rs`' operand-kind family to take each
-//! lane form as a kind. Those are exactly the op family's first 222 cases
+//! lane form as a kind. Those are exactly the op family's first 229 cases
 //! a form. Running them there too would run them twice, and pinning them
 //! in `corpus/operator-pairs-baseline.txt` would make every lane slice
 //! edit that one file. So they run once, here, pinned in the lane's file,
@@ -496,8 +496,9 @@ fn cases_compose_as_documented() {
         }
     }
     let op_slots: usize = FORMS.iter().map(|f| operand_slots(f).len()).sum();
-    assert_eq!(op_slots, 222, "the operand slots of the M2d forms");
-    assert_eq!(kinds.len(), 2011, "operand kinds");
+    // M2e-12 added 7 postfix forms (`IS [NOT] JSON ...`): 7 slots, 7 kinds.
+    assert_eq!(op_slots, 229, "the operand slots of the M2d forms");
+    assert_eq!(kinds.len(), 2018, "operand kinds");
 }
 
 /// Family alone: each form alone, plain and in parentheses. The oracle

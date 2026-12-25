@@ -150,6 +150,23 @@ pub const FORMS: &[Form] = &[
     form("is-not-nfc-normalized", Postfix, "IS NOT NFC NORMALIZED"),
     form("is-not-nfd-normalized", Postfix, "IS NOT NFD NORMALIZED"),
     form("is-not-nfkc-normalized", Postfix, "IS NOT NFKC NORMALIZED"),
+    // M2e-12: `IS [NOT] JSON`, each type and uniqueness clause, at IS's
+    // level like the forms above (a b_expr has none of them).
+    form("is-json", Postfix, "IS JSON"),
+    form("is-not-json", Postfix, "IS NOT JSON"),
+    form("is-json-value", Postfix, "IS JSON VALUE"),
+    form("is-json-array", Postfix, "IS JSON ARRAY"),
+    form("is-json-with-unique", Postfix, "IS JSON WITH UNIQUE"),
+    form(
+        "is-json-object-unique-keys",
+        Postfix,
+        "IS JSON OBJECT WITH UNIQUE KEYS",
+    ),
+    form(
+        "is-not-json-scalar-without-unique",
+        Postfix,
+        "IS NOT JSON SCALAR WITHOUT UNIQUE",
+    ),
     form("collate", Postfix, "COLLATE \"C\""),
     form("at-local", Postfix, "AT LOCAL"),
     form("cast", Postfix, "::int"),
