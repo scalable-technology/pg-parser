@@ -1,0 +1,2 @@
+-- M2d-9: AT TIME takes ZONE.
+SELECT a AT TIME
