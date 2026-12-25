@@ -2275,7 +2275,8 @@ pub(super) mod tests {
             "literal_casts" => nest("a(", ") 'x'::b", levels),
             // M2c-12: the innermost expression is a keyword rule's syntax
             // error, raised at the deepest level of each recursion.
-            "parens_case" => nest_around("(", "case 'x'", ")", levels),
+            // (M2e-4: was `case 'x'`; CASE is built and opens a level.)
+            "parens_unique" => nest_around("(", "unique 'x'", ")", levels),
             "literals_star" => nest_around("a(1, ", "*", ") 'x'", levels),
             "typmods_type_func" => nest_around("1::a(", "left", ")", levels),
             "subscripts_value_function" => nest_around("a[", "current_date.a", "]", levels),
@@ -2381,7 +2382,7 @@ pub(super) mod tests {
         // A keyword rule's error at the deepest level (M2c-12): a syntax
         // error within the bound, RecursionLimit past it.
         for shape in [
-            "parens_case",
+            "parens_unique",
             "literals_star",
             "typmods_type_func",
             "subscripts_value_function",
