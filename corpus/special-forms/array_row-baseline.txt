@@ -5,44 +5,56 @@
 # cases parse.
 
 # Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
-alone:array unsupported=2
-alone:array-nested unsupported=2
-alone:array-empty unsupported=2
-alone:row unsupported=2
-alone:row-empty unsupported=2
-alone:row-implicit unsupported=2
-alone:overlaps unsupported=2
-alone:total unsupported=14
+alone:array unsupported=0
+alone:array-nested unsupported=0
+alone:array-empty unsupported=0
+alone:row unsupported=0
+alone:row-empty unsupported=0
+alone:row-implicit unsupported=0
+alone:overlaps unsupported=0
+alone:array-of-arrays unsupported=0
+alone:row-one unsupported=0
+alone:overlaps-explicit unsupported=0
+alone:total unsupported=0
 
 # Family op: the form as an operand in each of the 222 operand slots of the M2d
 # operator forms, and in 6 explicit BETWEEN lower-bound contexts = 228 cases per line.
-op:array unsupported=227
-op:array-nested unsupported=228
-op:array-empty unsupported=227
-op:row unsupported=228
-op:row-empty unsupported=228
-op:row-implicit unsupported=227
-op:overlaps unsupported=227
-op:total unsupported=1592
+op:array unsupported=0
+op:array-nested unsupported=1
+op:array-empty unsupported=0
+op:row unsupported=1
+op:row-empty unsupported=1
+op:row-implicit unsupported=0
+op:overlaps unsupported=0
+op:array-of-arrays unsupported=1
+op:row-one unsupported=1
+op:overlaps-explicit unsupported=1
+op:total unsupported=6
 
 # Family operand: each of the 2011 operand kinds in each {} slot of the form =
 # slots x 2011 cases per line.
-operand:array unsupported=2011
-operand:array-nested unsupported=2011
+operand:array unsupported=1325
+operand:array-nested unsupported=1325
 operand:array-empty unsupported=0
-operand:row unsupported=2011
+operand:row unsupported=1325
 operand:row-empty unsupported=0
-operand:row-implicit unsupported=1771
-operand:overlaps unsupported=1771
-operand:total unsupported=9575
+operand:row-implicit unsupported=1325
+operand:overlaps unsupported=1325
+operand:array-of-arrays unsupported=1325
+operand:row-one unsupported=1325
+operand:overlaps-explicit unsupported=2650
+operand:total unsupported=11925
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
-kw:array unsupported=1964
-kw:array-nested unsupported=1964
-kw:array-empty unsupported=1964
-kw:row unsupported=1964
-kw:row-empty unsupported=1964
-kw:row-implicit unsupported=1964
-kw:overlaps unsupported=1964
-kw:total unsupported=13748
+kw:array unsupported=30
+kw:array-nested unsupported=30
+kw:array-empty unsupported=30
+kw:row unsupported=30
+kw:row-empty unsupported=30
+kw:row-implicit unsupported=30
+kw:overlaps unsupported=30
+kw:array-of-arrays unsupported=30
+kw:row-one unsupported=30
+kw:overlaps-explicit unsupported=30
+kw:total unsupported=300

@@ -230,7 +230,7 @@
 //! | pairs | `.` after `NOT_LA BETWEEN` | `SELECT a IS NULL NOT between . b` | 37 | 0 | `NOT` before `between` is `NOT_LA`, so the BETWEEN form starts and its lower bound starts at `.`, which an expression start leaves Unsupported |
 //! | `slot` | `ALL` in a BETWEEN lower bound | `SELECT a BETWEEN b < ALL (c) AND d` | 12 | 0 | the reported item `SELECT - ALL`: b_expr has no subquery_Op, and `ALL` at an expression start is Unsupported |
 //!
-//! The operand-kind family (293786 of its 446442 cases; the test prints a
+//! The operand-kind family (292932 of its 446442 cases; the test prints a
 //! count per row). Almost all are a call or a construct of a later
 //! milestone; the rest is where pg-parser does not yet prove the oracle's
 //! syntax error, always Unsupported, never accepted:
@@ -242,7 +242,6 @@
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
-//! | `,` of a row after `NOT` | `SELECT not(k, 1) + a` | both | `NOT (k, 1)` is a row (M2e) |
 //! | the operator of a `List` form before `(select` | `SELECT a IN (select)` | both | a subquery (M3) |
 //! | `::` after `SYMMETRIC` | `SELECT a BETWEEN asymmetric::int AND b` | no | the lower bound starts at `::` |
 //! | a binary operator after `NOT` | `SELECT not / a` | no | an operator token at an expression start |
@@ -432,20 +431,6 @@ const REASONS: &[Reason] = &[
         tokens: &["AND", "OR", "BETWEEN", "LIKE", "ILIKE"],
         oracle_ok: false,
         label: "a label keyword before a clause keyword, then a name",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "token inside parentheses",
-        tokens: &[","],
-        oracle_ok: true,
-        label: "a row after NOT (M2e)",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "token inside parentheses",
-        tokens: &[","],
-        oracle_ok: false,
-        label: "a row after NOT, rejected around it",
     },
     Reason {
         family: Family::Operands,
