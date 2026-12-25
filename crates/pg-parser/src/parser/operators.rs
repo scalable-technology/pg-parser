@@ -15,9 +15,12 @@
 //! token, gram.y's `Op` (`||`, `->>`, `@>`, `~`, ...), binary
 //! (`a_expr qual_Op a_expr %prec Op`) and prefix (`qual_Op a_expr
 //! %prec Op`). PostgreSQL 17 has no postfix operator: the oracle rejects
-//! `SELECT a ~` and `SELECT a !` at the end of input. `OPERATOR(...)` and
-//! every operator keyword (`AND`, `IS`, `LIKE`, ...) are not built: they
-//! end the expression where they stand (see [`Parser::end_operators`]).
+//! `SELECT a ~` and `SELECT a !` at the end of input.
+//! **(M2d-3):** the qualified operator, gram.y's other `qual_Op`,
+//! `OPERATOR '(' any_operator ')'`, binary and prefix, at the precedence of
+//! `Op` ([`Parser::read_qual_op`]). Every operator keyword (`AND`, `IS`,
+//! `LIKE`, ...) is not built: it ends the expression where it stands (see
+//! [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -39,6 +42,7 @@
 //! 256 terms is RecursionLimit though PostgreSQL accepts it, and every tree
 //! stays shallow enough to drop and walk on a small stack.
 
+use super::names::is_col_id;
 use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
@@ -220,30 +224,36 @@ fn continuing_keyword(token: &Token) -> Option<&'static str> {
     })
 }
 
+/// The `A_Expr` name of an operator.
+enum OpName<'a> {
+    /// An operator token: `+`, `<>` (for `<>` and `!=`), `||`.
+    Token(&'a str),
+    /// `OPERATOR '(' any_operator ')'`: each `ColId` value, then the
+    /// operator, as gram.y's `any_operator` lists them (`lcons`).
+    Qualified(Vec<String>),
+}
+
 /// An operator read and not reduced yet.
-#[derive(Clone, Copy)]
 struct Pending<'a> {
     /// The `A_Expr` name.
-    name: &'a str,
+    name: OpName<'a>,
     /// A prefix operator (`'+' a_expr`, `'-' a_expr`, `qual_Op a_expr`);
     /// else a binary operator.
     prefix: bool,
     /// Its rank in [`PRECEDENCE`]: the token's for a binary operator,
     /// its rule's `%prec` (`UMINUS`, `Op`) for a prefix one.
     rank: usize,
-    assoc: Associativity,
     /// The byte offset of its token: the `A_Expr`'s location.
     offset: usize,
 }
 
 impl<'a> Pending<'a> {
-    fn new(name: &'a str, symbol: &str, prefix: bool, offset: usize) -> Option<Self> {
-        let (rank, assoc) = precedence(symbol)?;
+    fn new(name: OpName<'a>, symbol: &str, prefix: bool, offset: usize) -> Option<Self> {
+        let (rank, _) = precedence(symbol)?;
         Some(Self {
             name,
             prefix,
             rank,
-            assoc,
             offset,
         })
     }
@@ -256,6 +266,8 @@ struct Operators<'a> {
     pending: Vec<Pending<'a>>,
     /// The expression ended.
     done: bool,
+    /// [`Parser::prefix_step`] read a prefix operator.
+    more: bool,
     /// The error that ends the parse, once one happened.
     error: Option<Error>,
 }
@@ -322,6 +334,7 @@ impl<'a> Parser<'a> {
             operands: Vec::new(),
             pending: Vec::new(),
             done: false,
+            more: false,
             error: None,
         })
     }
@@ -335,24 +348,100 @@ impl<'a> Parser<'a> {
             return false;
         }
         while let Some(token) = self.peek() {
-            let Some((name, symbol)) = prefix_operator(self.sql, token) else {
-                break;
-            };
-            let Some(op) = Pending::new(name, symbol, true, token.span.start) else {
-                ops.error = Some(internal(
-                    token.span.start,
-                    "a prefix rule has no precedence",
-                ));
-                return false;
-            };
-            if let Err(e) = self.enter(token) {
+            if let Err(e) = self.prefix_step(ops, token) {
                 ops.error = Some(e);
                 return false;
             }
-            ops.pending.push(op);
-            self.bump();
+            if !ops.more {
+                break;
+            }
         }
         true
+    }
+
+    /// One prefix operator at `token` (the cursor), opening its nesting
+    /// level: an operator token ([`prefix_operator`]) or `qual_Op`'s
+    /// `OPERATOR '(' any_operator ')'` (`qual_Op a_expr %prec Op`), then
+    /// `ops.more`. Anything else is the operand: `ops.more` is false.
+    fn prefix_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<()> {
+        let (name, symbol) = if self.at_qual_op() {
+            self.enter(token)?;
+            (OpName::Qualified(self.read_qual_op()?), "Op")
+        } else if let Some((name, symbol)) = prefix_operator(self.sql, token) {
+            self.enter(token)?;
+            self.bump();
+            (OpName::Token(name), symbol)
+        } else {
+            ops.more = false;
+            return Ok(());
+        };
+        let op = Pending::new(name, symbol, true, token.span.start)
+            .ok_or_else(|| internal(token.span.start, "a prefix rule has no precedence"))?;
+        ops.pending.push(op);
+        ops.more = true;
+        Ok(())
+    }
+
+    /// `OPERATOR '(' any_operator ')'` at the cursor ([`Parser::at_qual_op`]):
+    /// the `A_Expr` name, and the cursor past the `)`. gram.y:
+    /// `any_operator: all_Op | ColId '.' any_operator`, `all_Op: Op |
+    /// MathOp`, so zero or more `ColId '.'` then one operator token
+    /// ([`binary_operator`], which gives `!=` the name `<>`). A `ColId` is
+    /// IDENT or an unreserved or col_name keyword, its value the name's
+    /// ([`Parser::name_value`]: downcased, quotes removed). The oracle:
+    /// `OPERATOR(pg_catalog.+)` is `["pg_catalog", "+"]`,
+    /// `OPERATOR(a.b.+)` `["a", "b", "+"]`, `OPERATOR("Foo".+)` `["Foo",
+    /// "+"]`, `OPERATOR(coalesce.+)` `["coalesce", "+"]`; it rejects
+    /// `OPERATOR(left.+)` and `OPERATOR(select.+)` at the keyword,
+    /// `OPERATOR()`, `OPERATOR(a)` and `OPERATOR(a.)` at the `)`,
+    /// `OPERATOR(+ +)` at the second `+`, `OPERATOR(=>)` at `=>` (scan.l's
+    /// `EQUALS_GREATER`, no operator) and `OPERATOR(a.1)` at `.1`.
+    ///
+    /// **Depth.** `any_operator` is right recursive, so each `ColId '.'`
+    /// stays on PostgreSQL's parser stack until the operator: the oracle
+    /// accepts 4990 of them after `SELECT a` and rejects 5000 ("memory
+    /// exhausted"). So each opens a nesting level ([`Parser::enter`]), as
+    /// a prefix operator does, closed at the operator: with the levels
+    /// around it, past `max_depth` is RecursionLimit at its `ColId`. The
+    /// loop is iterative; the name list adds no height.
+    #[inline(never)]
+    fn read_qual_op(&mut self) -> Result<Vec<String>> {
+        // `OPERATOR` and `(`, which at_qual_op saw.
+        self.pos += 2;
+        let mut name = Vec::new();
+        let mut levels = 0;
+        loop {
+            let Some(token) = self.peek() else {
+                return Err(self.syntax(None));
+            };
+            if is_col_id(&token.kind) {
+                let dot = self.tokens.get(self.pos + 1);
+                if !dot.is_some_and(|t| t.kind == TokenKind::Dot) {
+                    return Err(self.syntax(dot));
+                }
+                self.enter(token)?;
+                levels += 1;
+                name.push(self.name_value(token)?);
+                self.pos += 2;
+                continue;
+            }
+            let Some((op, _)) = binary_operator(self.sql, token) else {
+                return Err(self.syntax(Some(token)));
+            };
+            name.push(op.to_owned());
+            self.bump();
+            break;
+        }
+        for _ in 0..levels {
+            self.leave();
+        }
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                Ok(name)
+            }
+            other => Err(self.syntax(other)),
+        }
     }
 
     /// Add `operand` (just parsed, so [`Parser::height`] is its height),
@@ -374,37 +463,59 @@ impl<'a> Parser<'a> {
     /// The token after an operand: a binary operator reduces what binds
     /// tighter than it ([`Parser::reduce_before`]), then waits for its right
     /// operand; anything else ends the expression
-    /// ([`Parser::end_operators`]).
+    /// ([`Parser::end_operators`]). `OPERATOR '('` is the binary
+    /// `a_expr qual_Op a_expr %prec Op` ([`Parser::read_qual_op`]): Bison
+    /// decides at the `OPERATOR` token, whose level is `Op`'s, so the
+    /// reductions come first (the oracle: `SELECT a + b OPERATOR(*) c` is
+    /// `(a + b) OPERATOR(*) c`, `SELECT a < b OPERATOR(<) c` is
+    /// `a < (b OPERATOR(<) c)`, and `OPERATOR(=)` is left associative,
+    /// never `%nonassoc`).
     ///
     /// A binary operator then `ANY`, `SOME` or `ALL` is
     /// `a_expr subquery_Op sub_type '(' ...` (each built operator is a
-    /// `MathOp` or an `Op`, so a `subquery_Op`): `SELECT 1 + ANY (ARRAY[1])`
-    /// and `SELECT a = ANY (b)` are valid, not built, so Unsupported at the
-    /// operator, after the reductions (a `%nonassoc` error comes first:
-    /// `a < b < ANY (c)` is rejected at the second `<`). (`ANY` and `SOME`
-    /// start no `a_expr`: after a prefix operator they are the syntax error
-    /// of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
+    /// `MathOp`, an `Op` or `OPERATOR(...)`, so a `subquery_Op`):
+    /// `SELECT 1 + ANY (ARRAY[1])`, `SELECT a = ANY (b)` and
+    /// `SELECT a OPERATOR(=) ANY (b)` are valid, not built, so Unsupported
+    /// at the operator, after the reductions (a `%nonassoc` error comes
+    /// first: `a < b < ANY (c)` is rejected at the second `<`). (`ANY` and
+    /// `SOME` start no `a_expr`: after a prefix operator they are the syntax
+    /// error of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
     fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
         let next = self.peek();
         let Some(token) = next else {
             return self.end_operators(ops, None);
         };
-        let Some((name, symbol)) = binary_operator(self.sql, token) else {
+        let offset = token.span.start;
+        let (name, symbol) = if self.at_qual_op() {
+            (None, "OPERATOR")
+        } else if let Some((name, symbol)) = binary_operator(self.sql, token) {
+            (Some(name), symbol)
+        } else {
             return self.end_operators(ops, next);
         };
-        let offset = token.span.start;
-        let incoming = Pending::new(name, symbol, false, offset)
+        let (rank, assoc) = precedence(symbol)
             .ok_or_else(|| internal(offset, "a built operator has no precedence"))?;
-        self.reduce_before(ops, incoming.rank, incoming.assoc, token)?;
-        if self.tokens.get(self.pos + 1).is_some_and(|t| {
+        self.reduce_before(ops, rank, assoc, token)?;
+        let name = match name {
+            Some(name) => {
+                self.bump();
+                OpName::Token(name)
+            }
+            None => OpName::Qualified(self.read_qual_op()?),
+        };
+        if self.peek().is_some_and(|t| {
             is_keyword(t, PgToken::Any)
                 || is_keyword(t, PgToken::Some)
                 || is_keyword(t, PgToken::All)
         }) {
             return Err(self.unsupported(token, "an operator over ANY, SOME or ALL"));
         }
-        ops.pending.push(incoming);
-        self.bump();
+        ops.pending.push(Pending {
+            name,
+            prefix: false,
+            rank,
+            offset,
+        });
         Ok(())
     }
 
@@ -482,7 +593,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Reduce the operator on top of the stack over its operands: a prefix
-    /// minus folds into a constant ([`negate`]); anything else is an
+    /// minus token folds into a constant ([`negate`]; `OPERATOR(-) 1` does
+    /// not: the oracle keeps the `A_Expr` over ival 1); anything else is an
     /// `A_Expr` (`makeSimpleA_Expr(AEXPR_OP, name, lexpr, rexpr, @op)`),
     /// one node higher than its tallest operand, which past `max_depth` is
     /// RecursionLimit at the operator.
@@ -494,7 +606,7 @@ impl<'a> Parser<'a> {
         let location = offset_i32(op.offset)?;
         let (left, left_height) = if op.prefix {
             self.leave();
-            if op.name == "-" && negate(&mut right, location) {
+            if matches!(op.name, OpName::Token("-")) && negate(&mut right, location) {
                 ops.operands.push((right, right_height));
                 return Ok(());
             }
@@ -512,13 +624,16 @@ impl<'a> Parser<'a> {
                 offset: op.offset,
             });
         }
+        let string = |sval: String| Node {
+            node: Some(node::Node::String(PgString { sval })),
+        };
+        let name = match op.name {
+            OpName::Token(name) => vec![string(name.to_owned())],
+            OpName::Qualified(name) => name.into_iter().map(string).collect(),
+        };
         let expr = AExpr {
             kind: AExprKind::AexprOp.into(),
-            name: vec![Node {
-                node: Some(node::Node::String(PgString {
-                    sval: op.name.to_owned(),
-                })),
-            }],
+            name,
             lexpr: left,
             rexpr: Some(right),
             location,
@@ -957,6 +1072,241 @@ mod tests {
         }
     }
 
+    /// `OPERATOR '(' any_operator ')'`: an `A_Expr` named by `names`.
+    fn qop(names: &[&str], lexpr: Option<Node>, rexpr: Node, location: i32) -> Node {
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: AExprKind::AexprOp.into(),
+            name: names
+                .iter()
+                .map(|s| {
+                    wrap(node::Node::String(PgString {
+                        sval: (*s).to_owned(),
+                    }))
+                })
+                .collect(),
+            lexpr: lexpr.map(Box::new),
+            rexpr: Some(Box::new(rexpr)),
+            location,
+        })))
+    }
+
+    /// M2d-3: `qual_Op`'s `OPERATOR '(' any_operator ')'`, binary and
+    /// prefix, at the `OPERATOR` keyword. Each tree is the one the oracle
+    /// dumps (pg_query 6.1.1).
+    #[test]
+    fn qualified_operator_trees_match_the_oracle_dump() {
+        let (a, b, c) = (|at| col("a", at), |at| col("b", at), |at| col("c", at));
+        for (sql, want) in [
+            (
+                "SELECT a OPERATOR(pg_catalog.+) b",
+                qop(&["pg_catalog", "+"], Some(a(7)), b(32), 9),
+            ),
+            ("SELECT a OPERATOR(+) b", qop(&["+"], Some(a(7)), b(21), 9)),
+            ("SELECT a OPERATOR (+) b", qop(&["+"], Some(a(7)), b(22), 9)),
+            (
+                "SELECT a OPERATOR( + ) b",
+                qop(&["+"], Some(a(7)), b(23), 9),
+            ),
+            (
+                "SELECT a OPERATOR( /*c*/ pg_catalog . -- x\n + ) b",
+                qop(&["pg_catalog", "+"], Some(a(7)), b(48), 9),
+            ),
+            (
+                "SELECT a OPERATOR(s.~) b",
+                qop(&["s", "~"], Some(a(7)), b(23), 9),
+            ),
+            (
+                "SELECT a OPERATOR(a.b.+) b",
+                qop(&["a", "b", "+"], Some(a(7)), b(25), 9),
+            ),
+            (
+                "SELECT a OPERATOR(a.b.c.d.e.+) b",
+                qop(&["a", "b", "c", "d", "e", "+"], Some(a(7)), b(31), 9),
+            ),
+            // `!=` is NOT_EQUALS, named `<>`, qualified or not.
+            (
+                "SELECT a OPERATOR(pg_catalog.!=) b",
+                qop(&["pg_catalog", "<>"], Some(a(7)), b(33), 9),
+            ),
+            ("SELECT a OPERATOR(=) b", qop(&["="], Some(a(7)), b(21), 9)),
+            (
+                "SELECT a OPERATOR(<=) b",
+                qop(&["<="], Some(a(7)), b(22), 9),
+            ),
+            // The schema is a ColId: IDENT (downcased, or quoted as
+            // written, or U& decoded), an unreserved or col_name keyword.
+            (
+                "SELECT a OPERATOR(abort.+) b",
+                qop(&["abort", "+"], Some(a(7)), b(27), 9),
+            ),
+            (
+                "SELECT a OPERATOR(coalesce.+) b",
+                qop(&["coalesce", "+"], Some(a(7)), b(30), 9),
+            ),
+            (
+                "SELECT a OPERATOR(operator.+) b",
+                qop(&["operator", "+"], Some(a(7)), b(30), 9),
+            ),
+            (
+                "SELECT a OPERATOR(nulls.+) b",
+                qop(&["nulls", "+"], Some(a(7)), b(27), 9),
+            ),
+            (
+                "SELECT a OPERATOR(\"Foo\".+) b",
+                qop(&["Foo", "+"], Some(a(7)), b(27), 9),
+            ),
+            (
+                "SELECT a OPERATOR(FOO.+) b",
+                qop(&["foo", "+"], Some(a(7)), b(25), 9),
+            ),
+            (
+                "SELECT a OPERATOR(U&\"d\\0061t\".+) b",
+                qop(&["dat", "+"], Some(a(7)), b(33), 9),
+            ),
+            // Prefix: `qual_Op a_expr %prec Op`, never folded.
+            ("SELECT OPERATOR(-) 1", qop(&["-"], None, int(1, 19), 7)),
+            ("SELECT OPERATOR(!=) 1", qop(&["<>"], None, int(1, 20), 7)),
+            (
+                "SELECT OPERATOR(pg_catalog.-) 1",
+                qop(&["pg_catalog", "-"], None, int(1, 30), 7),
+            ),
+            ("SELECT OPERATOR(-) - 1", qop(&["-"], None, int(-1, 19), 7)),
+            (
+                "SELECT - OPERATOR(-) 1",
+                op("-", None, qop(&["-"], None, int(1, 21), 9), 7),
+            ),
+            (
+                "SELECT OPERATOR(-) OPERATOR(~) a",
+                qop(&["-"], None, qop(&["~"], None, a(31), 19), 7),
+            ),
+            (
+                "SELECT 1 + OPERATOR(-) 1",
+                bin("+", int(1, 7), qop(&["-"], None, int(1, 23), 11), 9),
+            ),
+            ("SELECT (OPERATOR(-) 1)", qop(&["-"], None, int(1, 20), 8)),
+            (
+                "SELECT operator(t.*) $1",
+                qop(
+                    &["t", "*"],
+                    None,
+                    wrap(node::Node::ParamRef(ParamRef {
+                        number: 1,
+                        location: 21,
+                    })),
+                    7,
+                ),
+            ),
+            (
+                "SELECT operator(+) 'x'",
+                qop(&["+"], None, sval("x", 19), 7),
+            ),
+            (
+                "SELECT a operator(+) 'x'",
+                qop(&["+"], Some(a(7)), sval("x", 21), 9),
+            ),
+            // The level of Op: below `+` and `*`, above `<`, left
+            // associative, also for a comparison's name.
+            (
+                "SELECT a OPERATOR(+) b * c",
+                qop(&["+"], Some(a(7)), bin("*", b(21), c(25), 23), 9),
+            ),
+            (
+                "SELECT a OPERATOR(*) b + c",
+                qop(&["*"], Some(a(7)), bin("+", b(21), c(25), 23), 9),
+            ),
+            (
+                "SELECT a + b OPERATOR(*) c",
+                qop(&["*"], Some(bin("+", a(7), b(11), 9)), c(25), 13),
+            ),
+            (
+                "SELECT a OPERATOR(=) b OPERATOR(=) c",
+                qop(&["="], Some(qop(&["="], Some(a(7)), b(21), 9)), c(35), 23),
+            ),
+            (
+                "SELECT a OPERATOR(<) b < c",
+                bin("<", qop(&["<"], Some(a(7)), b(21), 9), c(25), 23),
+            ),
+            (
+                "SELECT a < b OPERATOR(<) c",
+                bin("<", a(7), qop(&["<"], Some(b(11)), c(25), 13), 9),
+            ),
+            (
+                "SELECT a OPERATOR(||) b || c",
+                bin("||", qop(&["||"], Some(a(7)), b(22), 9), c(27), 24),
+            ),
+            (
+                "SELECT a || b OPERATOR(||) c",
+                qop(&["||"], Some(bin("||", a(7), b(12), 9)), c(27), 14),
+            ),
+            (
+                "SELECT a OPERATOR(+) - b",
+                qop(&["+"], Some(a(7)), op("-", None, b(23), 21), 9),
+            ),
+            (
+                "SELECT OPERATOR(-) a + b",
+                qop(&["-"], None, bin("+", a(19), b(23), 21), 7),
+            ),
+            (
+                "SELECT OPERATOR(-) a || b",
+                bin("||", qop(&["-"], None, a(19), 7), b(24), 21),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+        assert_eq!(label("SELECT a OPERATOR(+) b c"), Ok("c".to_owned()));
+        assert_eq!(label("SELECT a operator"), Ok("operator".to_owned()));
+    }
+
+    /// The oracle rejects each one at the byte named; with a prefix
+    /// `OPERATOR '('` too, so no `operator(...)` is a typed literal or a
+    /// call (the M2c review fix: `SELECT operator(a) 'x'`).
+    #[test]
+    fn invalid_qualified_operators_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT a OPERATOR(left.+) b", 18),
+            ("SELECT a OPERATOR(select.+) b", 18),
+            ("SELECT a OPERATOR() b", 18),
+            ("SELECT a OPERATOR(a) b", 19),
+            ("SELECT a OPERATOR(a.) b", 20),
+            ("SELECT a OPERATOR(a b) b", 20),
+            ("SELECT a OPERATOR(a.b) b", 21),
+            ("SELECT a OPERATOR(=>) b", 18),
+            ("SELECT a OPERATOR(::) b", 18),
+            ("SELECT a OPERATOR(:) b", 18),
+            ("SELECT a OPERATOR(+ +) b", 20),
+            ("SELECT a OPERATOR(a.1) b", 19),
+            ("SELECT a OPERATOR(.+) b", 18),
+            ("SELECT a OPERATOR(a..+) b", 19),
+            ("SELECT a OPERATOR(a.+.+) b", 21),
+            ("SELECT a OPERATOR(+", 19),
+            ("SELECT a OPERATOR(+)", 20),
+            ("SELECT (a OPERATOR(+))", 21),
+            ("SELECT OPERATOR(+)", 18),
+            ("SELECT OPERATOR() 1", 16),
+            ("SELECT OPERATOR(a) 1", 17),
+            ("SELECT OPERATOR(a.) 1", 18),
+            ("SELECT OPERATOR(=) ANY (b)", 19),
+            ("SELECT operator(a) 'x'", 17),
+            ("SELECT OPERATOR(a) 'x'", 17),
+            ("SELECT operator(1, 2) $1", 16),
+            ("SELECT operator(54) 'x'", 16),
+            ("SELECT operator(1) $1", 16),
+            ("SELECT operator (1) 'x'", 17),
+            ("SELECT operator(a)", 17),
+            ("SELECT (operator(1) 'x')", 17),
+            ("SELECT a[operator(1) 'x']", 18),
+            ("SELECT CAST(operator(1) 'x' AS int)", 21),
+            ("SELECT 1::t(operator(1) 'x')", 21),
+            ("SELECT f(operator(1) 'x') 'y'", 18),
+            ("SELECT 1, operator(1) $1", 19),
+        ] {
+            syntax_at(sql, offset);
+        }
+        // `subquery_Op sub_type`: valid, not built.
+        unsupported_at("SELECT a OPERATOR(=) ANY (b)", 9);
+        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (b)", 9);
+    }
+
     /// The target's name, for `sql`'s first target.
     fn label(sql: &str) -> Result<String, Error> {
         let result = parse(sql)?;
@@ -1117,7 +1467,6 @@ mod tests {
             ("SELECT a < b in", 13),
             ("SELECT a < b between", 13),
             ("SELECT a < b operator", 13),
-            ("SELECT a < b operator(pg_catalog.+) c", 13),
             ("SELECT a < b at", 13),
             ("SELECT ~ a at", 11),
             ("SELECT ~ a collate", 11),
@@ -1192,6 +1541,23 @@ mod tests {
         assert_eq!(limit("SELECT ~ a", 1), None);
         assert_eq!(limit("SELECT ~ ~ a", 1), Some(9));
         assert_eq!(limit("SELECT ~ ~ a", 2), None);
+        // M2d-3: a prefix OPERATOR(...) opens a level, as `~` does; a
+        // binary one is one node; each `ColId '.'` of its name opens a
+        // level until the operator (right recursion in gram.y).
+        assert_eq!(limit("SELECT OPERATOR(-) a", 0), Some(7));
+        assert_eq!(limit("SELECT OPERATOR(-) a", 1), None);
+        assert_eq!(limit("SELECT OPERATOR(-) OPERATOR(-) a", 1), Some(19));
+        assert_eq!(limit("SELECT OPERATOR(-) OPERATOR(-) a", 2), None);
+        assert_eq!(limit("SELECT a OPERATOR(+) b", 0), Some(9));
+        assert_eq!(limit("SELECT a OPERATOR(+) b", 1), None);
+        assert_eq!(limit("SELECT a OPERATOR(s.+) b", 0), Some(18));
+        assert_eq!(limit("SELECT a OPERATOR(s.+) b", 1), None);
+        assert_eq!(limit("SELECT a OPERATOR(s.t.+) b", 1), Some(20));
+        assert_eq!(limit("SELECT a OPERATOR(s.t.+) b", 2), None);
+        assert_eq!(limit("SELECT OPERATOR(s.-) a", 1), Some(16));
+        assert_eq!(limit("SELECT OPERATOR(s.-) a", 2), None);
+        // The name's levels close at the operator: they do not add up.
+        assert_eq!(limit("SELECT a OPERATOR(s.+) b OPERATOR(s.+) c", 2), None);
 
         // The default bound: 256 `+` (257 terms) parse and drop; the 257th
         // `+` is RecursionLimit at itself.
@@ -1236,7 +1602,14 @@ mod tests {
     /// - `tilde_minus_chain`: `~ - ~ - ... 1`, `n` prefix operators;
     /// - `concat_chain`: `a || a || ...`, `n` terms, a left-deep tree;
     /// - `concat_tilde_chain`: `a || ~a || ~a ...`, `n` terms;
-    /// - `paren_cmp`: `(a < (a < (...)))`, `n` levels, `n` nodes.
+    /// - `paren_cmp`: `(a < (a < (...)))`, `n` levels, `n` nodes;
+    /// - `qual_prefix_chain`: `OPERATOR(-) OPERATOR(-) ... a`, `n` prefix
+    ///   qualified operators, `n` levels and nodes;
+    /// - `qual_binary_chain`: `a OPERATOR(+) a OPERATOR(+) ...`, `n` terms;
+    /// - `qual_name_parts`: `a OPERATOR(s.s. ... .+) a`, `n` schema parts,
+    ///   `n` levels, one node;
+    /// - `qual_paren`: `OPERATOR(s.-) (OPERATOR(s.-) (...a))`, two levels
+    ///   per repeat, and one more for its part while it is read.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -1264,6 +1637,10 @@ mod tests {
             "concat_chain" => format!("a{}", " || a".repeat(n.saturating_sub(1))),
             "concat_tilde_chain" => format!("a{}", " || ~a".repeat(n.saturating_sub(1))),
             "paren_cmp" => nest("(a < ", "a", ")", n),
+            "qual_prefix_chain" => format!("{}a", "OPERATOR(-) ".repeat(n)),
+            "qual_binary_chain" => format!("a{}", " OPERATOR(+) a".repeat(n.saturating_sub(1))),
+            "qual_name_parts" => format!("a OPERATOR({}+) a", "s.".repeat(n)),
+            "qual_paren" => nest("OPERATOR(s.-) (", "a", ")", n / 2),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -1364,13 +1741,22 @@ mod tests {
             // Each `~a` is one high and reduces before the next `||`.
             ("concat_tilde_chain", max),
             ("paren_cmp", max),
+            // M2d-3: 256 prefix OPERATOR(-) are 256 levels and nodes.
+            ("qual_prefix_chain", max),
+            // 257 terms are 256 OPERATOR(+), 256 high.
+            ("qual_binary_chain", max + 1),
+            // 256 schema parts are 256 levels.
+            ("qual_name_parts", max),
+            // A repeat is the operator and a `(`, two levels (its part's
+            // level closes before the `(`), so 128 repeats.
+            ("qual_paren", max),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
                 "Ok",
                 "{shape} x{at_bound}"
             );
-            let past = if shape == "subscript_minus" || shape == "minus_paren" {
+            let past = if matches!(shape, "subscript_minus" | "minus_paren" | "qual_paren") {
                 at_bound + 2
             } else {
                 at_bound + 1
@@ -1402,6 +1788,20 @@ mod tests {
         assert_eq!(
             outcome_in_child("concat_chain 100000"),
             limit_at(7 + 5 * max + 2)
+        );
+        // M2d-3: the 257th prefix OPERATOR(-), the 257th binary OPERATOR(+)
+        // (its height), the 257th schema part.
+        assert_eq!(
+            outcome_in_child("qual_prefix_chain 100000"),
+            limit_at(7 + 12 * max)
+        );
+        assert_eq!(
+            outcome_in_child("qual_binary_chain 100000"),
+            limit_at(7 + 1 + 14 * max + 1)
+        );
+        assert_eq!(
+            outcome_in_child("qual_name_parts 100000"),
+            limit_at(7 + 11 + 2 * max)
         );
     }
 }
