@@ -42,9 +42,18 @@
 //!     its fields after the value (`INTERVAL '1' DAY TO SECOND(3)`) or
 //!     `INTERVAL(p) 'x'`, and `N'x'`; then any number of `::type`, and no
 //!     indirection. A name and `(arguments)` with no string or `$n` after
-//!     the `)` is a function call, which is not built yet;
-//!   - any of these joined by the binary operators `+ - * / % ^` and
-//!     prefixed by `+` or `-` (an `A_Expr` at the operator, M2d-1), with
+//!     the `)` is a function call (M2e-2, `parser/func.rs`);
+//!   - the special expressions of M2e: function calls with their
+//!     decorations (`parser/func.rs`, `parser/sort.rs`), `CASE`, the
+//!     COALESCE family and the SQL value functions (`parser/special.rs`),
+//!     the SQL-syntax functions (`parser/sqlfunc.rs`), `ARRAY[...]`, rows
+//!     and `OVERLAPS` (`parser/array_row.rs`), subqueries of a seed
+//!     `SELECT` (`parser/sublink.rs`), the XML functions (`parser/xml.rs`)
+//!     and the SQL/JSON functions and `IS JSON` (`parser/json.rs`);
+//!   - any of these joined by every operator form of gram.y's `a_expr`
+//!     (M2d: the binary, prefix and postfix operators, `OPERATOR(...)`,
+//!     `AND`, `OR`, `NOT`, the `IS` forms, `LIKE`, `ILIKE`, `SIMILAR TO`,
+//!     `BETWEEN`, `IN`, `ANY`/`SOME`/`ALL`, `COLLATE`, `AT TIME ZONE`), with
 //!     gram.y's precedence and associativity (`parser/operators.rs`); a
 //!     prefix minus over a number folds into the constant (`doNegate`:
 //!     `-1` is ival -1 at the minus);
@@ -63,9 +72,9 @@
 //! Input is rejected with [`Error::Syntax`] only where the oracle shows that
 //! PostgreSQL rejects it. Anything else outside this grammar is
 //! [`Error::Unsupported`] at the first token that could not be handled: a
-//! function call (`SELECT f(1)`, at its `(`), an operator not built yet
-//! (`SELECT 1 < 2`, at the `<`), a keyword that starts another construct
-//! (`SELECT current_date`, `SELECT 1 isnull`).
+//! SELECT clause (`SELECT a FROM t`, at `FROM`), a window
+//! (`SELECT f(a) OVER ()`, at `OVER`), a subquery that is no seed `SELECT`
+//! (`SELECT (VALUES (1))`, at `VALUES`), each M3.
 //!
 //! Every recursive descent goes through one depth guard, which bounds it by
 //! [`ParserOptions::max_depth`], so hostile nesting is
@@ -127,10 +136,30 @@ pub struct ParserOptions {
     /// The deepest nesting the parser descends into before it fails cleanly
     /// with [`Error::RecursionLimit`] (default 256).
     ///
-    /// The unit is one nesting level: today one `(` that opens a
-    /// parenthesized expression, a `CAST`, or the type modifiers of a cast
-    /// or a typed literal, one `[` that opens a subscript, or one prefix
-    /// `+` or `-` (open until its operand ends). An expression
+    /// The unit is one nesting level, each opened by one of:
+    /// - a `(` that opens a parenthesized expression, a `CAST`, or the
+    ///   type modifiers of a cast or a typed literal; a `[` that opens a
+    ///   subscript;
+    /// - a prefix operator (`+`, `-`, `NOT`, an `Op`, `OPERATOR(...)`),
+    ///   open until its operand ends (M2d);
+    /// - the `(` of a function call, of its `WITHIN GROUP` and of its
+    ///   `FILTER` (M2e-2, M2e-3);
+    /// - a `CASE` keyword, and the `(` of COALESCE, GREATEST, LEAST,
+    ///   NULLIF, GROUPING and COLLATION FOR (M2e-4, M2e-5);
+    /// - the `(` of a SQL-syntax function (EXTRACT, SUBSTRING, TRIM,
+    ///   POSITION, OVERLAY, NORMALIZE, TREAT) and of a type's modifiers in
+    ///   it (M2e-6);
+    /// - each `[` of an `ARRAY[...]` (an inner `[` too) and the `(` of a
+    ///   row, `ROW(...)` or `(a, b)` (M2e-7);
+    /// - the `(` of a subquery (M2e-8);
+    /// - the `(` of an XML function (M2e-9) and of a SQL/JSON function,
+    ///   and of a `RETURNING` type's modifiers (M2e-10, M2e-11).
+    ///
+    /// Three forms open two levels, because one level of them costs more
+    /// stack than `max_depth` levels allow on 256 KiB (decision D-c): `IN`
+    /// and `ANY`/`SOME`/`ALL` over a subquery (`a IN (SELECT ...)`, its `(`
+    /// opens one more level), and `json_array(SELECT ...)` (its `(`). And
+    /// `((SELECT ...))` is two levels because it is two `(`. An expression
     /// not inside parentheses is at level 0, so `SELECT` with exactly
     /// `max_depth` nested parentheses parses, and one more is
     /// `RecursionLimit` at the `(` past the bound. A level is released when
@@ -931,10 +960,13 @@ const SELECT_CLAUSES: [PgToken; 14] = [
 ///   and `WITH_LA cte_list` at a statement's start;
 /// - `FORMAT_LA`: `json_format_clause`, inside a JSON function's
 ///   parentheses, and `utility_option_name`;
-/// - `FILTER`, `OVER`, `WITHIN`: a `func_application` (a function call,
-///   not built: Unsupported before it ends);
-/// - `OVERLAPS`: a `row` (`ROW (...)` or `(a, b)`; parser/operators.rs
-///   reads it after an operand, M2e-7);
+/// - `FILTER`, `OVER`, `WITHIN`: a `func_application` (`func_expr`'s
+///   `within_group_clause`, `filter_clause` and `over_clause`):
+///   parser/func.rs reads each right after a call's `)` (M2e-3; `OVER`
+///   is Unsupported there, a window is M3), so here none follows a call;
+/// - `OVERLAPS`: a `row` (`ROW (...)` or `(a, b)`). Unreachable here:
+///   parser/operators.rs reads it after every operand (M2e-7), and it is
+///   the oracle's syntax error there unless the operand is a row;
 /// - `WITH`, `ON`, `CREATE`, `GRANT`, `RETURNING`: other statements and
 ///   clauses only (`DISTINCT ON`, `JOIN ... ON`, `WITH CHECK OPTION`).
 ///

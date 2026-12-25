@@ -924,7 +924,10 @@ impl Parser<'_> {
                             casts.call = Some(self.open_argument_order(t)?);
                             return Ok(true);
                         }
-                        t => return Err(self.after_type_modifier(t)),
+                        t => {
+                            let call = open.literal.is_some_and(|l| l.call.is_some());
+                            return Err(self.after_type_modifier(t, call));
+                        }
                     }
                 }
                 let Some(open) = casts.open.take() else {
@@ -1286,11 +1289,14 @@ impl Parser<'_> {
     /// the PL/pgSQL assignment mode), and [`Parser::argument_start`] read
     /// every such pair before the argument, so here one follows a whole
     /// expression. Anything else may go on with an expression not built
-    /// yet, so it is Unsupported. (`ORDER` is read before this:
+    /// yet, so it is Unsupported, as a "token after a call argument" when
+    /// `call` (a `func_name`'s `(`: a call's arguments, or a typed
+    /// literal's, which is the same list until the `)`), else as a "token
+    /// in type modifiers". (`ORDER` is read before this:
     /// [`Parser::read_casts`].)
     #[cold]
     #[inline(never)]
-    pub(super) fn after_type_modifier(&self, token: Option<&Token>) -> Error {
+    pub(super) fn after_type_modifier(&self, token: Option<&Token>, call: bool) -> Error {
         match token {
             Some(t)
                 if matches!(
@@ -1300,6 +1306,7 @@ impl Parser<'_> {
             {
                 self.syntax(Some(t))
             }
+            Some(t) if call => self.unsupported(t, "token after a call argument"),
             Some(t) => self.unsupported(t, "token in type modifiers"),
             None => self.syntax(None),
         }
@@ -2736,5 +2743,51 @@ pub(super) mod tests {
             limit_at(chain_start + 3 * 56)
         );
         assert_eq!(outcome_in_child("typmods 200 56"), "Ok");
+    }
+
+    /// A token after an argument of a `func_name`'s `(` that may go on with
+    /// an expression not built is Unsupported as "token after a call
+    /// argument" (M2e-13); after a cast's or a `ConstTypename`'s modifier,
+    /// as "token in type modifiers". The oracle rejects each.
+    #[test]
+    fn unsupported_after_an_argument_says_whose() {
+        let feature = |context: &str, token: &str| {
+            format!("{context} starting with '{token}' (not in the seed grammar yet)")
+        };
+        for (sql, context, token, offset) in [
+            (
+                "SELECT f(a from)",
+                "token after a call argument",
+                "from",
+                11,
+            ),
+            (
+                "SELECT s.f(1, a placing)",
+                "token after a call argument",
+                "placing",
+                16,
+            ),
+            (
+                "SELECT 1::t(1 placing)",
+                "token in type modifiers",
+                "placing",
+                14,
+            ),
+            (
+                "SELECT numeric(1 placing) 'x'",
+                "token in type modifiers",
+                "placing",
+                17,
+            ),
+        ] {
+            assert_eq!(
+                parse(sql).map(|_| ()),
+                Err(Error::Unsupported {
+                    feature: feature(context, token),
+                    offset
+                }),
+                "{sql}"
+            );
+        }
     }
 }
