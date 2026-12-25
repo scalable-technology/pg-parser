@@ -78,6 +78,33 @@ fn values_corpus_as_one_input_is_equal() {
     assert_equal_tree(&sql, oracle.protobuf.stmts.len());
 }
 
+/// M2d-10: each positive operator file under corpus/sql/m2d/ parsed as ONE
+/// input, with its exact statement count, so every statement's
+/// `stmt_location` and `stmt_len` is compared too.
+#[test]
+fn m2d_corpus_files_as_one_input_are_equal() {
+    for (file, stmts) in [
+        ("arithmetic", 68),
+        ("between", 41),
+        ("boolean", 33),
+        ("collate_at", 37),
+        ("comparison", 25),
+        ("in_any", 34),
+        ("is_forms", 45),
+        ("pattern", 36),
+        ("precedence", 37),
+        ("qual_operator", 26),
+        ("nesting_mixes", 812),
+    ] {
+        let path = corpus(&format!("sql/m2d/{file}.sql"));
+        let sql = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}.sql: {e}"));
+        let oracle =
+            pg_query::parse(&sql).unwrap_or_else(|e| panic!("oracle rejects {file}.sql: {e}"));
+        assert_eq!(oracle.protobuf.stmts.len(), stmts, "{file}.sql statements");
+        assert_equal_tree(&sql, stmts);
+    }
+}
+
 /// The negatives under corpus/negative/m2/ (M2a), corpus/negative/m2b/
 /// (decoded values, M2b-13) and corpus/negative/m2c/ (type names and
 /// keyword names, M2c-6, M2c-8): PostgreSQL rejects each one, and pg-parser
