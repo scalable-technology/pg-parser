@@ -8,9 +8,10 @@
 //!
 //! The test writes every ordered pair `(op1, op2)` of forms, op1 first in
 //! the text, as one complete statement in two variants, and parses each case
-//! with both parsers. [`pg_parser_oracle::classify`] (the same function
-//! `check --mode parse` uses) sorts it into a bucket. 62 forms x 62 forms x
-//! 2 variants = 7688 cases.
+//! with both parsers. It also writes each form alone, in two variants.
+//! [`pg_parser_oracle::classify`] (the same function `check --mode parse`
+//! uses) sorts each case into a bucket. 62 forms x (62 op2 forms + the form
+//! alone) x 2 variants = 7812 cases: 7688 pairs and 124 single forms.
 //!
 //! # Shapes
 //!
@@ -26,7 +27,7 @@
 //! `IN ({}, {})`). Operands are the column names `a`, `b`, `c`, ... in the
 //! order the text reads them, so every operand is a plain `ColumnRef`.
 //!
-//! # How two forms make one statement
+//! # How the cases are written
 //!
 //! `X` is op1 with its own operands: its left operand if it takes one, its
 //! text, and its inside operands (`a +`, `a BETWEEN b AND`, `- `,
@@ -51,6 +52,15 @@
 //!   - op2 is a prefix: op2's expression is grouped, `X (op2 r)`:
 //!     `a + (- b)`, `NOT (NOT a)`, `a IS NULL (NOT b)`.
 //!
+//! **single**: the form alone with all its operands, `X [r]`. Plain is
+//! `SELECT X [r]`: `a + b`, `- a`, `a IS NULL`, `a BETWEEN b AND c`,
+//! `a IN (b, c)`. Paren is the whole expression grouped, `SELECT (X [r])`:
+//! `(a + b)`, `(- a)`. The group is the form's own result in parentheses,
+//! the same group the pair paren variant puts before op2; grouping an
+//! operand instead (`(a) + b`) would test operand parsing, not the form.
+//! A slice that builds one form sees its own line fall at once, before the
+//! forms it pairs with exist.
+//!
 //! Every ordered pair is generated, so each pair is tested in both orders
 //! (`a + b * c` and `a * b + c`), and each form against itself (`a < b < c`).
 //!
@@ -66,7 +76,8 @@
 //!   nests more than a few nodes, so a RecursionLimit would be a bug.
 //! - `unsupported` per op1 form is pinned in
 //!   `corpus/operator-pairs-baseline.txt`, one line `<op1-id> unsupported=<n>`
-//!   per form (both variants, all op2 forms: 124 cases a line) plus
+//!   per form (all op2 forms and the form alone, both variants: 126 cases a
+//!   line) plus
 //!   `total unsupported=<n>`.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
@@ -87,14 +98,15 @@
 //! syntax errors; `SELECT a IS NULL IS NULL`, `SELECT - a IS NULL` and
 //! `SELECT a = ANY (b) = c` are accepted. The per-shape-pair table this test
 //! prints (`--nocapture`) has the oracle's accept and reject counts for
-//! every pair class. Of the 7688 cases the oracle accepts 7276 and rejects
-//! 412.
+//! every pair class, and per shape for the single forms. Of the 7688 pairs
+//! the oracle accepts 7276 and rejects 412; it accepts all 124 single forms.
 //!
 //! At M2d-0 (main 4f818de, no operators in pg-parser) the sweep gave
-//! equal=2 both-reject=6 unsupported=7680 mismatch=0 fail-open=0 depth=0
-//! oracle-error=0. The 8 that are not unsupported all have op1 `cast`:
-//! `a ::int ::int` and `(a ::int) ::int` are equal; `a ::int NOT b` and the
-//! five `a ::int (op2 b)` with a prefix op2 are rejected by both.
+//! equal=4 both-reject=6 unsupported=7802 mismatch=0 fail-open=0 depth=0
+//! oracle-error=0. The 10 that are not unsupported all have op1 `cast`:
+//! `a ::int`, `(a ::int)`, `a ::int ::int` and `(a ::int) ::int` are equal;
+//! `a ::int NOT b` and the five `a ::int (op2 b)` with a prefix op2 are
+//! rejected by both.
 
 use pg_parser_oracle::{classify, Outcome};
 
@@ -294,6 +306,29 @@ fn case_sql(op1: &Form, op2: &Form, variant: Variant) -> String {
     }
 }
 
+/// The statement for one form alone in one variant: plain `SELECT X`, paren
+/// `SELECT (X)`, where `X` is the form with all its operands.
+fn case_single(op: &Form, variant: Variant) -> String {
+    let mut names = Names(0);
+    let mut x = String::new();
+    if op.shape.takes_left() {
+        x.push_str(&names.next());
+        x.push(' ');
+    }
+    x.push_str(&names.fill(op.text));
+    if op.shape.takes_right() {
+        x.push(' ');
+        x.push_str(&names.next());
+    }
+    match variant {
+        Variant::Plain => format!("SELECT {x}"),
+        Variant::Paren => format!("SELECT ({x})"),
+    }
+}
+
+/// Cases per baseline line: every op2 and the form alone, in each variant.
+const PER_OP1: usize = (FORMS.len() + 1) * VARIANTS.len();
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts {
     equal: usize,
@@ -345,13 +380,17 @@ impl Counts {
     }
 }
 
-/// Every count, per op1 form (the baseline lines) and per shape pair.
+/// Every count, per op1 form (the baseline lines), per shape pair, and per
+/// shape for the single-form cases.
 struct Tally {
     by_op1: Vec<Counts>,
     /// `[op1 shape][op2 shape]`, in [`SHAPES`] order.
     by_shapes: [[Counts; 5]; 5],
     /// Oracle accepts per `[op1 shape][op2 shape]`.
     oracle_ok_by_shapes: [[usize; 5]; 5],
+    /// The single-form cases per shape, and the oracle accepts among them.
+    single: [Counts; 5],
+    oracle_ok_single: [usize; 5],
     /// One line per failing case, for the failure message.
     failures: Vec<String>,
 }
@@ -369,17 +408,29 @@ impl Tally {
             by_op1: vec![Counts::default(); FORMS.len()],
             by_shapes: [[Counts::default(); 5]; 5],
             oracle_ok_by_shapes: [[0; 5]; 5],
+            single: [Counts::default(); 5],
+            oracle_ok_single: [0; 5],
             failures: Vec::new(),
         }
     }
 
-    fn record(&mut self, op1: usize, op2: usize, sql: &str, oracle_ok: bool, o: &Outcome) {
+    /// Count one case: op1 with op2, or op1 alone when `op2` is `None`.
+    fn record(&mut self, op1: usize, op2: Option<usize>, sql: &str, oracle_ok: bool, o: &Outcome) {
         self.by_op1[op1].add(oracle_ok, o);
         let s1 = shape_index(FORMS[op1].shape);
-        let s2 = shape_index(FORMS[op2].shape);
-        self.by_shapes[s1][s2].add(oracle_ok, o);
+        let (counts, ok) = match op2 {
+            Some(op2) => {
+                let s2 = shape_index(FORMS[op2].shape);
+                (
+                    &mut self.by_shapes[s1][s2],
+                    &mut self.oracle_ok_by_shapes[s1][s2],
+                )
+            }
+            None => (&mut self.single[s1], &mut self.oracle_ok_single[s1]),
+        };
+        counts.add(oracle_ok, o);
         if oracle_ok {
-            self.oracle_ok_by_shapes[s1][s2] += 1;
+            *ok += 1;
         }
         let detail = match o {
             Outcome::Mismatch(d) => Some(format!("mismatch: {d}")),
@@ -389,8 +440,9 @@ impl Tally {
             Outcome::Equal | Outcome::Unsupported => None,
         };
         if let Some(d) = detail {
+            let op2 = op2.map_or("single", |i| FORMS[i].id);
             self.failures
-                .push(format!("{} {} {sql:?}: {d}", FORMS[op1].id, FORMS[op2].id));
+                .push(format!("{} {op2} {sql:?}: {d}", FORMS[op1].id));
         }
     }
 
@@ -489,14 +541,19 @@ fn gate(tally: &Tally, baseline: &[usize]) -> Result<Vec<String>, Vec<String>> {
 
 fn run_sweep() -> Tally {
     let mut tally = Tally::new();
+    let mut run = |op1: usize, op2: Option<usize>, sql: String| {
+        let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
+        let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
+        let outcome = classify(&sql, &oracle, &pure);
+        tally.record(op1, op2, &sql, oracle.is_ok(), &outcome);
+    };
     for (i1, op1) in FORMS.iter().enumerate() {
+        for variant in VARIANTS {
+            run(i1, None, case_single(op1, variant));
+        }
         for (i2, op2) in FORMS.iter().enumerate() {
             for variant in VARIANTS {
-                let sql = case_sql(op1, op2, variant);
-                let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
-                let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
-                let outcome = classify(&sql, &oracle, &pure);
-                tally.record(i1, i2, &sql, oracle.is_ok(), &outcome);
+                run(i1, Some(i2), case_sql(op1, op2, variant));
             }
         }
     }
@@ -550,6 +607,19 @@ fn print_tables(tally: &Tally) {
             );
             row(&label, c);
         }
+    }
+    println!();
+    println!("single forms per shape: cases, oracle accepts");
+    header("shape");
+    for (i, shape) in SHAPES.iter().enumerate() {
+        let c = &tally.single[i];
+        let label = format!(
+            "{} ok={}/{}",
+            shape.label(),
+            tally.oracle_ok_single[i],
+            c.total()
+        );
+        row(&label, c);
     }
 }
 
@@ -643,6 +713,41 @@ fn pairs_compose_as_documented() {
     }
 }
 
+/// The single-form rule, on one form of each shape.
+#[test]
+fn single_forms_compose_as_documented() {
+    let by_id = |id: &str| {
+        FORMS
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("no form {id}"))
+    };
+    let cases = [
+        ("plus", "SELECT a + b", "SELECT (a + b)"),
+        (
+            "at-time-zone",
+            "SELECT a AT TIME ZONE b",
+            "SELECT (a AT TIME ZONE b)",
+        ),
+        (
+            "between",
+            "SELECT a BETWEEN b AND c",
+            "SELECT (a BETWEEN b AND c)",
+        ),
+        ("is-null", "SELECT a IS NULL", "SELECT (a IS NULL)"),
+        ("cast", "SELECT a ::int", "SELECT (a ::int)"),
+        ("neg", "SELECT - a", "SELECT (- a)"),
+        ("not", "SELECT NOT a", "SELECT (NOT a)"),
+        ("in", "SELECT a IN (b, c)", "SELECT (a IN (b, c))"),
+        ("eq-any", "SELECT a = ANY (b)", "SELECT (a = ANY (b))"),
+    ];
+    for (id, plain, paren) in cases {
+        let f = by_id(id);
+        assert_eq!(case_single(f, Variant::Plain), plain, "{id} plain");
+        assert_eq!(case_single(f, Variant::Paren), paren, "{id} paren");
+    }
+}
+
 /// The sweep: every ordered pair in both variants, gated by the baseline.
 #[test]
 fn every_operator_pair() {
@@ -657,20 +762,21 @@ fn every_operator_pair() {
     });
     print_tables(&tally);
 
-    let per_op1 = FORMS.len() * VARIANTS.len();
     assert_eq!(
         tally.total().total(),
-        FORMS.len() * per_op1,
+        FORMS.len() * PER_OP1,
         "cases generated"
     );
     for (form, c) in FORMS.iter().zip(&tally.by_op1) {
         assert_eq!(
             c.total(),
-            per_op1,
-            "{}: one case per op2 and variant",
+            PER_OP1,
+            "{}: one case per op2 (and alone) and variant",
             form.id
         );
     }
+    let singles: usize = tally.single.iter().map(Counts::total).sum();
+    assert_eq!(singles, FORMS.len() * VARIANTS.len(), "single-form cases");
 
     match gate(&tally, &baseline) {
         Ok(notices) => {
@@ -711,7 +817,7 @@ fn baseline_parser_is_strict() {
 #[test]
 fn gate_is_a_ratchet() {
     let mut tally = Tally::new();
-    tally.record(0, 0, "SELECT a + b + c", true, &Outcome::Unsupported);
+    tally.record(0, Some(0), "SELECT a + b + c", true, &Outcome::Unsupported);
     let mut lower = vec![0; FORMS.len()];
     assert!(
         gate(&tally, &lower).is_err(),
@@ -734,7 +840,7 @@ fn gate_is_a_ratchet() {
 /// error each fail it, even under a generous baseline.
 #[test]
 fn gate_fails_on_every_failure_bucket() {
-    let generous = vec![FORMS.len() * VARIANTS.len(); FORMS.len()];
+    let generous = vec![PER_OP1; FORMS.len()];
     let oracle = pg_query::parse("SELECT 1 AS a").map(|r| r.protobuf);
     let pure = pg_parser::parse("SELECT 1 AS b").map(|r| r.protobuf);
     let differs = classify("SELECT 1 AS a", &oracle, &pure);
@@ -755,11 +861,11 @@ fn gate_fails_on_every_failure_bucket() {
         Outcome::OracleError("injected".to_owned()),
     ] {
         let mut tally = Tally::new();
-        tally.record(lt, lt, "SELECT a < b < c", false, &outcome);
+        tally.record(lt, Some(lt), "SELECT a < b < c", false, &outcome);
         let err = gate(&tally, &generous).expect_err("a failure bucket must fail the gate");
         assert!(err.iter().any(|e| e.contains("lt")), "{outcome:?}: {err:?}");
     }
     let mut tally = Tally::new();
-    tally.record(lt, lt, "SELECT a < b < c", false, &Outcome::Equal);
+    tally.record(lt, Some(lt), "SELECT a < b < c", false, &Outcome::Equal);
     assert!(gate(&tally, &generous).is_ok(), "both-reject passes");
 }
