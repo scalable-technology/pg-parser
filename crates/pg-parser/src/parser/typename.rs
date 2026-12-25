@@ -1960,34 +1960,42 @@ pub(super) mod tests {
         }
     }
 
-    /// `OPERATOR '('` at an expression start is qual_Op (M2d), never a
-    /// typed literal or a call: Unsupported at OPERATOR, wherever the
-    /// expression is. As a name or a type it stays one.
+    /// `OPERATOR '('` at an expression start is qual_Op (M2d-3), never a
+    /// typed literal or a call, wherever the expression is: the oracle
+    /// rejects each of these at the byte named, inside `any_operator`
+    /// (a ColId with no `.`, or a constant). As a name or a type it stays
+    /// one.
     #[test]
-    fn operator_paren_is_unsupported_qual_op() {
+    fn operator_paren_is_qual_op() {
         for (sql, offset) in [
-            ("SELECT operator(a) 'x'", 7),
-            ("SELECT OPERATOR(a) 'x'", 7),
-            ("SELECT operator(54) 'x'", 7),
-            ("SELECT operator(1) $1", 7),
-            ("SELECT operator(1, 2) $1", 7),
-            ("SELECT operator(t.*) $1", 7),
-            ("SELECT OPERATOR(pg_catalog.-) 1", 7),
-            ("SELECT operator(+) 'x'", 7),
-            ("SELECT operator(a)", 7),
-            ("SELECT operator (1) 'x'", 7),
-            ("SELECT (operator(1) 'x')", 8),
-            ("SELECT a[operator(1) 'x']", 9),
-            ("SELECT CAST(operator(1) 'x' AS int)", 12),
-            ("SELECT 1::t(operator(1) 'x')", 12),
-            ("SELECT f(operator(1) 'x') 'y'", 9),
-            ("SELECT 1, operator(1) $1", 10),
+            ("SELECT operator(a) 'x'", 17),
+            ("SELECT OPERATOR(a) 'x'", 17),
+            ("SELECT operator(54) 'x'", 16),
+            ("SELECT operator(1) $1", 16),
+            ("SELECT operator(1, 2) $1", 16),
+            ("SELECT operator(a)", 17),
+            ("SELECT operator (1) 'x'", 17),
+            ("SELECT (operator(1) 'x')", 17),
+            ("SELECT a[operator(1) 'x']", 18),
+            ("SELECT CAST(operator(1) 'x' AS int)", 21),
+            ("SELECT 1::t(operator(1) 'x')", 21),
+            ("SELECT f(operator(1) 'x') 'y'", 18),
+            ("SELECT 1, operator(1) $1", 19),
         ] {
             let result = parse(sql);
             assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
             );
+        }
+        // A whole qual_Op is a prefix operator (parser/operators.rs has
+        // the trees): `t.*` over `$1`, `+` over `'x'`.
+        for sql in [
+            "SELECT operator(t.*) $1",
+            "SELECT OPERATOR(pg_catalog.-) 1",
+            "SELECT operator(+) 'x'",
+        ] {
+            assert!(parse(sql).is_ok(), "parse({sql:?}) must be Ok");
         }
         for sql in [
             "SELECT operator 'x'",
