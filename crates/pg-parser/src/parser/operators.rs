@@ -31,8 +31,14 @@
 //! **(M2d-7):** `a [NOT] BETWEEN [ASYMMETRIC | SYMMETRIC] b_expr AND
 //! a_expr` ([`Parser::between_step`]): the lower bound is gram.y's
 //! `b_expr`, the same loop with a smaller operator set
-//! ([`Operators::lower_bound`]). Every other operator keyword (`IN`,
-//! `a NOT IN (...)`, `COLLATE`, `AT`, ...) is not built: it ends the
+//! ([`Operators::lower_bound`]).
+//! **(M2d-8):** `a [NOT] IN (expr_list)` and `a subquery_Op sub_type
+//! (a_expr)` (`= ANY (b)`, `LIKE ALL (b)`, `OPERATOR(s.=) SOME (b)`)
+//! ([`Parser::in_step`], [`Parser::sub_step`]): the `(` is a barrier on
+//! the stack ([`Open`]), each element is read by this same loop, and the
+//! form is built at its `)` ([`Parser::close_step`]). A subquery after IN
+//! or `sub_type` is M3, Unsupported ([`Parser::select_follows`]). Every
+//! other operator keyword (`COLLATE`, `AT`, ...) is not built: it ends the
 //! expression where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
@@ -45,7 +51,8 @@
 //! form (`IS NULL`, `ISNULL`, ...) is built over the operand on top at
 //! once, with no stack entry. A BETWEEN waiting for its lower bound is a
 //! barrier on the stack, as a `(` is: nothing reduces past it until its
-//! `AND` ([`Parser::between_and`]). Only an
+//! `AND` ([`Parser::between_and`]); so is an IN list or an ANY operand
+//! until its `)`. Only an
 //! operand recurses (parentheses, `CAST`, type modifiers, subscripts), each
 //! through [`Parser::enter`].
 //!
@@ -59,6 +66,7 @@
 //! 256 terms is RecursionLimit though PostgreSQL accepts it, and every tree
 //! stays shallow enough to drop and walk on a small stack.
 
+use super::expr::ends_expression;
 use super::names::is_col_id;
 use super::{internal, is_keyword, offset_i32, Parser, SELECT_CLAUSES};
 use crate::error::{Error, Result};
@@ -248,20 +256,19 @@ fn test_keyword(token: &Token) -> Option<&'static str> {
 }
 
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
-/// as the left operand of a larger one, and is not built: `IN_P`, `NOT_LA`
-/// before it (`NOT IN`), `qual_Op`'s `OPERATOR`, `AT TIME ZONE` /
-/// `AT LOCAL` and `COLLATE`; see [`Parser::end_operators`]. (`AND` and
-/// `OR` are built: [`bool_operator`]; the IS forms: [`test_keyword`]; the
-/// pattern operators and `NOT_LA` before them: [`pattern_keyword`];
-/// `ESCAPE`: [`Parser::escape_step`]; `BETWEEN` and `NOT_LA` before it:
-/// [`Parser::between_step`].)
+/// as the left operand of a larger one, and is not built: `qual_Op`'s
+/// `OPERATOR` (with no `(` after it), `AT TIME ZONE` / `AT LOCAL` and
+/// `COLLATE`; see [`Parser::end_operators`]. (`AND` and `OR` are built:
+/// [`bool_operator`]; the IS forms: [`test_keyword`]; the pattern
+/// operators and `NOT_LA` before them: [`pattern_keyword`]; `ESCAPE`:
+/// [`Parser::escape_step`]; `BETWEEN` and `NOT_LA` before it:
+/// [`Parser::between_step`]; `IN` and `NOT_LA` before it:
+/// [`Parser::in_step`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
     };
     Some(match id {
-        PgToken::InP => "IN_P",
-        PgToken::NotLa => "NOT_LA",
         PgToken::Operator => "OPERATOR",
         PgToken::At => "AT",
         PgToken::Collate => "COLLATE",
@@ -353,6 +360,39 @@ impl Between {
     }
 }
 
+/// `sub_type` at `token`, if it is one: whether it is `ALL` (`ANY` and
+/// `SOME` are both `ANY_SUBLINK`).
+fn sub_type(token: &Token) -> Option<bool> {
+    if is_keyword(token, PgToken::Any) || is_keyword(token, PgToken::Some) {
+        Some(false)
+    } else if is_keyword(token, PgToken::All) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// An IN list or an ANY operand waiting on the stack for its `)` (M2d-8).
+/// It is a barrier, as a `(` is ([`Parser::reduce_before`]): each element
+/// is read by the same loop above it, and `,` or `)` reduces down to it
+/// ([`Parser::close_step`]).
+struct Open {
+    kind: OpenKind,
+    /// [`Operators::operands`]' length when it opened: its elements are
+    /// the operands from here on, and its left operand is the one below.
+    start: usize,
+}
+
+/// What an [`Open`] builds at its `)`.
+enum OpenKind {
+    /// `a_expr IN_P '(' expr_list ')'`, or after `NOT_LA` (`negated`):
+    /// `makeSimpleA_Expr(AEXPR_IN, "=" or "<>", $1, list, @2)`.
+    In { negated: bool },
+    /// `a_expr subquery_Op sub_type '(' a_expr ')'`:
+    /// `makeA_Expr(AEXPR_OP_ANY or AEXPR_OP_ALL, name, $1, $5, @2)`.
+    Sub { name: Vec<String>, all: bool },
+}
+
 /// The `A_Expr` name of an operator.
 enum OpName<'a> {
     /// An operator token: `+`, `<>` (for `<>` and `!=`), `||`.
@@ -373,6 +413,8 @@ enum OpName<'a> {
     Pattern(Pattern),
     /// `[NOT] BETWEEN [SYMMETRIC]` (M2d-7).
     Between(Between),
+    /// An IN list or an ANY operand before its `)` (M2d-8).
+    Open(Open),
 }
 
 /// A postfix IS form ([`Parser::read_is_form`]), with `IS NOT` folded into
@@ -446,6 +488,8 @@ struct Operators<'a> {
     /// has no BETWEEN, so at most one is reading its lower bound at a time;
     /// a parenthesis is a new [`Parser::parse_expr`], an `a_expr` again.
     lower_bound: bool,
+    /// How many [`Open`] barriers are on the stack (M2d-8).
+    lists: usize,
 }
 
 /// gram.y's `doNegate` over the operand of a prefix minus at `location`:
@@ -590,7 +634,19 @@ impl<'a> Parser<'a> {
     /// `(a BETWEEN a AND (a BETWEEN a AND ...))` (741 bytes, 185 KiB for
     /// 256), whose tree bound stops them at 128. The lower bound is read on
     /// this loop's own stack ([`Parser::between_step`]), so it adds no
-    /// frame.
+    /// frame. M2d-8, the same way, one probe run at the base commit and on
+    /// the branch: 368 `(` levels around `1` on both (M2d-7's own probe
+    /// gave 369), so 710 bytes a level, unchanged; the
+    /// IN list and ANY operand are read on this loop's stack
+    /// ([`Parser::open_list`]), so `a IN (a IN (...))` and
+    /// `a = ANY (a = ANY (...))` reach 434 and 940 levels (868 and 940
+    /// nodes: the tree's drop is the limit), whose tree bound stops them at
+    /// 128 and 256; with the element in parentheses, 360 and 359 repeats
+    /// (one `(` recursion each). Nestings whose innermost level ends in a
+    /// keyword step lost one to three levels (`(a LIKE (a LIKE ...))` 351
+    /// to 349, the BETWEEN lower-bound nest 354 to 351): a larger
+    /// [`Parser::after_operand`] frame at the innermost level only, not
+    /// per level.
     #[inline(never)]
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
         let mut ops = self.start_operators();
@@ -611,6 +667,7 @@ impl<'a> Parser<'a> {
             recast: None,
             error: None,
             lower_bound: false,
+            lists: 0,
         })
     }
 
@@ -802,14 +859,16 @@ impl<'a> Parser<'a> {
     /// start an `a_expr` (`SELECT (a AND)` at the `)`).
     ///
     /// A binary operator then `ANY`, `SOME` or `ALL` is
-    /// `a_expr subquery_Op sub_type '(' ...` (each built operator is a
-    /// `MathOp`, an `Op` or `OPERATOR(...)`, so a `subquery_Op`):
-    /// `SELECT 1 + ANY (ARRAY[1])`, `SELECT a = ANY (b)` and
-    /// `SELECT a OPERATOR(=) ANY (b)` are valid, not built, so Unsupported
-    /// at the operator, after the reductions (a `%nonassoc` error comes
-    /// first: `a < b < ANY (c)` is rejected at the second `<`). (`ANY` and
-    /// `SOME` start no `a_expr`: after a prefix operator they are the syntax
-    /// error of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
+    /// `a_expr subquery_Op sub_type '(' ...` (each operator token is a
+    /// `MathOp` or an `Op`, so with `OPERATOR(...)` a `subquery_Op`),
+    /// [`Parser::sub_step`]'s, after the reductions (a `%nonassoc` error
+    /// comes first: `a < b < ANY (c)` is rejected at the second `<`). (`ANY`
+    /// and `SOME` start no `a_expr`: after a prefix operator, `AND` or `IS
+    /// DISTINCT FROM` they are the syntax error of [`Parser::parse_atom`],
+    /// `SELECT - ANY (ARRAY[1])`.) `IN` and `NOT_LA` before it are
+    /// [`Parser::in_step`]'s (M2d-8). With an IN list or an ANY operand
+    /// open ([`Operators::lists`]), `,` and `)` end the element
+    /// ([`Parser::close_step`]).
     ///
     /// `BETWEEN` and `NOT_LA` before it are [`Parser::between_step`]'s
     /// (M2d-7). In a BETWEEN's lower bound ([`Operators::lower_bound`]),
@@ -830,12 +889,24 @@ impl<'a> Parser<'a> {
                 }
                 return self.end_operators(ops, None);
             };
-            let Some(symbol) = test_keyword(token) else {
-                break token;
-            };
-            if !self.test_step(ops, token, symbol)? {
-                return Ok(());
+            if let Some(symbol) = test_keyword(token) {
+                if !self.test_step(ops, token, symbol)? {
+                    return Ok(());
+                }
+                continue;
             }
+            if ops.lists > 0 && matches!(token.kind, TokenKind::Comma | TokenKind::RParen) {
+                // A BETWEEN in the element has no AND yet:
+                // `a IN (b BETWEEN c)`, `a IN (b BETWEEN c, d)`.
+                if ops.lower_bound {
+                    return Err(self.syntax(Some(token)));
+                }
+                if !self.close_step(ops, token)? {
+                    return Ok(());
+                }
+                continue;
+            }
+            break token;
         };
         let next = Some(token);
         let offset = token.span.start;
@@ -859,10 +930,15 @@ impl<'a> Parser<'a> {
             return self.pattern_step(ops, token, kind, symbol, false);
         } else if is_keyword(token, PgToken::Between) {
             return self.between_step(ops, token, false);
+        } else if is_keyword(token, PgToken::InP) {
+            return self.in_step(ops, token, false);
         } else if is_keyword(token, PgToken::NotLa) {
             let after = self.tokens.get(self.pos + 1);
             if after.is_some_and(|t| is_keyword(t, PgToken::Between)) {
                 return self.between_step(ops, token, true);
+            }
+            if after.is_some_and(|t| is_keyword(t, PgToken::InP)) {
+                return self.in_step(ops, token, true);
             }
             match after.and_then(pattern_keyword) {
                 Some((kind, _)) => return self.pattern_step(ops, token, kind, "NOT_LA", true),
@@ -896,14 +972,13 @@ impl<'a> Parser<'a> {
             }
             None => OpName::Qualified(self.read_qual_op()?),
         };
-        if !ops.lower_bound
-            && self.peek().is_some_and(|t| {
-                is_keyword(t, PgToken::Any)
-                    || is_keyword(t, PgToken::Some)
-                    || is_keyword(t, PgToken::All)
-            })
-        {
-            return Err(self.unsupported(token, "an operator over ANY, SOME or ALL"));
+        if let Some(all) = self.peek().and_then(sub_type).filter(|_| !ops.lower_bound) {
+            let name = match name {
+                OpName::Token(name) => vec![name.to_owned()],
+                OpName::Qualified(name) => name,
+                _ => return Err(internal(offset, "a subquery_Op that is no operator")),
+            };
+            return self.sub_step(ops, token, name, all, rank);
         }
         ops.pending.push(Pending {
             name,
@@ -933,8 +1008,9 @@ impl<'a> Parser<'a> {
     /// - `SIMILAR` takes `TO` (the oracle rejects `SELECT a SIMILAR b` at
     ///   `b`);
     /// - `LIKE`, `ILIKE`, `NOT LIKE` and `NOT ILIKE` before `ANY`, `SOME` or
-    ///   `ALL` are `subquery_Op` (M2d-8): Unsupported at the operator's first
-    ///   token. `SIMILAR TO` is no `subquery_Op`: its operand reports `ANY`;
+    ///   `ALL` are `subquery_Op` ([`Parser::sub_step`], M2d-8), named `~~`,
+    ///   `~~*`, `!~~` and `!~~*` and located at the operator's first token.
+    ///   `SIMILAR TO` is no `subquery_Op`: its operand reports `ANY`;
     /// - else the operator waits for its pattern, at this row, located at
     ///   its first token (`@2`: the `NOT` of `a NOT LIKE b`).
     fn pattern_step(
@@ -959,19 +1035,22 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax(to));
             }
             self.bump();
-        } else if self.peek().is_some_and(|t| {
-            is_keyword(t, PgToken::Any)
-                || is_keyword(t, PgToken::Some)
-                || is_keyword(t, PgToken::All)
-        }) {
-            return Err(self.unsupported(token, "a pattern operator over ANY, SOME or ALL"));
+        }
+        let pattern = Pattern {
+            kind,
+            negated,
+            escaped: false,
+        };
+        if let Some(all) = self
+            .peek()
+            .and_then(sub_type)
+            .filter(|_| kind != PatternKind::Similar)
+        {
+            let (_, name) = pattern.expr();
+            return self.sub_step(ops, token, vec![name.to_owned()], all, rank);
         }
         ops.pending.push(Pending {
-            name: OpName::Pattern(Pattern {
-                kind,
-                negated,
-                escaped: false,
-            }),
+            name: OpName::Pattern(pattern),
             prefix: false,
             rank,
             offset: token.span.start,
@@ -1084,6 +1163,266 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `IN` at `token` (the cursor) after an operand, or `NOT_LA` before it
+    /// (`negated`) (M2d-8): gram.y's `a_expr IN_P in_expr` and `a_expr
+    /// NOT_LA IN_P in_expr %prec NOT_LA`, with `in_expr: '(' expr_list ')'`
+    /// (or `select_with_parens`, M3).
+    ///
+    /// The row is `%nonassoc BETWEEN IN_P LIKE ILIKE SIMILAR NOT_LA`: what
+    /// binds tighter reduces first (`a + b IN (c)`, `- a IN (b)`), and a
+    /// pending operator of the row is the `%nonassoc` error at the token
+    /// (the oracle rejects `SELECT a LIKE b IN (c)` and `SELECT a BETWEEN b
+    /// AND c IN (d)` at IN). Then:
+    ///
+    /// - `IN` is a `BARE_LABEL` keyword: with nothing pending and the target
+    ///   ending right after it ([`Parser::label_follows`]), it is the
+    ///   target's label, as LIKE is (the oracle names the target `in` in
+    ///   `SELECT a IN`, `SELECT a IN, b` and `SELECT a + b IN`, and rejects
+    ///   `SELECT a < b IN` and `SELECT (a IN)` at the token after it).
+    ///   `NOT_LA` is no label;
+    /// - the list opens at the `(` after it ([`Parser::open_list`]), located
+    ///   at its first token (`@2`: the `NOT` of `a NOT IN (b)`).
+    ///
+    /// Bison reduces the rule at its `)`, whatever follows (no rule shifts
+    /// a token after `in_expr`), so the form is built there over the
+    /// operand on top, as a postfix form is, and nothing of the row stays
+    /// pending: the oracle accepts `SELECT a IN (b) IN (c)` and `SELECT a
+    /// IN (b) LIKE c`.
+    fn in_step(&mut self, ops: &mut Operators<'a>, token: &Token, negated: bool) -> Result<()> {
+        let symbol = if negated { "NOT_LA" } else { "IN_P" };
+        let (rank, assoc) =
+            precedence(symbol).ok_or_else(|| internal(token.span.start, "IN has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        if !negated && ops.pending.is_empty() && self.label_follows() {
+            return self.end_operators(ops, Some(token));
+        }
+        // `IN`, and the `NOT_LA` before it.
+        self.pos += 1 + usize::from(negated);
+        self.open_list(ops, token, OpenKind::In { negated }, rank)
+    }
+
+    /// `ANY`, `SOME` or `ALL` (`all`) at the cursor, after the `subquery_Op`
+    /// at `op` named `name`, which [`Parser::reduce_before`] already took at
+    /// its own precedence (M2d-8): gram.y's `a_expr subquery_Op sub_type
+    /// '(' a_expr ')' %prec Op`. The operand opens at the `(`
+    /// ([`Parser::open_list`]) and the form is built at its `)`, over the
+    /// operand on top, as a postfix form is (the oracle accepts
+    /// `SELECT a = ANY (b) = c`). The oracle rejects `SELECT a = ANY` and
+    /// `SELECT a = ANY b` at the token after `ANY`.
+    fn sub_step(
+        &mut self,
+        ops: &mut Operators<'a>,
+        op: &Token,
+        name: Vec<String>,
+        all: bool,
+        rank: usize,
+    ) -> Result<()> {
+        self.bump();
+        self.open_list(ops, op, OpenKind::Sub { name, all }, rank)
+    }
+
+    /// The `(` of an IN list or an ANY operand at the cursor, for the
+    /// operator at `op`: the oracle's syntax error at any other token (or
+    /// the end). A subquery after it ([`Parser::select_follows`]) is M3,
+    /// Unsupported at `op`. Else it opens a nesting level at the `(`
+    /// ([`Parser::enter`]), as a parenthesis does (PostgreSQL's parser
+    /// stack holds it until the `)`), and waits on the stack as an
+    /// [`Open`] barrier; the loop reads the first element next.
+    ///
+    /// **No recursion.** The elements are read by this same loop on the
+    /// same stack, not by a nested [`Parser::parse_expr`]: a nest
+    /// `a IN (a IN (...))` costs no stack frame, only a level each.
+    fn open_list(
+        &mut self,
+        ops: &mut Operators<'a>,
+        op: &Token,
+        kind: OpenKind,
+        rank: usize,
+    ) -> Result<()> {
+        let open = self.peek();
+        let Some(open) = open.filter(|t| t.kind == TokenKind::LParen) else {
+            return Err(self.syntax(open));
+        };
+        if self.select_follows() {
+            return Err(self.unsupported(op, "a subquery after IN or ANY"));
+        }
+        self.enter(open)?;
+        self.bump();
+        ops.pending.push(Pending {
+            name: OpName::Open(Open {
+                kind,
+                start: ops.operands.len(),
+            }),
+            prefix: false,
+            rank,
+            offset: op.span.start,
+        });
+        ops.lists += 1;
+        Ok(())
+    }
+
+    /// Whether a `select_with_parens` starts at the `(` at the cursor:
+    /// `'(' select_no_parens ')' | '(' select_with_parens ')'`, so one or
+    /// more `(`, then a token that starts a `select_no_parens`: `SELECT`,
+    /// `TABLE`, `WITH` (`WITH_LA` before `ordinality` or `time`, a CTE
+    /// name), or `VALUES` before `(` (`values_clause`; `VALUES` is a
+    /// col_name keyword, so before any other token it is a column: the
+    /// oracle makes `a IN (values)` and `a IN (values.x)` a list and
+    /// `a IN (VALUES (1))` a SubLink). Each of the others is reserved and
+    /// starts no `a_expr`, so the input holds a subquery wherever the
+    /// parentheses close (`a IN ((SELECT 1), 2)`, `a IN ((SELECT 1) UNION
+    /// (SELECT 2))`), or is invalid; Unsupported is right either way.
+    ///
+    /// Each IN or ANY scans only the `(` run right after it, so the scans
+    /// of a nest do not overlap: linear in the input.
+    fn select_follows(&self) -> bool {
+        let mut at = self.pos;
+        while self
+            .tokens
+            .get(at)
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            at += 1;
+        }
+        let Some(&TokenKind::Keyword { token: id, .. }) = self.tokens.get(at).map(|t| &t.kind)
+        else {
+            return false;
+        };
+        match id {
+            PgToken::Select | PgToken::Table | PgToken::With | PgToken::WithLa => true,
+            PgToken::Values => self
+                .tokens
+                .get(at + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen),
+            _ => false,
+        }
+    }
+
+    /// `,` or `)` at `token` (the cursor) after an element, with an IN list
+    /// or an ANY operand open (M2d-8). Every operator above the innermost
+    /// [`Open`] is in the element and reduces now. Then:
+    ///
+    /// - `,` in an IN list: the next element follows (false). An ANY
+    ///   operand is one `a_expr`, so a `,` there is the oracle's syntax
+    ///   error at it (`SELECT a = ANY (b, c)`);
+    /// - `)`: the level closes and the form is built
+    ///   ([`Parser::build_open`]) over the operand below its elements, then
+    ///   [`Parser::push_form`].
+    fn close_step(&mut self, ops: &mut Operators<'a>, token: &Token) -> Result<bool> {
+        loop {
+            match ops.pending.last() {
+                Some(Pending {
+                    name: OpName::Open(open),
+                    ..
+                }) => {
+                    if token.kind == TokenKind::RParen {
+                        break;
+                    }
+                    if !matches!(open.kind, OpenKind::In { .. }) {
+                        return Err(self.syntax(Some(token)));
+                    }
+                    self.bump();
+                    return Ok(false);
+                }
+                Some(_) => self.reduce(ops)?,
+                None => return Err(internal(token.span.start, "a `)` lost its list")),
+            }
+        }
+        let Some(Pending {
+            name: OpName::Open(open),
+            offset,
+            ..
+        }) = ops.pending.pop()
+        else {
+            return Err(internal(token.span.start, "a `)` lost its list"));
+        };
+        ops.lists = ops.lists.saturating_sub(1);
+        self.leave();
+        self.bump();
+        let (form, height) = self.build_open(ops, open, offset)?;
+        self.push_form(ops, form, height)
+    }
+
+    /// The form of `open`, its operator at byte `offset`, over its
+    /// elements (the operands from `open.start` on) and the left operand
+    /// below them, as gram.y builds it: `makeSimpleA_Expr(AEXPR_IN, "="
+    /// (or "<>" after NOT), $1, (Node *) list, @2)`, or `makeA_Expr(
+    /// AEXPR_OP_ANY (or AEXPR_OP_ALL), name, $1, $5, @2)`. With its height.
+    ///
+    /// **Height.** The `List` is one node higher than its tallest element,
+    /// and the IN `A_Expr` one higher than it or the left operand; the ANY
+    /// `A_Expr` is one higher than its taller operand. Past `max_depth` is
+    /// RecursionLimit at the operator. A list of any length is two high
+    /// over its elements, built in one pass.
+    fn build_open(
+        &mut self,
+        ops: &mut Operators<'a>,
+        open: Open,
+        offset: usize,
+    ) -> Result<(Box<Node>, usize)> {
+        if open.start == 0 || open.start > ops.operands.len() {
+            return Err(internal(offset, "a list lost its operands"));
+        }
+        let elements = ops.operands.split_off(open.start);
+        let Some((left, left_height)) = ops.operands.pop() else {
+            return Err(internal(offset, "a list lost its left operand"));
+        };
+        let string = |sval: String| Node {
+            node: Some(node::Node::String(PgString { sval })),
+        };
+        let (expr, right_height) = match open.kind {
+            OpenKind::In { negated } => {
+                let mut tallest = 0;
+                let items: Vec<Node> = elements
+                    .into_iter()
+                    .map(|(element, height)| {
+                        tallest = tallest.max(height);
+                        *element
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return Err(internal(offset, "an IN list with no element"));
+                }
+                let list_height = self.bounded_height(tallest + 1, offset)?;
+                let name = if negated { "<>" } else { "=" };
+                let expr = AExpr {
+                    kind: AExprKind::AexprIn.into(),
+                    name: vec![string(name.to_owned())],
+                    lexpr: Some(left),
+                    rexpr: Some(Box::new(Node {
+                        node: Some(node::Node::List(List { items })),
+                    })),
+                    location: offset_i32(offset)?,
+                };
+                (expr, list_height)
+            }
+            OpenKind::Sub { name, all } => {
+                let mut elements = elements.into_iter();
+                let (Some((right, height)), None) = (elements.next(), elements.next()) else {
+                    return Err(internal(offset, "an ANY operand is not one a_expr"));
+                };
+                let kind = if all {
+                    AExprKind::AexprOpAll
+                } else {
+                    AExprKind::AexprOpAny
+                };
+                let expr = AExpr {
+                    kind: kind.into(),
+                    name: name.into_iter().map(string).collect(),
+                    lexpr: Some(left),
+                    rexpr: Some(right),
+                    location: offset_i32(offset)?,
+                };
+                (expr, height)
+            }
+        };
+        let height = self.bounded_height(left_height.max(right_height) + 1, offset)?;
+        let form = Box::new(Node {
+            node: Some(node::Node::AExpr(Box::new(expr))),
+        });
+        Ok((form, height))
+    }
+
     /// `ESCAPE` at `token` (the cursor) after an operand (M2d-6).
     ///
     /// gram.y has `ESCAPE` only in `a_expr LIKE a_expr ESCAPE a_expr` and
@@ -1101,7 +1440,10 @@ impl<'a> Parser<'a> {
     ///   ESCAPE e` gives each LIKE its own). It stays pending at its row, so
     ///   after the escape operand `||` binds into it (`ESCAPE c || d`), `=`
     ///   reduces it, and another pattern operator is the `%nonassoc` error
-    ///   (`SELECT a LIKE b ESCAPE c LIKE d` at the second LIKE);
+    ///   (`SELECT a LIKE b ESCAPE c LIKE d` at the second LIKE). The search
+    ///   stops at an IN list or an ANY operand ([`Open`]): a pattern
+    ///   operator below one is outside its parentheses
+    ///   (`x LIKE a + ANY (b ESCAPE c)`);
     /// - with none, the expression ends at `ESCAPE`, which the target reads
     ///   as its label (`SELECT a = b escape`,
     ///   `SELECT a LIKE b ESCAPE c escape`); a token after that label is
@@ -1110,7 +1452,17 @@ impl<'a> Parser<'a> {
         let open = ops
             .pending
             .iter()
-            .rposition(|op| matches!(op.name, OpName::Pattern(Pattern { escaped: false, .. })));
+            .rposition(|op| {
+                matches!(
+                    op.name,
+                    OpName::Pattern(Pattern { escaped: false, .. }) | OpName::Open(_)
+                )
+            })
+            .filter(|&at| {
+                ops.pending
+                    .get(at)
+                    .is_some_and(|op| matches!(op.name, OpName::Pattern(_)))
+            });
         let Some(at) = open else {
             return self.end_operators(ops, Some(token));
         };
@@ -1208,6 +1560,20 @@ impl<'a> Parser<'a> {
         let offset = token.span.start;
         let height = self.bounded_height(height + 1 + usize::from(negated), offset)?;
         let form = test_node(arg, test, negated, offset_i32(offset)?)?;
+        self.push_form(ops, form, height)
+    }
+
+    /// A postfix form just built (an IS form, an IN list, an ANY form), of
+    /// `height`: it is an `a_expr`, not a `c_expr`, so a `::` casts it
+    /// ([`Operators::recast`]: false), `[` and `.` are the oracle's syntax
+    /// error after it (`SELECT a IS NULL[1]`, `SELECT a IN (b).c`), and
+    /// anything else is read after it as after an operand (true).
+    fn push_form(
+        &mut self,
+        ops: &mut Operators<'a>,
+        form: Box<Node>,
+        height: usize,
+    ) -> Result<bool> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::Typecast => {
                 self.height = height;
@@ -1339,8 +1705,12 @@ impl<'a> Parser<'a> {
         token: &Token,
     ) -> Result<()> {
         while let Some(top) = ops.pending.last() {
-            // A BETWEEN reading its lower bound is a barrier, as a `(` is.
-            if matches!(top.name, OpName::Between(Between { lower: true, .. })) {
+            // A BETWEEN reading its lower bound is a barrier, as a `(` is,
+            // and so is an IN list or an ANY operand.
+            if matches!(
+                top.name,
+                OpName::Between(Between { lower: true, .. }) | OpName::Open(_)
+            ) {
                 break;
             }
             let reduce = match top.rank.cmp(&rank) {
@@ -1384,7 +1754,27 @@ impl<'a> Parser<'a> {
     /// than every operator built here, or is `::`,
     /// `.`, `[`, which the operand took, so the operators reduce before it
     /// and it sees the state an operand alone leaves.
+    ///
+    /// In an IN list or an ANY operand ([`Operators::lists`]) only `,` and
+    /// `)` end an element ([`Parser::close_step`]), and no keyword is a
+    /// label, so anything else here is an error, by the rule of
+    /// `close_paren` (parser/expr.rs): the end, `;`, `]` and what
+    /// [`ends_expression`] names are the oracle's syntax error at it
+    /// (`a IN (1`, `a IN (b c)`, `a IN (1 'x')`, `a = ANY (b c)`); any other
+    /// token may continue the element with grammar not built (`COLLATE`,
+    /// `AT`, a call's `(`), so it is Unsupported.
     fn end_operators(&mut self, ops: &mut Operators<'a>, next: Option<&Token>) -> Result<()> {
+        if ops.lists > 0 {
+            return Err(match next {
+                Some(t)
+                    if !matches!(t.kind, TokenKind::Semicolon | TokenKind::RBracket)
+                        && !ends_expression(t) =>
+                {
+                    self.unsupported(t, "token inside parentheses")
+                }
+                other => self.syntax(other),
+            });
+        }
         if let Some(t) = next {
             if let Some(symbol) = continuing_keyword(t) {
                 let (rank, assoc) = precedence(symbol).ok_or_else(|| {
@@ -1459,10 +1849,10 @@ impl<'a> Parser<'a> {
             OpName::Token(name) => (AExprKind::AexprOp, vec![string(name.to_owned())]),
             OpName::Qualified(name) => (AExprKind::AexprOp, name.into_iter().map(string).collect()),
             OpName::Distinct(kind) => (kind, vec![string("=".to_owned())]),
-            OpName::Pattern(_) | OpName::Between(_) => {
+            OpName::Pattern(_) | OpName::Between(_) | OpName::Open(_) => {
                 return Err(internal(
                     op.offset,
-                    "a pattern operator or BETWEEN reduced as a plain one",
+                    "a pattern operator, BETWEEN or list reduced as a plain one",
                 ))
             }
             OpName::And => {
@@ -2370,9 +2760,10 @@ mod tests {
         ] {
             syntax_at(sql, offset);
         }
-        // `subquery_Op sub_type`: valid, not built.
-        unsupported_at("SELECT a OPERATOR(=) ANY (b)", 9);
-        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (b)", 9);
+        // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
+        // built the `'(' a_expr ')'` form these pinned first).
+        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1)", 9);
+        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b)", 9);
     }
 
     /// `makeBoolExpr(boolop, args, location)`.
@@ -2609,19 +3000,20 @@ mod tests {
     }
 
     /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
-    /// form before `IN` (`a NOT IN (...)`), `IN` under AND or NOT (it binds
-    /// tighter, so it takes their operand), and the label `and` before a
-    /// clause (M3). (M2d-6 built the LIKE forms these pinned first, M2d-7
-    /// the BETWEEN forms.)
+    /// form before `IN` over a subquery (`a NOT IN (SELECT ...)`, M3), `IN`
+    /// over a subquery under AND or NOT (it binds tighter, so it takes
+    /// their operand), and the label `and` before a clause (M3). (M2d-6
+    /// built the LIKE forms these pinned first, M2d-7 the BETWEEN forms,
+    /// M2d-8 the IN lists.)
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a not in (b)", 9),
-            ("SELECT a NOT IN (b, c)", 9),
-            ("SELECT NOT a NOT IN (b)", 13),
-            ("SELECT a AND b NOT IN (c)", 15),
-            ("SELECT a AND b IN (c)", 15),
-            ("SELECT NOT a IN (b)", 13),
+            ("SELECT a not in (SELECT b)", 9),
+            ("SELECT a NOT IN ((SELECT b))", 9),
+            ("SELECT NOT a NOT IN (SELECT b)", 13),
+            ("SELECT a AND b NOT IN (SELECT c)", 15),
+            ("SELECT a AND b IN (VALUES (c))", 15),
+            ("SELECT NOT a IN (TABLE b)", 13),
             ("SELECT a and from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -3435,20 +3827,21 @@ mod tests {
 
     /// What M2d-6 does not build stays Unsupported, at the same token as
     /// before it: `LIKE`, `ILIKE` and `NOT LIKE` over `ANY`, `SOME` or `ALL`
-    /// (`subquery_Op`, M2d-8) at the operator, `NOT_LA` before `IN` (M2d-8)
-    /// at the `NOT`, and a label before a clause (M3).
+    /// and a subquery (`subquery_Op`, M3) at the operator, `NOT_LA` before
+    /// `IN` and a subquery (M3) at the `NOT`, and a label before a clause
+    /// (M3). (M2d-8 built the `'(' a_expr ')'` and list forms these pinned
+    /// first.)
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a LIKE ANY (b)", 9),
-            ("SELECT a NOT LIKE ALL (b)", 9),
-            ("SELECT a ILIKE SOME (b)", 9),
-            ("SELECT a NOT ILIKE ANY (b)", 9),
-            ("SELECT a < b LIKE ANY (c)", 13),
-            ("SELECT 1 like any", 9),
-            ("SELECT a NOT IN (b)", 9),
-            ("SELECT a NOT IN (b, c)", 9),
-            ("SELECT a LIKE b AND c NOT IN (d)", 22),
+            ("SELECT a LIKE ANY (SELECT b)", 9),
+            ("SELECT a NOT LIKE ALL (SELECT b)", 9),
+            ("SELECT a ILIKE SOME (SELECT b)", 9),
+            ("SELECT a NOT ILIKE ANY (SELECT b)", 9),
+            ("SELECT a < b LIKE ANY (SELECT c)", 13),
+            ("SELECT a NOT IN (SELECT b)", 9),
+            ("SELECT a NOT IN ((SELECT b))", 9),
+            ("SELECT a LIKE b AND c NOT IN (SELECT d)", 22),
             ("SELECT a like from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -4259,7 +4652,8 @@ mod tests {
 
     /// What M2d-7 does not build stays Unsupported: `COLLATE` and
     /// `AT TIME ZONE` on the upper bound (they bind tighter, so they take
-    /// it), an operator over `ANY` after a whole BETWEEN (M2d-8), a label
+    /// it), an operator over `ANY` and a subquery after a whole BETWEEN
+    /// (M3; M2d-8 built `= ANY (d)`, which this pinned first), a label
     /// before a clause (M3) and a function call in a bound (M2e). `ALL`
     /// after an operator in the lower bound is the oracle's syntax error,
     /// as `SOME` and `ANY` are, but an operand that starts with `ALL` is
@@ -4271,11 +4665,546 @@ mod tests {
             ("SELECT a BETWEEN b AND c COLLATE \"C\"", 25),
             ("SELECT a BETWEEN b AND c collate", 25),
             ("SELECT a BETWEEN b AND c AT TIME ZONE d", 25),
-            ("SELECT a BETWEEN b AND c = ANY (d)", 25),
+            ("SELECT a BETWEEN b AND c = ANY (SELECT d)", 25),
             ("SELECT a between from t", 9),
             ("SELECT a BETWEEN b(1) AND c", 18),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
+    /// `makeSimpleA_Expr(AEXPR_IN, name, $1, (Node *) list, @2)`: gram.y's
+    /// scalar `IN` (`=`) and `NOT IN` (`<>`), the elements in a `List`.
+    fn in_list(name: &str, lexpr: Node, items: Vec<Node>, location: i32) -> Node {
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: AExprKind::AexprIn.into(),
+            name: vec![wrap(node::Node::String(PgString {
+                sval: name.to_owned(),
+            }))],
+            lexpr: Some(Box::new(lexpr)),
+            rexpr: Some(Box::new(wrap(node::Node::List(List { items })))),
+            location,
+        })))
+    }
+
+    /// `makeA_Expr(AEXPR_OP_ANY or AEXPR_OP_ALL, subquery_Op, $1, $5, @2)`.
+    fn sub_op(all: bool, names: &[&str], lexpr: Node, rexpr: Node, location: i32) -> Node {
+        let kind = if all {
+            AExprKind::AexprOpAll
+        } else {
+            AExprKind::AexprOpAny
+        };
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: kind.into(),
+            name: names
+                .iter()
+                .map(|s| {
+                    wrap(node::Node::String(PgString {
+                        sval: (*s).to_owned(),
+                    }))
+                })
+                .collect(),
+            lexpr: Some(Box::new(lexpr)),
+            rexpr: Some(Box::new(rexpr)),
+            location,
+        })))
+    }
+
+    fn any(names: &[&str], lexpr: Node, rexpr: Node, location: i32) -> Node {
+        sub_op(false, names, lexpr, rexpr, location)
+    }
+
+    fn all(names: &[&str], lexpr: Node, rexpr: Node, location: i32) -> Node {
+        sub_op(true, names, lexpr, rexpr, location)
+    }
+
+    /// M2d-8: `a_expr [NOT_LA] IN_P '(' expr_list ')'` at `IN` (or the
+    /// `NOT`), and `a_expr subquery_Op sub_type '(' a_expr ')'` at the
+    /// operator's first token (`subquery_Op` is an operator token,
+    /// `OPERATOR(...)`, `[NOT] LIKE` or `[NOT] ILIKE`; `SOME` is `ANY`).
+    /// Each is built at its `)` over the operand on top, as a postfix form
+    /// is: it chains (`a IN (b) IN (c)`, `a = ANY (b) = c`) and binds into
+    /// what follows. Each tree is the one the oracle dumps (pg_query 6.1.1).
+    #[test]
+    fn in_and_any_trees_match_the_oracle_dump() {
+        let c = |name: &str, at: i32| col(name, at);
+        let int4_array = wrap(node::Node::TypeCast(Box::new(TypeCast {
+            arg: Some(Box::new(sval("{1}", 16))),
+            type_name: Some(TypeName {
+                names: ["pg_catalog", "int4"]
+                    .iter()
+                    .map(|s| {
+                        wrap(node::Node::String(PgString {
+                            sval: (*s).to_owned(),
+                        }))
+                    })
+                    .collect(),
+                typemod: -1,
+                array_bounds: vec![int_node(-1)],
+                location: 23,
+                ..TypeName::default()
+            }),
+            location: 21,
+        })));
+        for (sql, want) in [
+            // The brief's check cases.
+            (
+                "SELECT a IN (1, 2)",
+                in_list("=", c("a", 7), vec![int(1, 13), int(2, 16)], 9),
+            ),
+            (
+                "SELECT a NOT IN (1)",
+                in_list("<>", c("a", 7), vec![int(1, 17)], 9),
+            ),
+            ("SELECT a = ANY (b)", any(&["="], c("a", 7), c("b", 16), 9)),
+            (
+                "SELECT a < ALL ('{1}'::int[])",
+                all(&["<"], c("a", 7), int4_array, 9),
+            ),
+            (
+                "SELECT a LIKE ANY (b)",
+                any(&["~~"], c("a", 7), c("b", 19), 9),
+            ),
+            (
+                "SELECT a NOT ILIKE ALL (b)",
+                all(&["!~~*"], c("a", 7), c("b", 24), 9),
+            ),
+            (
+                "SELECT a OPERATOR(pg_catalog.=) SOME (b)",
+                any(&["pg_catalog", "="], c("a", 7), c("b", 38), 9),
+            ),
+            // Every subquery_Op: MathOp, Op, `!=` as `<>`, OPERATOR(...),
+            // the four LIKE forms.
+            (
+                "SELECT a NOT LIKE SOME (b)",
+                any(&["!~~"], c("a", 7), c("b", 24), 9),
+            ),
+            (
+                "SELECT a ILIKE ALL (b)",
+                all(&["~~*"], c("a", 7), c("b", 20), 9),
+            ),
+            ("SELECT a + ANY (b)", any(&["+"], c("a", 7), c("b", 16), 9)),
+            ("SELECT a ^ SOME (b)", any(&["^"], c("a", 7), c("b", 17), 9)),
+            (
+                "SELECT a || ANY (b)",
+                any(&["||"], c("a", 7), c("b", 17), 9),
+            ),
+            (
+                "SELECT a ->> ALL (b)",
+                all(&["->>"], c("a", 7), c("b", 18), 9),
+            ),
+            ("SELECT a ~ ANY (b)", any(&["~"], c("a", 7), c("b", 16), 9)),
+            (
+                "SELECT a != ALL (b)",
+                all(&["<>"], c("a", 7), c("b", 17), 9),
+            ),
+            (
+                "SELECT a operator(pg_catalog.~~) all (b)",
+                all(&["pg_catalog", "~~"], c("a", 7), c("b", 38), 9),
+            ),
+            // The operand is an a_expr in parentheses that make no node.
+            (
+                "SELECT a = ANY (- b)",
+                any(&["="], c("a", 7), op("-", None, c("b", 18), 16), 9),
+            ),
+            (
+                "SELECT a = ANY ((b))",
+                any(&["="], c("a", 7), c("b", 17), 9),
+            ),
+            // Each element is an a_expr; a parenthesis around one makes no
+            // node, and `values` is a column unless `(` follows it.
+            (
+                "SELECT a IN (b + c)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![bin("+", c("b", 13), c("c", 17), 15)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a IN ((1))",
+                in_list("=", c("a", 7), vec![int(1, 14)], 9),
+            ),
+            (
+                "SELECT a IN ((1), 2)",
+                in_list("=", c("a", 7), vec![int(1, 14), int(2, 18)], 9),
+            ),
+            (
+                "SELECT a IN (values)",
+                in_list("=", c("a", 7), vec![c("values", 13)], 9),
+            ),
+            (
+                "SELECT a IN ((values))",
+                in_list("=", c("a", 7), vec![c("values", 14)], 9),
+            ),
+            (
+                "SELECT a IN (values.x)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![wrap(node::Node::ColumnRef(ColumnRef {
+                        fields: ["values", "x"]
+                            .iter()
+                            .map(|s| {
+                                wrap(node::Node::String(PgString {
+                                    sval: (*s).to_owned(),
+                                }))
+                            })
+                            .collect(),
+                        location: 13,
+                    }))],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a IN (NOT b, - c)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![not(c("b", 17), 13), op("-", None, c("c", 22), 20)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a IN (b BETWEEN c AND d, e)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![btw(c("b", 13), c("c", 23), c("d", 29), 15), c("e", 32)],
+                    9,
+                ),
+            ),
+            (
+                "SELECT a IN (b LIKE c ESCAPE d)",
+                in_list(
+                    "=",
+                    c("a", 7),
+                    vec![like_escape_tree(c("b", 13), c("c", 20), c("d", 29), 15)],
+                    9,
+                ),
+            ),
+            // Built at its `)`, over the operand on top: it chains.
+            (
+                "SELECT a = ANY (b) = c",
+                bin("=", any(&["="], c("a", 7), c("b", 16), 9), c("c", 21), 19),
+            ),
+            (
+                "SELECT a IN (b) IN (c)",
+                in_list(
+                    "=",
+                    in_list("=", c("a", 7), vec![c("b", 13)], 9),
+                    vec![c("c", 20)],
+                    16,
+                ),
+            ),
+            (
+                "SELECT a IN (b) NOT IN (c)",
+                in_list(
+                    "<>",
+                    in_list("=", c("a", 7), vec![c("b", 13)], 9),
+                    vec![c("c", 24)],
+                    16,
+                ),
+            ),
+            (
+                "SELECT a IN (b) = c",
+                bin(
+                    "=",
+                    in_list("=", c("a", 7), vec![c("b", 13)], 9),
+                    c("c", 18),
+                    16,
+                ),
+            ),
+            (
+                "SELECT a IN (b) LIKE c",
+                like(in_list("=", c("a", 7), vec![c("b", 13)], 9), c("c", 21), 16),
+            ),
+            (
+                "SELECT a + ANY (b) * c",
+                bin("*", any(&["+"], c("a", 7), c("b", 16), 9), c("c", 21), 19),
+            ),
+            (
+                "SELECT a OPERATOR(=) ANY (b) OPERATOR(=) c",
+                qop(
+                    &["="],
+                    Some(any(&["="], c("a", 7), c("b", 26), 9)),
+                    c("c", 41),
+                    29,
+                ),
+            ),
+            (
+                "SELECT a NOT IN (b) IS NULL",
+                null_test(
+                    in_list("<>", c("a", 7), vec![c("b", 17)], 9),
+                    NullTestType::IsNull,
+                    20,
+                ),
+            ),
+            (
+                "SELECT a = ANY (b) ISNULL",
+                null_test(
+                    any(&["="], c("a", 7), c("b", 16), 9),
+                    NullTestType::IsNull,
+                    19,
+                ),
+            ),
+            (
+                "SELECT a = ANY (b) BETWEEN c AND d",
+                btw(
+                    any(&["="], c("a", 7), c("b", 16), 9),
+                    c("c", 27),
+                    c("d", 33),
+                    19,
+                ),
+            ),
+            (
+                "SELECT a IN (b) AND c IN (d)",
+                and(
+                    vec![
+                        in_list("=", c("a", 7), vec![c("b", 13)], 9),
+                        in_list("=", c("c", 20), vec![c("d", 26)], 22),
+                    ],
+                    16,
+                ),
+            ),
+            // `::` casts the whole form (`a_expr TYPECAST Typename`).
+            (
+                "SELECT a IN (b)::int",
+                int4_cast(in_list("=", c("a", 7), vec![c("b", 13)], 9), 17, 15),
+            ),
+            (
+                "SELECT x = a IN (b)::int",
+                bin(
+                    "=",
+                    c("x", 7),
+                    int4_cast(in_list("=", c("a", 11), vec![c("b", 17)], 13), 21, 19),
+                    9,
+                ),
+            ),
+            // Before it, what binds tighter reduces (`+`, UMINUS, a postfix
+            // form, LIKE before `=`); what binds less tightly waits (NOT).
+            (
+                "SELECT NOT a IN (b)",
+                not(in_list("=", c("a", 11), vec![c("b", 17)], 13), 7),
+            ),
+            (
+                "SELECT x + a IN (b)",
+                in_list(
+                    "=",
+                    bin("+", c("x", 7), c("a", 11), 9),
+                    vec![c("b", 17)],
+                    13,
+                ),
+            ),
+            (
+                "SELECT - a IN (b)",
+                in_list("=", op("-", None, c("a", 9), 7), vec![c("b", 15)], 11),
+            ),
+            (
+                "SELECT a IS NULL IN (b)",
+                in_list(
+                    "=",
+                    null_test(c("a", 7), NullTestType::IsNull, 9),
+                    vec![c("b", 21)],
+                    17,
+                ),
+            ),
+            (
+                "SELECT x LIKE a = ANY (b)",
+                any(&["="], like(c("x", 7), c("a", 14), 9), c("b", 23), 16),
+            ),
+            (
+                "SELECT a BETWEEN b AND c = ANY (d)",
+                any(
+                    &["="],
+                    btw(c("a", 7), c("b", 17), c("c", 23), 9),
+                    c("d", 32),
+                    25,
+                ),
+            ),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+        // A 10^5-element list is one flat List, built in linear time.
+        let long = format!("SELECT a IN (1{})", ", 1".repeat(99_999));
+        let Ok(Node {
+            node: Some(node::Node::AExpr(expr)),
+        }) = value(&long)
+        else {
+            panic!("the long IN list is no A_Expr");
+        };
+        let Some(node::Node::List(list)) = expr.rexpr.and_then(|r| r.node) else {
+            panic!("the long IN list has no List");
+        };
+        assert_eq!((expr.location, list.items.len()), (9, 100_000));
+    }
+
+    /// `like_escape` under a LIKE: `a LIKE like_escape(b, c)` at `location`.
+    fn like_escape_tree(lexpr: Node, pattern: Node, escape: Node, location: i32) -> Node {
+        like(
+            lexpr,
+            escape_call("like_escape", vec![pattern, escape], location),
+            location,
+        )
+    }
+
+    fn int_node(ival: i32) -> Node {
+        wrap(node::Node::Integer(Integer { ival }))
+    }
+
+    /// IN is a `BARE_LABEL` keyword: with nothing pending and the target
+    /// ending after it, it is the label (the oracle names the target `in`
+    /// in `SELECT a IN`, `SELECT a IN, b` and `SELECT a + b IN`), as `ANY`,
+    /// `SOME` and `ALL` are after an operand. After a whole IN or ANY form
+    /// the target's label rules apply as after any operand.
+    #[test]
+    fn in_and_any_after_a_whole_target_are_its_label() {
+        for (sql, name) in [
+            ("SELECT a IN", "in"),
+            ("SELECT a in;", "in"),
+            ("SELECT a IN, b", "in"),
+            ("SELECT a + b IN", "in"),
+            ("SELECT a any", "any"),
+            ("SELECT a + b any", "any"),
+            ("SELECT a some", "some"),
+            ("SELECT a all", "all"),
+            ("SELECT a IN (b) c", "c"),
+            ("SELECT a = ANY (b) c", "c"),
+            ("SELECT a IN (b) is", "is"),
+            ("SELECT a IN (b) AND", "and"),
+            ("SELECT a LIKE ANY (b) ESCAPE", "escape"),
+            ("SELECT a = ANY (b) ESCAPE", "escape"),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+        }
+        assert_eq!(
+            value("SELECT a + b IN"),
+            Ok(bin("+", col("a", 7), col("b", 11), 9))
+        );
+    }
+
+    /// The oracle rejects each one at the byte named.
+    #[test]
+    fn invalid_in_and_any_uses_are_syntax_errors() {
+        for (sql, offset) in [
+            // `(` must follow IN and sub_type, and an a_expr must follow it.
+            ("SELECT a IN b", 12),
+            ("SELECT a = ANY b", 15),
+            ("SELECT a < b IN", 15),
+            ("SELECT a < b in", 15),
+            ("SELECT a NOT IN", 15),
+            ("SELECT 1 like any", 17),
+            ("SELECT (a IN)", 12),
+            ("SELECT a = ANY", 14),
+            ("SELECT a = any, b", 14),
+            ("SELECT a LIKE ANY", 17),
+            ("SELECT a NOT LIKE all", 21),
+            ("SELECT a IN ()", 13),
+            ("SELECT a = ANY ()", 16),
+            ("SELECT a IN (,1)", 13),
+            ("SELECT a IN (*)", 13),
+            // An IN list is one or more a_exprs, an ANY operand one.
+            ("SELECT a IN (1,)", 15),
+            ("SELECT a = ANY (b, c)", 17),
+            ("SELECT a = ANY ((b), c)", 19),
+            // What may not follow an element: the end, `;`, `]`, a name, a
+            // constant; and in a list no keyword is a label.
+            ("SELECT a IN (1", 14),
+            ("SELECT a IN (1;", 14),
+            ("SELECT a IN (1]", 14),
+            ("SELECT a IN (b c)", 15),
+            ("SELECT a IN (1 'x')", 15),
+            ("SELECT a = ANY (b c)", 18),
+            ("SELECT a IN (b AND, c)", 18),
+            ("SELECT a IN (b IS, c)", 17),
+            ("SELECT a IN (b IN, c)", 17),
+            ("SELECT a IN (b LIKE, c)", 19),
+            ("SELECT a IN (b BETWEEN c, d)", 24),
+            ("SELECT a IN (b BETWEEN c)", 24),
+            // A whole form is no c_expr: no indirection after it.
+            ("SELECT a IN (b)[1]", 15),
+            ("SELECT a IN (b).c", 15),
+            ("SELECT a = ANY (b)[1]", 18),
+            // `%nonassoc`: IN is in LIKE's row, `=` in `<`'s.
+            ("SELECT x LIKE a IN (b)", 16),
+            ("SELECT a IN (b) LIKE c LIKE d", 23),
+            ("SELECT x = a + ANY (b) = c", 23),
+            ("SELECT a < b = ANY (c)", 13),
+            // No subquery_Op: AND, IS DISTINCT FROM, SIMILAR TO.
+            ("SELECT a AND ANY (b)", 13),
+            ("SELECT a IS DISTINCT FROM ANY (b)", 26),
+            // ANY, SOME and ALL start no a_expr (M2c hand-off 1).
+            ("SELECT - ANY (b)", 9),
+            ("SELECT (any)", 8),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// `in_expr: select_with_parens` and `a_expr subquery_Op sub_type
+    /// select_with_parens` make a `SubLink` (M3): Unsupported at the IN
+    /// (its NOT) or the operator, never Ok and never another tree. A
+    /// `select_with_parens` is one or more `(`, then `SELECT`, `VALUES (`,
+    /// `TABLE` or `WITH` (`WITH_LA` before `ordinality`), whatever the
+    /// nesting: the oracle makes `a IN ((SELECT 1))`, `a = ANY ((SELECT
+    /// 1))` and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink, and
+    /// `a IN (values)` a list. A subquery as an element (`a IN (1,
+    /// (SELECT 1))`) is Unsupported at its `SELECT`.
+    #[test]
+    fn subqueries_after_in_and_any_stay_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a IN (SELECT 1)", 9),
+            ("SELECT a in (select)", 9),
+            ("SELECT a NOT IN (SELECT 1)", 9),
+            ("SELECT a = ANY (SELECT 1)", 9),
+            ("SELECT a < all (SELECT 1)", 9),
+            ("SELECT a LIKE ANY (SELECT 'x')", 9),
+            ("SELECT a NOT ILIKE SOME (SELECT 'x')", 9),
+            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 9),
+            ("SELECT a IN ((SELECT 1))", 9),
+            ("SELECT a IN ((SELECT 1), 2)", 9),
+            ("SELECT a = ANY ((SELECT 1))", 9),
+            ("SELECT a IN (VALUES (1))", 9),
+            ("SELECT a IN (values (1), 2)", 9),
+            ("SELECT a IN ((values (1)))", 9),
+            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 9),
+            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 9),
+            ("SELECT a IN (TABLE t)", 9),
+            ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 9),
+            ("SELECT x = a IN (SELECT 1)", 13),
+            ("SELECT a IN (1, (SELECT 1))", 17),
+            ("SELECT a = ANY ((b) + (SELECT 1))", 23),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
+    /// What M2d-8 does not build stays Unsupported: `SIMILAR TO ALL` and
+    /// `ALL` after a non-subquery_Op (an operand that starts with `ALL` is
+    /// Unsupported, parser/expr.rs), and in a list or an ANY operand a
+    /// token after an element that may continue it (COLLATE, AT, a call's
+    /// `(`) or that `parse_operand` does not build (a row).
+    #[test]
+    fn unbuilt_in_and_any_neighbors_stay_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a SIMILAR TO ALL (b)", 20),
+            ("SELECT a AND ALL (b)", 13),
+            ("SELECT a IN (b COLLATE \"C\")", 15),
+            ("SELECT a IN (b at time zone c)", 15),
+            ("SELECT a IN (f(1))", 14),
+            ("SELECT a = ANY (b COLLATE \"C\")", 18),
+            ("SELECT a = ANY ((b, c))", 18),
+            ("SELECT 1 + any(array[1])", 15),
+            ("SELECT a IN (b) COLLATE \"C\"", 16),
+            // A `(` after an element, as after a parenthesis (`close_paren`):
+            // the oracle rejects these two at the `(`, but a `(` after a
+            // name is a call (M2e).
+            ("SELECT a IN ((values) (1))", 22),
+            ("SELECT a IN (1, values (1))", 23),
+            ("SELECT a in from t", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -4414,12 +5343,12 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`IN`, `AT TIME ZONE`, ...; M2d-6 built
-    ///   `LIKE`, `ILIKE` and `SIMILAR TO`, M2d-7 `BETWEEN`, which these
-    ///   pinned first);
-    /// - `MathOp sub_type` (`1 + ANY (...)`, `SOME`, `ALL`): the oracle
-    ///   accepts it, so never the syntax error `ANY` is at an expression
-    ///   start;
+    /// - the other operators (`AT TIME ZONE`, ...; M2d-6 built `LIKE`,
+    ///   `ILIKE` and `SIMILAR TO`, M2d-7 `BETWEEN`, M2d-8 the IN lists,
+    ///   which these pinned first), and IN over a subquery (M3);
+    /// - `MathOp sub_type` over a subquery (`a = ANY (SELECT b)`, M3; M2d-8
+    ///   built `'(' a_expr ')'`): the oracle accepts it, so never the
+    ///   syntax error `ANY` is at an expression start;
     /// - `AT` or `COLLATE` after a binary operator's right operand: both
     ///   bind tighter than every arithmetic operator, so they extend that
     ///   operand, never end the target. The oracle rejects
@@ -4432,23 +5361,24 @@ mod tests {
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b in (c, d)", 13),
-            ("SELECT a < b not in (c, d)", 13),
-            ("SELECT a < b in (c)", 13),
-            ("SELECT a < b in", 13),
+            ("SELECT a < b in (SELECT c)", 13),
+            ("SELECT a < b not in (SELECT c)", 13),
+            ("SELECT a < b in (VALUES (c))", 13),
             ("SELECT a < b at time zone c", 13),
             ("SELECT a < b operator", 13),
             ("SELECT a < b at", 13),
             ("SELECT ~ a at", 11),
             ("SELECT ~ a collate", 11),
             ("SELECT a || b collate", 14),
-            ("SELECT a = ANY (b)", 9),
-            ("SELECT a || some (b)", 9),
-            ("SELECT a < b not in (c)", 13),
-            ("SELECT - 1 in (b)", 11),
-            ("SELECT 1 + any(array[1])", 9),
-            ("SELECT 1 * some(array[1])", 9),
-            ("SELECT 1 - all(array[1])", 9),
+            ("SELECT a = ANY (SELECT b)", 9),
+            ("SELECT a || some (TABLE b)", 9),
+            ("SELECT a < b not in ((SELECT c))", 13),
+            ("SELECT - 1 in (SELECT b)", 11),
+            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; `ARRAY` in
+            // its operand is not (M2e).
+            ("SELECT 1 + any(array[1])", 15),
+            ("SELECT 1 * some(array[1])", 16),
+            ("SELECT 1 - all(array[1])", 15),
             ("SELECT 1 + 2 at", 13),
             ("SELECT 1 + 2 at local", 13),
             ("SELECT 1 + -2 at", 14),
@@ -4604,6 +5534,36 @@ mod tests {
         let nested = "SELECT a BETWEEN b AND NOT c BETWEEN d AND e";
         assert_eq!(limit(nested, 4), Some(9));
         assert_eq!(limit(nested, 5), None);
+        // M2d-8: an IN list opens a level at its `(`, closed at its `)`,
+        // and is two nodes (the A_Expr over the List, one higher than its
+        // tallest element); an ANY form opens one and is one node. Both
+        // are at the IN (or its NOT) and the operator.
+        assert_eq!(limit("SELECT a IN (b)", 0), Some(12));
+        assert_eq!(limit("SELECT a IN (b)", 1), Some(9));
+        assert_eq!(limit("SELECT a IN (b)", 2), None);
+        assert_eq!(limit("SELECT a NOT IN (b, c + d)", 2), Some(9));
+        assert_eq!(limit("SELECT a NOT IN (b, c + d)", 3), None);
+        assert_eq!(limit("SELECT a + b IN (c)", 1), Some(13));
+        assert_eq!(limit("SELECT a + b IN (c)", 2), None);
+        assert_eq!(limit("SELECT a IN (b) IN (c)", 2), Some(16));
+        assert_eq!(limit("SELECT a IN (b) IN (c)", 3), None);
+        assert_eq!(limit("SELECT a IN ((b))", 1), Some(13));
+        assert_eq!(limit("SELECT a IN ((b))", 2), None);
+        assert_eq!(limit("SELECT a = ANY (b)", 0), Some(15));
+        assert_eq!(limit("SELECT a = ANY (b)", 1), None);
+        assert_eq!(limit("SELECT a = ANY (b + c)", 1), Some(9));
+        assert_eq!(limit("SELECT a = ANY (b + c)", 2), None);
+        assert_eq!(limit("SELECT a = ANY (a = ANY (b))", 1), Some(24));
+        assert_eq!(limit("SELECT a = ANY (a = ANY (b))", 2), None);
+        assert_eq!(limit("SELECT a LIKE ALL (b)", 0), Some(18));
+        assert_eq!(limit("SELECT a OPERATOR(s.=) ANY (b)", 0), Some(18));
+        // The levels close at the `)`: siblings do not add up.
+        assert_eq!(limit("SELECT a = ANY (b) = ANY (c)", 1), Some(19));
+        assert_eq!(limit("SELECT a = ANY (b) AND c = ANY (d)", 2), None);
+        // A 10^5-element list is two high.
+        let long = format!("SELECT a IN (1{})", ", 1".repeat(99_999));
+        assert_eq!(limit(&long, 2), None);
+        assert_eq!(limit(&long, 1), Some(9));
         // 5000 terms are one flat AND, one high, built without recursion.
         let chain = format!("SELECT a{}", " AND a".repeat(4999));
         assert_eq!(limit(&chain, 1), None);
@@ -4713,6 +5673,19 @@ mod tests {
     ///   nodes a repeat;
     /// - `between_lower_minus_chain`: `a BETWEEN - - ... a AND a`, `n` prefix
     ///   minus in the lower bound, `n` levels and nodes.
+    /// - `in_nest`: `a IN (a IN (...a))`, the next list in an element
+    ///   (M2d-8): one level and two nodes (the A_Expr and its List) a
+    ///   repeat, read on the explicit stack;
+    /// - `any_nest`: `a = ANY (a = ANY (...a))`: one level and one node a
+    ///   repeat;
+    /// - `in_paren_nest`, `any_paren_nest`: `a IN ((a IN ((...a))))` and
+    ///   `a = ANY ((...))`: the element in parentheses, two levels a repeat
+    ///   (one recursion through `parse_paren_expr`);
+    /// - `in_chain`, `any_chain`: `a IN (a) IN (a) ...` and
+    ///   `a = ANY (a) = ANY (a) ...`, `n` forms over each other, one node
+    ///   each (and the first IN's List);
+    /// - `in_list`, `in_list_minus`: `a IN (1, 1, ...)` and
+    ///   `a IN (-a, -a, ...)`, `n` elements in one flat List.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -4775,6 +5748,14 @@ mod tests {
             "paren_between_upper" => nest("(a BETWEEN a AND ", "a", ")", n),
             "between_not_chain" => format!("{}a", "a BETWEEN a AND NOT ".repeat(n)),
             "between_lower_minus_chain" => format!("a BETWEEN {}a AND a", "- ".repeat(n)),
+            "in_nest" => nest("a IN (", "a", ")", n),
+            "any_nest" => nest("a = ANY (", "a", ")", n),
+            "in_paren_nest" => nest("a IN ((", "a", "))", n / 2),
+            "any_paren_nest" => nest("a = ANY ((", "a", "))", n / 2),
+            "in_chain" => format!("a{}", " IN (a)".repeat(n)),
+            "any_chain" => format!("a{}", " = ANY (a)".repeat(n)),
+            "in_list" => format!("a IN (1{})", ", 1".repeat(n.saturating_sub(1))),
+            "in_list_minus" => format!("a IN (-a{})", ", -a".repeat(n.saturating_sub(1))),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -4921,6 +5902,17 @@ mod tests {
             // 255 minus are 255 nodes, the List 256; the A_Expr over it
             // is 257.
             ("between_lower_minus_chain", max - 2),
+            // M2d-8: two nodes a level, so 128.
+            ("in_nest", max / 2),
+            // One level and one node a repeat.
+            ("any_nest", max),
+            // Two levels a repeat (the list's `(` and the element's), so
+            // 128 repeats; two nodes or one a repeat.
+            ("in_paren_nest", max),
+            ("any_paren_nest", max),
+            // n IN forms are n + 1 high (the first one's List), n ANY n.
+            ("in_chain", max - 1),
+            ("any_chain", max),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
@@ -4934,6 +5926,8 @@ mod tests {
                     | "qual_paren"
                     | "not_paren"
                     | "not_paren_is_null"
+                    | "in_paren_nest"
+                    | "any_paren_nest"
             ) {
                 at_bound + 2
             } else {
@@ -4994,7 +5988,20 @@ mod tests {
         );
         // A flat AND or OR has no bound on its terms: 5000 and 10^5 terms
         // build iteratively, one or two high, and drop on the small stack.
-        for shape in ["and_chain", "or_chain", "and_not_chain", "or_and_chain"] {
+        // M2d-8: the 257th `(` of an ANY nest; an IN list of 10^5 elements
+        // is one flat List, two high (three with the minus).
+        assert_eq!(
+            outcome_in_child("any_nest 100000"),
+            limit_at(7 + 9 * max + 8)
+        );
+        for shape in [
+            "and_chain",
+            "or_chain",
+            "and_not_chain",
+            "or_and_chain",
+            "in_list",
+            "in_list_minus",
+        ] {
             for n in [5000, 100_000] {
                 assert_eq!(
                     outcome_in_child(&format!("{shape} {n}")),

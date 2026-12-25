@@ -127,7 +127,18 @@
 //! operator, whatever its precedence (parser/operators.rs `escape_step`),
 //! and only an op2 inside the slot reaches that rule. It costs 248 cases.
 //!
-//! 6 ternary forms x 62 op2 forms x 2 variants = 744 cases, 124 a form.
+//! **IN lists and ANY operands (M2d-8).** The `List` forms have a slot
+//! too: op2's whole single expression as the first element of the IN
+//! list (`SELECT a IN (<op2>, z)`) or as the ANY operand (`SELECT a = ANY
+//! (<op2>)`), plain and in parentheses (`SELECT a IN ((<op2>), z)`). The
+//! element is an `a_expr` read by the same loop above a barrier
+//! (parser/operators.rs `open_list`), ended by `,` or `)`, not by
+//! precedence: only an op2 inside it reaches that rule, and an operator
+//! that reduced past the barrier, or a label inside the list, would show
+//! as a mismatch or a fail-open.
+//!
+//! (6 ternary + 6 list forms) x 62 op2 forms x 2 variants = 1488 cases,
+//! 124 a form.
 //!
 //! # The gate
 //!
@@ -143,9 +154,9 @@
 //!   `kw:<id> unsupported=<n>` per form (1964 cases a line) and
 //!   `kw:total unsupported=<n>`, with the same gate and ratchet. One line
 //!   per form, so the slice that builds a form lowers that form's line.
-//! - The slot family too: `slot:<id> unsupported=<n>` per `Ternary` form
-//!   (124 cases a line) and `slot:total unsupported=<n>`. A `slot:` line
-//!   for a form of another shape is an error.
+//! - The slot family too: `slot:<id> unsupported=<n>` per `Ternary` or
+//!   `List` form (124 cases a line) and `slot:total unsupported=<n>`. A
+//!   `slot:` line for a form of another shape is an error.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
 //! `corpus/keyword-contexts-baseline.txt`: a count above its line fails; a
@@ -385,10 +396,17 @@ fn case_single(op: &Form, variant: Variant) -> String {
     }
 }
 
-/// The statement for `op2` inside the slot of the `Ternary` form `op1`, in
-/// one variant: `SELECT a BETWEEN <op2> AND z`, or with `(<op2>)`.
+/// The statement for `op2` inside the first slot of the `Ternary` or
+/// `List` form `op1`, in one variant: `SELECT a BETWEEN <op2> AND z`,
+/// `SELECT a IN (<op2>, z)`, `SELECT a = ANY (<op2>)`, or with `(<op2>)`.
+/// A list's other `{}` take the next names, and a list takes no right
+/// operand.
 fn case_slot(op1: &Form, op2: &Form, variant: Variant) -> String {
-    assert_eq!(op1.shape, Shape::Ternary, "{}: no slot", op1.id);
+    assert!(
+        matches!(op1.shape, Shape::Ternary | Shape::List),
+        "{}: no slot",
+        op1.id
+    );
     let (before, after) = op1
         .text
         .split_once("{}")
@@ -396,11 +414,16 @@ fn case_slot(op1: &Form, op2: &Form, variant: Variant) -> String {
     let mut names = Names(0);
     let left = names.next();
     let inside = single_expr(op2, &mut names);
-    let right = names.next();
-    match variant {
-        Variant::Plain => format!("SELECT {left} {before}{inside}{after} {right}"),
-        Variant::Paren => format!("SELECT {left} {before}({inside}){after} {right}"),
+    let inside = match variant {
+        Variant::Plain => inside,
+        Variant::Paren => format!("({inside})"),
+    };
+    let after = names.fill(after);
+    if op1.shape == Shape::List {
+        return format!("SELECT {left} {before}{inside}{after}");
     }
+    let right = names.next();
+    format!("SELECT {left} {before}{inside}{after} {right}")
 }
 
 /// The form with all its operands, `X [r]`, taking names from `names`.
@@ -686,8 +709,9 @@ impl KwTally {
     }
 }
 
-/// Every count of the slot family: per `Ternary` op1 form (the `slot:`
-/// baseline lines; 0 for the other forms), and per op2 shape and variant.
+/// Every count of the slot family: per `Ternary` or `List` op1 form (the
+/// `slot:` baseline lines; 0 for the other forms), and per op2 shape and
+/// variant.
 struct SlotTally {
     by_form: Vec<Counts>,
     /// `[op2 shape][variant]`, in [`SHAPES`] and [`VARIANTS`] order, with
@@ -745,8 +769,8 @@ enum Family {
     Pairs,
     /// The keyword-after-form cases: `kw:<id>` and `kw:total`.
     Keywords,
-    /// An operator inside a ternary form's slot: `slot:<id>` and
-    /// `slot:total`, for the `Ternary` forms only.
+    /// An operator inside a ternary or list form's slot: `slot:<id>` and
+    /// `slot:total`, for the `Ternary` and `List` forms only.
     Slots,
 }
 
@@ -782,9 +806,9 @@ impl Family {
     }
 
     /// Whether the family has a line for `form`: the slot family only for
-    /// the `Ternary` forms, the others for every form.
+    /// the `Ternary` and `List` forms, the others for every form.
     fn covers(self, form: &Form) -> bool {
-        self != Family::Slots || form.shape == Shape::Ternary
+        self != Family::Slots || matches!(form.shape, Shape::Ternary | Shape::List)
     }
 }
 
@@ -838,7 +862,7 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
                 .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown form id {key:?}", no + 1))?;
             if !family.covers(&FORMS[i]) {
                 return Err(format!(
-                    "{BASELINE_PATH}:{}: {key:?} is not a ternary form",
+                    "{BASELINE_PATH}:{}: {key:?} is no ternary or list form",
                     no + 1
                 ));
             }
@@ -1426,6 +1450,30 @@ fn slot_cases_compose_as_documented() {
             "SELECT a SIMILAR TO b ::int ESCAPE c",
             "SELECT a SIMILAR TO (b ::int) ESCAPE c",
         ),
+        (
+            "in",
+            "plus",
+            "SELECT a IN (b + c, d)",
+            "SELECT a IN ((b + c), d)",
+        ),
+        (
+            "not-in",
+            "not",
+            "SELECT a NOT IN (NOT b)",
+            "SELECT a NOT IN ((NOT b))",
+        ),
+        (
+            "eq-any",
+            "between",
+            "SELECT a = ANY (b BETWEEN c AND d)",
+            "SELECT a = ANY ((b BETWEEN c AND d))",
+        ),
+        (
+            "like-any",
+            "in",
+            "SELECT a LIKE ANY (b IN (c, d))",
+            "SELECT a LIKE ANY ((b IN (c, d)))",
+        ),
     ];
     for (op1, op2, plain, paren) in cases {
         let (f1, f2) = (by_id(op1), by_id(op2));
@@ -1440,12 +1488,12 @@ fn slot_cases_compose_as_documented() {
             "{op1} {op2} paren"
         );
     }
-    let ternary = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
-    assert_eq!(ternary, 6, "the ternary forms");
+    let slotted = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
+    assert_eq!(slotted, 12, "the ternary and list forms");
 }
 
-/// The slot family: every form inside every ternary form's slot, in both
-/// variants, gated by the `slot:` baseline lines.
+/// The slot family: every form inside every ternary or list form's slot,
+/// in both variants, gated by the `slot:` baseline lines.
 #[test]
 fn every_form_inside_every_ternary_slot() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
@@ -1459,9 +1507,9 @@ fn every_form_inside_every_ternary_slot() {
     });
     print_slot_tables(&tally);
 
-    let ternary = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
+    let slotted = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
     let total = sum_counts(&tally.by_form);
-    assert_eq!(total.total(), ternary * PER_SLOT, "cases generated");
+    assert_eq!(total.total(), slotted * PER_SLOT, "cases generated");
     for (form, c) in FORMS.iter().zip(&tally.by_form) {
         let want = if Family::Slots.covers(form) {
             PER_SLOT
@@ -1569,10 +1617,10 @@ fn baseline_parser_is_strict() {
     }
     let garbage = good.replacen("unsupported=1", "unsupported=x", 1);
     assert!(parse_baseline(&garbage).is_err(), "a bad number fails");
-    // A `slot:` line for a form that is not ternary fails.
-    let not_ternary = format!("{good}slot:plus unsupported=0\n");
+    // A `slot:` line for a form that is not ternary or a list fails.
+    let not_slotted = format!("{good}slot:plus unsupported=0\n");
     assert!(
-        parse_baseline(&not_ternary).is_err(),
+        parse_baseline(&not_slotted).is_err(),
         "a slot line for a binary form fails"
     );
 }
