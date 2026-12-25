@@ -1507,8 +1507,9 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            // A named argument is not built yet (M2e-3).
-            check_parse_block("SELECT f(a => 'a'); -- c\nSELECT f(a => 'b');"),
+            // An XML call is not built yet (M2e-9; M2e-3 built the named
+            // argument this case had).
+            check_parse_block("SELECT f(xmlconcat('a')); -- c\nSELECT f(xmlconcat('b'));"),
             vec![Outcome::Unsupported, Outcome::Unsupported]
         );
         assert_eq!(

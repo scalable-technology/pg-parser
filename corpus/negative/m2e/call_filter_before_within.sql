@@ -1,0 +1,2 @@
+-- M2e-3: WITHIN GROUP comes before FILTER.
+SELECT f(a) FILTER (WHERE x) WITHIN GROUP (ORDER BY a);

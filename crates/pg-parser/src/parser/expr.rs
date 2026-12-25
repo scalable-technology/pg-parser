@@ -788,19 +788,21 @@ mod tests {
                 unsupported("token after a target", "(", 20),
             ),
             // func.rs
-            // M2e-2 built plain calls; a named argument is M2e-3's.
-            ("SELECT f(a => 1)", unsupported("function call", "(", 8)),
-            ("SELECT f(b := 1)", unsupported("function call", "(", 8)),
-            ("SELECT a.f(b => 1)", unsupported("function call", "(", 10)),
-            // sort.rs
+            // M2e-2 built plain calls and M2e-3 their decorations (named
+            // arguments, VARIADIC, DISTINCT, ORDER BY, WITHIN GROUP,
+            // FILTER); OVER is M3's.
             (
-                "SELECT f(a ORDER BY b)",
-                unsupported("token in type modifiers", "ORDER", 11),
+                "SELECT f(a) OVER ()",
+                unsupported("call clause", "OVER", 12),
             ),
+            ("SELECT f(b) OVER w", unsupported("call clause", "OVER", 12)),
             (
-                "SELECT 1::t(a ORDER BY b)",
-                unsupported("token in type modifiers", "ORDER", 14),
+                "SELECT a.f(b) OVER ()",
+                unsupported("call clause", "OVER", 14),
             ),
+            // sort.rs: built (M2e-3). A cast's modifiers take no ORDER BY:
+            // the oracle's syntax error at it, no longer Unsupported.
+            ("SELECT 1::t(a ORDER BY b)", syntax("ORDER", 14)),
         ];
         for (sql, error) in cases {
             assert_eq!(parse(sql), Err(error), "{sql}");

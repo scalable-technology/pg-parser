@@ -190,7 +190,7 @@ fn precedence(symbol: &str) -> Option<(usize, Associativity)> {
 /// whose name is its text (`||`, `!=-` in `a!=-1`, `@-` in `a@-1`; the
 /// lexer already trimmed the run as scan.l does). Every operator token is
 /// a binary operator: `a_expr qual_Op a_expr` takes any `Op`.
-fn binary_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
+pub(super) fn binary_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
     if token.kind != TokenKind::Operator {
         return None;
     }
@@ -831,7 +831,7 @@ impl<'a> Parser<'a> {
     /// around it, past `max_depth` is RecursionLimit at its `ColId`. The
     /// loop is iterative; the name list adds no height.
     #[inline(never)]
-    fn read_qual_op(&mut self) -> Result<Vec<String>> {
+    pub(super) fn read_qual_op(&mut self) -> Result<Vec<String>> {
         // `OPERATOR` and `(`, which at_qual_op saw.
         self.pos += 2;
         let mut name = Vec::new();
@@ -4932,9 +4932,10 @@ mod tests {
             "SELECT a BETWEEN - least(1) AND c",
             "SELECT a BETWEEN exists (SELECT 1) AND c",
             "SELECT a BETWEEN substring() AND c",
-            // M2e-2 built plain calls; a named argument is M2e-3's.
-            "SELECT a BETWEEN b IS DISTINCT FROM f(a => 1) AND c",
-            "SELECT a BETWEEN x.f(a => 1) AND c",
+            // M2e-2 and M2e-3 built calls and their decorations; XML
+            // calls are M2e-9's.
+            "SELECT a BETWEEN b IS DISTINCT FROM xmlconcat(a) AND c",
+            "SELECT a BETWEEN xmlforest(a) AND c",
         ] {
             let offset = sql.find('(').expect("a (");
             unsupported_at(sql, offset);
@@ -4991,7 +4992,7 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a BETWEEN b AND c = ANY (SELECT d)", 25),
             ("SELECT a between from t", 9),
-            ("SELECT a BETWEEN b(c => 1) AND c", 18),
+            ("SELECT a BETWEEN b(xmlconcat(c)) AND c", 28),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
         ] {
@@ -5518,11 +5519,11 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
-            ("SELECT a IN (f(a => 1))", 14),
+            ("SELECT a IN (xmlconcat(a))", 22),
             // M2e-7 built `((b, c))` and `array[1]` here.
             ("SELECT a = ANY ((b, xmlconcat(c)))", 29),
             ("SELECT 1 + any(xmlconcat(b))", 24),
-            ("SELECT a IN (b) COLLATE \"C\" + f(a => 1)", 31),
+            ("SELECT a IN (b) COLLATE \"C\" + xmlconcat(a)", 39),
             // A `(` after an element, as after a parenthesis (`close_paren`):
             // the oracle rejects these two at the `(`, but a `(` after a
             // name is a call (M2e).

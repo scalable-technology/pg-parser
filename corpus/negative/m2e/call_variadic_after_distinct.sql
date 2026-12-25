@@ -1,0 +1,2 @@
+-- M2e-3: no VARIADIC in a DISTINCT list.
+SELECT f(DISTINCT a, VARIADIC b);
