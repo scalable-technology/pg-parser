@@ -921,11 +921,15 @@ impl<'a> Parser<'a> {
 
     /// Add `operand` (just parsed, so [`Parser::height`] is its height),
     /// then read the binary operator after it, or end the expression.
+    /// [`Parser::last_operand`] names it (for a postfix form cast after
+    /// it, [`Operators::recast`], with a start that is not its own; a `::`
+    /// cast ends there, so [`Parser::last_cast`] tells it apart).
     #[inline(never)]
     fn push_operand(&mut self, ops: &mut Operators<'a>, operand: Result<Box<Node>>) {
         let result = match operand {
             Ok(operand) => {
                 ops.operands.push((operand, self.height));
+                self.last_operand = (ops.operand_start, self.pos);
                 self.after_operand(ops)
             }
             Err(e) => Err(e),
@@ -1716,7 +1720,7 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + 1).is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
-                || (t.kind == TokenKind::RParen && self.subquery == Some(self.depth))
+                || (self.subquery == Some(self.depth) && self.closes_subquery(t))
         })
     }
 
@@ -5076,8 +5080,7 @@ mod tests {
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
         for sql in [
             // M2e-5 built coalesce, nullif, greatest and least, which were
-            // here, and M2e-9 the XML forms: JSON forms are not built.
-            "SELECT a BETWEEN b + json_array(1) AND c",
+            // here, M2e-9 the XML forms and M2e-10 the JSON constructors.
             // M2e-8 built `exists (SELECT 1)` here (parser/sublink.rs).
             "SELECT a BETWEEN substring() AND c",
             // M2e-2 and M2e-3 built calls and their decorations, and
@@ -5090,6 +5093,7 @@ mod tests {
         for sql in [
             "SELECT a BETWEEN f(b) OVER () AND c",
             "SELECT a BETWEEN - f(b) OVER () AND c",
+            "SELECT a BETWEEN b + f(1) OVER () AND c",
             "SELECT a BETWEEN b IS DISTINCT FROM f(a) OVER () AND c",
         ] {
             unsupported_at(sql, sql.find("OVER").expect("OVER"));

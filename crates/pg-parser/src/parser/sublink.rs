@@ -79,7 +79,7 @@ use crate::protobuf::{node, Node, SubLink, SubLinkType, Token as PgToken};
 /// The oracle rejects every other token there at it
 /// (`EXISTS ((SELECT 1) + 1)`, `((SELECT 1) a)`, `((SELECT 1) where)`,
 /// `((SELECT 1), 1)`).
-const AFTER_INNER_SELECT: [PgToken; 8] = [
+pub(super) const AFTER_INNER_SELECT: [PgToken; 8] = [
     PgToken::Union,
     PgToken::Intersect,
     PgToken::Except,
