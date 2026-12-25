@@ -921,11 +921,15 @@ impl<'a> Parser<'a> {
 
     /// Add `operand` (just parsed, so [`Parser::height`] is its height),
     /// then read the binary operator after it, or end the expression.
+    /// [`Parser::last_operand`] names it (for a postfix form cast after
+    /// it, [`Operators::recast`], with a start that is not its own; a `::`
+    /// cast ends there, so [`Parser::last_cast`] tells it apart).
     #[inline(never)]
     fn push_operand(&mut self, ops: &mut Operators<'a>, operand: Result<Box<Node>>) {
         let result = match operand {
             Ok(operand) => {
                 ops.operands.push((operand, self.height));
+                self.last_operand = (ops.operand_start, self.pos);
                 self.after_operand(ops)
             }
             Err(e) => Err(e),

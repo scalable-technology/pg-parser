@@ -212,6 +212,8 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         height: 0,
         subquery: None,
         json_query: None,
+        last_operand: (usize::MAX, usize::MAX),
+        last_cast: usize::MAX,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -344,6 +346,14 @@ struct Parser<'a> {
     /// `json_returning_clause_opt`, so `FORMAT_LA` and `RETURNING` end its
     /// target list as its `)` does ([`Parser::closes_subquery`]).
     json_query: Option<usize>,
+    /// The token indexes where the operand that parser/operators.rs's loop
+    /// pushed last starts and ends: with [`Parser::last_cast`], how
+    /// parser/json.rs tells in O(1) whether the `a_expr` just parsed is one
+    /// `c_expr` (a `k VALUE v` key, M2e-10, [`Parser::key_is_c_expr`]).
+    last_operand: (usize, usize),
+    /// The token index right after the `:: Typename` cast that ended last
+    /// (parser/typename.rs, [`Parser::finish_cast`]; not a `CAST(...)`).
+    last_cast: usize,
 }
 
 /// The target list [`Parser::read_targets`] is reading. On the heap: in a

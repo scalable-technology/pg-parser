@@ -1145,6 +1145,10 @@ impl Parser<'_> {
         let Some(arg) = casts.arg.take() else {
             return Err(self.cast_internal());
         };
+        if cast.kind == TokenKind::Typecast {
+            // For parser/json.rs's `c_expr` test ([`Parser::last_cast`]).
+            self.last_cast = self.pos;
+        }
         casts.arg = Some(type_cast(arg, type_name, location));
         casts.height = height;
         Ok(())

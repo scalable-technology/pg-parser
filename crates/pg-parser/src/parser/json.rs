@@ -106,7 +106,6 @@
 
 use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_type_function_name};
-use super::operators::binary_operator;
 use super::sort::SortList;
 use super::sublink::{bare_select, starts_select, AFTER_INNER_SELECT};
 use super::{internal, is_keyword, offset_i32, select_stmt, Parser, Targets};
@@ -116,8 +115,7 @@ use crate::protobuf::{
     node, CoercionForm, FuncCall, JsonAggConstructor, JsonArrayAgg, JsonArrayConstructor,
     JsonArrayQueryConstructor, JsonEncoding, JsonFormat, JsonFormatType, JsonKeyValue,
     JsonObjectAgg, JsonObjectConstructor, JsonOutput, JsonParseExpr, JsonReturning, JsonScalarExpr,
-    JsonSerializeExpr, JsonValueExpr, Node, String as PgString, SubLinkType, Token as PgToken,
-    TypeName,
+    JsonSerializeExpr, JsonValueExpr, Node, String as PgString, Token as PgToken, TypeName,
 };
 
 /// The form being read, by its keyword.
@@ -315,69 +313,6 @@ fn value_expr(expr: Box<Node>, format: JsonFormat) -> Box<JsonValueExpr> {
         formatted_expr: None,
         format: Some(format),
     })
-}
-
-/// Whether `token`, the first of an `a_expr`, starts a prefix form, which
-/// no `c_expr` is: an operator (`- a`, `~ a`, `OPERATOR(+) a`), `NOT` or
-/// `DEFAULT`.
-fn starts_prefix_form(sql: &str, token: &Token, next: Option<&Token>) -> bool {
-    binary_operator(sql, token).is_some()
-        || is_keyword(token, PgToken::Not)
-        || is_keyword(token, PgToken::NotLa)
-        || is_keyword(token, PgToken::Default)
-        || (is_keyword(token, PgToken::Operator)
-            && next.is_some_and(|t| t.kind == TokenKind::LParen))
-}
-
-/// The location of `node` if it is a kind that an `a_expr` that is no
-/// `c_expr` may make (an operator, a cast, a test, `COLLATE`, `AT TIME
-/// ZONE`, ...), as `Some(Some(location))`; `Some(None)` for a kind only a
-/// `c_expr` makes; `None` for a kind not known here.
-fn operator_location(node: &Node) -> Option<Option<i32>> {
-    use node::Node as N;
-    let kind = node.node.as_ref()?;
-    Some(Some(match kind {
-        N::AExpr(e) => e.location,
-        N::BoolExpr(e) => e.location,
-        N::TypeCast(e) => e.location,
-        N::FuncCall(e) => e.location,
-        N::XmlExpr(e) => e.location,
-        N::NullTest(e) => e.location,
-        N::BooleanTest(e) => e.location,
-        N::CollateClause(e) => e.location,
-        N::SetToDefault(e) => e.location,
-        N::JsonIsPredicate(e) => e.location,
-        N::SubLink(e)
-            if e.sub_link_type == SubLinkType::AnySublink as i32
-                || e.sub_link_type == SubLinkType::AllSublink as i32 =>
-        {
-            e.location
-        }
-        N::ColumnRef(_)
-        | N::AConst(_)
-        | N::ParamRef(_)
-        | N::AIndirection(_)
-        | N::CaseExpr(_)
-        | N::CoalesceExpr(_)
-        | N::MinMaxExpr(_)
-        | N::SqlvalueFunction(_)
-        | N::AArrayExpr(_)
-        | N::RowExpr(_)
-        | N::SubLink(_)
-        | N::GroupingFunc(_)
-        | N::MergeSupportFunc(_)
-        | N::XmlSerialize(_)
-        | N::JsonObjectConstructor(_)
-        | N::JsonArrayConstructor(_)
-        | N::JsonArrayQueryConstructor(_)
-        | N::JsonObjectAgg(_)
-        | N::JsonArrayAgg(_)
-        | N::JsonParseExpr(_)
-        | N::JsonScalarExpr(_)
-        | N::JsonSerializeExpr(_)
-        | N::JsonFuncExpr(_) => return Some(None),
-        _ => return None,
-    }))
 }
 
 impl Parser<'_> {
@@ -643,10 +578,8 @@ impl Parser<'_> {
                 match self.peek() {
                     Some(t) if t.kind == TokenKind::Colon => {}
                     Some(t) if is_keyword(t, PgToken::ValueP) => {
-                        match self.key_is_c_expr(&node, start) {
-                            Some(true) => {}
-                            Some(false) => return Err(self.syntax(Some(t))),
-                            None => return Err(self.unsupported(t, "key before VALUE")),
+                        if !self.key_is_c_expr(start) {
+                            return Err(self.syntax(Some(t)));
                         }
                     }
                     Some(t)
@@ -1032,64 +965,28 @@ impl Parser<'_> {
         })
     }
 
-    /// Whether `key`, the `a_expr` read from token `start` on, is a
-    /// `c_expr` (`json_name_and_value: c_expr VALUE_P json_value_expr`):
-    /// `None` if this cannot tell (Unsupported, fail closed).
+    /// Whether `key`, the `a_expr` read from token `start` on (the cursor
+    /// is right after it), is one `c_expr` (`json_name_and_value: c_expr
+    /// VALUE_P json_value_expr`), in O(1) from what its parse recorded.
     ///
-    /// An `a_expr` that is no `c_expr` is a prefix form (its first token an
-    /// operator, `NOT` or `DEFAULT`), or has an operator, a cast, a test,
-    /// `COLLATE`, `AT` or `IS` at its top, whose node is at that token
-    /// (`@2`), never at the expression's first one: so a kind that such a
-    /// form makes is a `c_expr` only at its first token (`nullif(a, b)`,
-    /// `f(a)`, `CAST(a AS t)`; a typed literal's `TypeCast` is at -1), or,
-    /// when the key starts with `(`, inside that parenthesis
-    /// (`(a + b)`; `(a) + b` is no `c_expr`). `JsonIsPredicate` is at its
-    /// operand's first token (`@1`), so only the parenthesis rule holds
-    /// for it.
-    fn key_is_c_expr(&self, key: &Node, start: usize) -> Option<bool> {
-        let first = self.tokens.get(start)?;
-        if starts_prefix_form(self.sql, first, self.tokens.get(start + 1)) {
-            return Some(false);
-        }
-        let Some(location) = operator_location(key)? else {
-            return Some(true);
-        };
-        let paren = first.kind == TokenKind::LParen;
-        if location == -1 {
-            // A typed literal's `TypeCast` (`makeStringConstCast`), which
-            // starts with its type name; `a AT LOCAL` is the only other
-            // `a_expr` at -1 (its `timezone` call), whose `AT` cannot be
-            // found from the node.
-            return match key.node {
-                Some(node::Node::TypeCast(_)) => Some(true),
-                _ if paren => None,
-                _ => Some(false),
-            };
-        }
-        if !paren {
-            let predicate = matches!(key.node, Some(node::Node::JsonIsPredicate(_)));
-            let at_start = offset_i32(first.span.start).ok()? == location;
-            return Some(!predicate && at_start);
-        }
-        let at = usize::try_from(location).ok()?;
-        let at = self
-            .tokens
-            .binary_search_by_key(&at, |t| t.span.start)
-            .ok()?;
-        let mut depth = 0usize;
-        for (i, token) in self.tokens.iter().enumerate().skip(start) {
-            match token.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(start < at && at < i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+    /// An operand of parser/operators.rs's loop is a `c_expr`, a `c_expr`
+    /// and `::` casts, or `DEFAULT` ([`Parser::parse_operand`]). So the
+    /// `a_expr` is one `c_expr` exactly when the operand the loop pushed
+    /// last spans it, from `start` to the cursor ([`Parser::last_operand`]:
+    /// no prefix operator before it, no operator, test, `COLLATE` or `AT`
+    /// after it), no `::` cast ends at the cursor ([`Parser::last_cast`]:
+    /// a cast inside a `c_expr` ends before its closing token), and it is
+    /// no `DEFAULT` (its first token; `(DEFAULT)` is a `c_expr`). The oracle rejects `a::int VALUE 1`, `-a`, `-1`,
+    /// `(a)+b`, `DEFAULT`, `(a) is null`, `not a`, `a collate c` and
+    /// `k AT LOCAL` at `VALUE`, and takes `(a+b) VALUE 1`, `nullif(a, b)`,
+    /// `(a is null)` and `((a)::int)`.
+    fn key_is_c_expr(&self, start: usize) -> bool {
+        self.last_operand == (start, self.pos)
+            && self.last_cast != self.pos
+            && !self
+                .tokens
+                .get(start)
+                .is_some_and(|t| is_keyword(t, PgToken::Default))
     }
 
     /// The error for `token`, inside a SQL/JSON form, where it is none of
@@ -1592,6 +1489,9 @@ mod tests {
             "SELECT json_object(a[1] VALUE 1)",
             "SELECT json_object((SELECT 1) VALUE 1)",
             "SELECT json_object(json_object() VALUE 1)",
+            "SELECT json_object((a).b VALUE 1)",
+            "SELECT json_object(row(1, 2) VALUE 1)",
+            "SELECT json_object(((a)::int) VALUE 1)",
             "SELECT json_object(a + b : 1)",
             "SELECT json_object(DEFAULT : 1)",
         ] {
@@ -1608,6 +1508,25 @@ mod tests {
             ("SELECT json_object(not a value 1)", 25),
             ("SELECT json_object(k at local value 1)", 30),
         ] {
+            assert_eq!(
+                parse(sql).map(|_| ()),
+                Err(syntax("value", offset)),
+                "{sql}"
+            );
+        }
+        // A cast at the top, after a postfix form too, and forms whose last
+        // operand is not the whole key (the oracle: each at `value`).
+        for sql in [
+            "SELECT json_object((a)::int value 1)",
+            "SELECT json_object(a is null::int value 1)",
+            "SELECT json_object(a[1]::int value 1)",
+            "SELECT json_object(cast(a as int)::text value 1)",
+            "SELECT json_object((select 1)::int value 1)",
+            "SELECT json_object((1, 2) overlaps (3, 4) value 1)",
+            "SELECT json_object(a in (1) value 1)",
+            "SELECT json_object(a = any(array[1]) value 1)",
+        ] {
+            let offset = sql.find("value").expect("value");
             assert_eq!(
                 parse(sql).map(|_| ()),
                 Err(syntax("value", offset)),
@@ -1791,6 +1710,81 @@ mod tests {
         ] {
             assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
+    }
+
+    /// `n` levels of `json_object((... + 0) VALUE 1)` around `a`: each
+    /// key starts with `(`, and its top node (the `+`) is inside that
+    /// parenthesis, so the key is a `c_expr` (the oracle accepts it).
+    fn nested_value_keys(n: usize) -> String {
+        format!(
+            "SELECT {}a{}",
+            "json_object((".repeat(n),
+            " + 0) VALUE 1)".repeat(n)
+        )
+    }
+
+    /// The best of seven parses each of `small` and `large`, taken in turn
+    /// (so a burst of load on the machine slows both), with the depth bound
+    /// lifted, on a thread with room for the nesting; and whether both
+    /// parsed.
+    fn time_deep(small: String, large: String) -> (std::time::Duration, std::time::Duration, bool) {
+        std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || {
+                let opts = ParserOptions {
+                    max_depth: 1_000_000,
+                };
+                let time = |sql: &str| {
+                    let started = std::time::Instant::now();
+                    let ok = parse_with_options(sql, opts).is_ok();
+                    (started.elapsed(), ok)
+                };
+                let (mut best_small, mut best_large) =
+                    (std::time::Duration::MAX, std::time::Duration::MAX);
+                let mut ok = true;
+                for _ in 0..7 {
+                    let (t, o) = time(&small);
+                    best_small = best_small.min(t);
+                    let (t, p) = time(&large);
+                    best_large = best_large.min(t);
+                    ok &= o && p;
+                }
+                (best_small, best_large, ok)
+            })
+            .expect("spawn")
+            .join()
+            .expect("the parse thread panicked")
+    }
+
+    /// Whether a `VALUE` key is a `c_expr` is decided from what its parse
+    /// recorded, in O(1) a key ([`Parser::key_is_c_expr`]): twice the
+    /// levels of nested keys take about twice the time, not four times, as
+    /// a rescan of each key's tokens would (one scan a level, over all the
+    /// levels inside it: 3.86 when it did, M2e-10). The depth bound is
+    /// lifted so the nesting, not the bound, sets the size. Timing on a
+    /// loaded machine is noisy, so a ratio over the bar is measured again,
+    /// up to three times.
+    #[test]
+    fn value_keys_parse_in_linear_time() {
+        let n = 3000;
+        let mut ratios = Vec::new();
+        for _ in 0..3 {
+            let (small, large, ok) = time_deep(nested_value_keys(n), nested_value_keys(2 * n));
+            assert!(ok, "the nested keys must parse");
+            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
+            println!(
+                "VALUE keys: {n} levels {small:?}, {} levels {large:?}, ratio {ratio:.2}",
+                2 * n
+            );
+            if ratio < 3.0 {
+                return;
+            }
+            ratios.push(ratio);
+        }
+        panic!(
+            "{n} against {} levels: ratios {ratios:.2?}, superlinear",
+            2 * n
+        );
     }
 
     /// A nesting shape: the text before and after the level inside it, the
