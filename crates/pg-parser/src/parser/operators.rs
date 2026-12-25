@@ -633,7 +633,7 @@ impl<'a> Parser<'a> {
     /// state. All other work is in [`Parser::operator_step`],
     /// [`Parser::push_operand`] and [`Parser::finish_operators`], which are
     /// never on the recursion. Measured on a debug build (aarch64): 256
-    /// nested parentheses need 184 KiB of stack, 136 KiB before this frame
+    /// nested parentheses need 178 KiB of stack (since M2d-5), 136 KiB before this frame
     /// existed; 176 KiB at M2d-4 (also `(a AND (a AND ...))` and
     /// `((a AND a) AND a ...)`, 256 levels; `NOT (NOT (...))`, 128 repeats,
     /// 96 KiB). A fast path that skips the state for a lone operand made the
@@ -6221,9 +6221,16 @@ mod tests {
     /// - `typmod_collate`: `a COLLATE c::t(a COLLATE c::t(...a))`, a cast
     ///   over a CollateClause whose modifier holds the next one: one level
     ///   a repeat, as `typmod_is_null`.
+    ///
+    /// And `mix:<w1>,<w2>,... n` (M2d-10): `n` [`MIX_WRAPPERS`] nested
+    /// inside each other, cycling through the list from the outside in
+    /// ([`mix_sql`]).
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
+        if let Some(names) = shape.strip_prefix("mix:") {
+            return format!("SELECT {}", mix_sql(names, n));
+        }
         let nest = |open: &str, inner: &str, close: &str, repeats: usize| {
             format!("{}{inner}{}", open.repeat(repeats), close.repeat(repeats))
         };
@@ -6302,6 +6309,69 @@ mod tests {
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
+    }
+
+    /// One level of nesting for the mix test: a name, its kind (the six
+    /// kinds of ARCHITECTURE.md §3 invariant 2's "every mix") and the text
+    /// before and after the inner expression. Each one's inner slot takes
+    /// any a_expr, so every mix of them is valid SQL: the oracle accepts
+    /// every pair at 1 to 5 levels and pg-parser gives the same tree
+    /// (corpus/sql/m2d/nesting_mixes.sql holds 2 and 3 levels).
+    const MIX_WRAPPERS: &[(&str, &str, &str, &str)] = &[
+        ("paren", "paren", "(", ")"),
+        ("subscript", "subscript", "a[", "]"),
+        ("slice", "subscript", "a[1:", "]"),
+        ("typmod", "cast", "1::t(", ")"),
+        ("cast_fn", "cast", "CAST(", " AS t)"),
+        ("cast", "cast", "", "::t"),
+        ("literal", "typed-literal", "t(", ") 'x'"),
+        ("neg", "prefix", "- ", ""),
+        ("not", "prefix", "NOT ", ""),
+        ("tilde", "prefix", "~ ", ""),
+        ("qual_prefix", "prefix", "OPERATOR(s.-) ", ""),
+        ("plus_left", "operator", "", " + 1"),
+        ("plus_right", "operator", "1 + ", ""),
+        ("times_right", "operator", "2 * ", ""),
+        ("pow_left", "operator", "", " ^ 2"),
+        ("and_left", "operator", "", " AND a"),
+        ("and_right", "operator", "a AND ", ""),
+        ("or_left", "operator", "", " OR a"),
+        ("concat_right", "operator", "a || ", ""),
+        ("qual_binary", "operator", "a OPERATOR(s.+) ", ""),
+        ("zone", "operator", "a AT TIME ZONE ", ""),
+        ("in_list", "operator", "a IN (", ")"),
+        ("any", "operator", "a = ANY (", ")"),
+        ("is_null", "operator", "", " IS NULL"),
+        ("isnull", "operator", "", " ISNULL"),
+        ("is_not_document", "operator", "", " IS NOT DOCUMENT"),
+        ("collate", "operator", "", " COLLATE c"),
+        ("at_local", "operator", "", " AT LOCAL"),
+    ];
+
+    /// `n` of the comma-separated [`MIX_WRAPPERS`] `names`, nested from the
+    /// outside in, cycling through the list, around the column `a`:
+    /// `mix_sql("neg,paren", 3)` is `- (- a)`.
+    fn mix_sql(names: &str, n: usize) -> String {
+        let wrappers: Vec<(&str, &str)> = names
+            .split(',')
+            .map(|name| {
+                let (_, _, open, close) = MIX_WRAPPERS
+                    .iter()
+                    .find(|w| w.0 == name)
+                    .unwrap_or_else(|| panic!("wrapper {name:?}"));
+                (*open, *close)
+            })
+            .collect();
+        let k = wrappers.len();
+        let cycle_open: String = wrappers.iter().map(|w| w.0).collect();
+        let cycle_close: String = wrappers.iter().rev().map(|w| w.1).collect();
+        let (whole, rest) = (n / k, n % k);
+        let mut sql = cycle_open.repeat(whole);
+        sql.extend(wrappers[..rest].iter().map(|w| w.0));
+        sql.push('a');
+        sql.extend(wrappers[..rest].iter().rev().map(|w| w.1));
+        sql.push_str(&cycle_close.repeat(whole));
+        sql
     }
 
     /// The child side of [`outcome_in_child`]: with [`STACK_CASE`] set,
@@ -6577,5 +6647,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mixes_nest_as_documented() {
+        assert_eq!(mix_sql("neg,paren", 3), "- (- a)");
+        assert_eq!(mix_sql("neg,paren", 4), "- (- (a))");
+        assert_eq!(mix_sql("cast,literal", 3), "t(a::t) 'x'::t");
+        assert_eq!(mix_sql("plus_left,in_list,not", 4), "a IN (NOT a + 1) + 1");
+        assert_eq!(mix_sql("paren", 0), "a");
+        assert_eq!(deep_sql("mix:subscript,typmod 2"), "SELECT a[1::t(a)]");
+    }
+
+    /// Every mix of operator, prefix, paren, cast, subscript and
+    /// typed-literal nesting (M2d-10, ARCHITECTURE.md §3 invariant 2):
+    /// each pair of [`MIX_WRAPPERS`] (a wrapper with itself included),
+    /// alternated, and the whole list cycled in both orders, nested
+    /// `max_depth`, `max_depth + 1` and 10^5 times, gives `Ok` or
+    /// RecursionLimit on a [`SMALL_STACK`] debug thread, in a child
+    /// process, never a crash. Which of the two it gives depends on the
+    /// tree: `a IS NULL AND a IS NULL AND ...` is one flat AND, so the
+    /// test does not predict it, except that a wrapper repeated on its
+    /// own 10^5 times is RecursionLimit unless it is a flat AND or OR.
+    #[test]
+    fn every_nesting_mix_fails_closed_on_a_small_stack() {
+        let max = ParserOptions::default().max_depth;
+        let names: Vec<&str> = MIX_WRAPPERS.iter().map(|w| w.0).collect();
+        let kinds = [
+            "operator",
+            "prefix",
+            "paren",
+            "cast",
+            "subscript",
+            "typed-literal",
+        ];
+        for kind in kinds {
+            assert!(
+                MIX_WRAPPERS.iter().any(|w| w.1 == kind),
+                "no wrapper of kind {kind}"
+            );
+        }
+        let mut mixes: Vec<String> = Vec::new();
+        for (i, a) in names.iter().enumerate() {
+            for b in &names[i..] {
+                mixes.push(if a == b {
+                    (*a).to_owned()
+                } else {
+                    format!("{a},{b}")
+                });
+            }
+        }
+        mixes.push(names.join(","));
+        let reversed: Vec<&str> = names.iter().rev().copied().collect();
+        mixes.push(reversed.join(","));
+        let cases: Vec<(String, usize)> = mixes
+            .iter()
+            .flat_map(|m| [max, max + 1, 100_000].map(|n| (m.clone(), n)))
+            .collect();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let outcomes: Vec<(usize, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((mix, n)) = cases.get(i) else {
+                                break out;
+                            };
+                            out.push((i, outcome_in_child(&format!("mix:{mix} {n}"))));
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("a mix worker panicked"))
+                .collect()
+        });
+        assert_eq!(outcomes.len(), cases.len(), "every case ran");
+        let limit = "RecursionLimit { limit: 256,";
+        let flat = ["and_left", "and_right", "or_left"];
+        let (mut ok, mut limited) = ([0usize; 3], [0usize; 3]);
+        for (i, outcome) in &outcomes {
+            let (mix, n) = &cases[*i];
+            let at = [max, max + 1, 100_000]
+                .iter()
+                .position(|d| d == n)
+                .expect("depth");
+            if outcome == "Ok" {
+                ok[at] += 1;
+            } else if outcome.starts_with(limit) {
+                limited[at] += 1;
+            } else {
+                panic!("mix:{mix} x{n}: {outcome} (want Ok or RecursionLimit)");
+            }
+            if *n == 100_000 && !mix.contains(',') {
+                let want_ok = flat.contains(&mix.as_str());
+                assert_eq!(outcome == "Ok", want_ok, "{mix} x{n}: {outcome}");
+            }
+        }
+        println!(
+            "{} mixes: Ok/RecursionLimit at {max}: {}/{}, at {}: {}/{}, at 10^5: {}/{}",
+            mixes.len(),
+            ok[0],
+            limited[0],
+            max + 1,
+            ok[1],
+            limited[1],
+            ok[2],
+            limited[2]
+        );
+        assert!(ok[0] > 0 && limited[2] > 0, "the bound is reached and held");
     }
 }
