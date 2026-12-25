@@ -12,7 +12,7 @@ pub const FORMS: &[SpecialForm] = &[
         Some("CASE WHEN {} THEN 1 END"),
     ),
     // M2e-4: with case-searched's condition, every part of a CASE is a
-    // slot: the arg, a result and the default (the lane takes at most 10
+    // slot: the arg, a result and the default (written when the lane took 10
     // rows of at most 3 slots, special_forms.rs).
     special(
         "case-simple",

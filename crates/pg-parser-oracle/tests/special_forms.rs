@@ -119,7 +119,7 @@ const EXPLICIT_LOWER: [&str; 6] = [
 /// The names a form takes in its slots when it is itself an operand (the
 /// op family), apart from the operator forms' `a`, `b`, ... and the `m` of
 /// their lower-bound contexts.
-const KIND_NAMES: [&str; 3] = ["k", "l", "j"];
+const KIND_NAMES: [&str; 4] = ["k", "l", "j", "n"];
 
 /// The four families. See the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,7 +393,7 @@ fn sweep_family(family: Family) {
     }
 }
 
-/// Each lane table is well formed: 4 to 10 rows, every row in its file's
+/// Each lane table is well formed: 4 to 24 rows, every row in its file's
 /// lane, ids unique over all lanes and usable as baseline ids, no more
 /// slots than [`KIND_NAMES`], and a nesting template with one `{}`.
 #[test]
@@ -401,7 +401,7 @@ fn form_tables_are_well_formed() {
     let all = forms();
     for lane in LANES {
         let n = lane.forms().len();
-        assert!((4..=10).contains(&n), "{}: {n} rows", lane.id());
+        assert!((4..=24).contains(&n), "{}: {n} rows", lane.id());
         for f in lane.forms() {
             assert_eq!(f.lane, lane, "{} is in {}.rs", f.id, lane.id());
         }

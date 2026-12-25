@@ -11,7 +11,7 @@ pub const FORMS: &[SpecialForm] = &[
     special("row-empty", ArrayRow, "ROW()", None),
     special("row-implicit", ArrayRow, "({}, 1)", Some("({}, 1)")),
     special("overlaps", ArrayRow, "({}, 1) OVERLAPS (2, 3)", None),
-    // M2e-7 (the harness takes at most 10 rows a lane; casts, subscripts,
+    // M2e-7 (when the harness took at most 10 rows a lane; casts, subscripts,
     // comparisons and the other row positions are in
     // corpus/sql/m2e/array_row.sql).
     special(
