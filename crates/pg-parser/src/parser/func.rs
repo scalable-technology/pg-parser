@@ -947,6 +947,53 @@ mod tests {
         }
     }
 
+    /// A `U&` identifier is an IDENT, so a `param_name`; the `NamedArgExpr`
+    /// takes its decoded value (its `UESCAPE`, the cut to 63 bytes), read
+    /// when the argument is done and the cursor is past the name. The trees
+    /// `dump-ast` prints (pg_query 6.1.1); the oracle side compares
+    /// corpus/sql/m2e/unicode_names.sql and the func lane's
+    /// `call-named-unicode` rows.
+    #[test]
+    fn unicode_param_names_match_the_oracle_dump() {
+        let long = "a".repeat(70);
+        let cut = "a".repeat(63);
+        let long_sql = format!("SELECT f(U&\"{long}\" => 1)");
+        for (sql, tree) in [
+            (
+                "SELECT f(U&\"q\" => a)",
+                call(&["f"], vec![named("q", column("a", 18), 9)], false, 7),
+            ),
+            (
+                "SELECT f(U&\"q\" := a)",
+                call(&["f"], vec![named("q", column("a", 18), 9)], false, 7),
+            ),
+            (
+                "SELECT f(b, U&\"a!0062\" UESCAPE '!' := a)",
+                call(
+                    &["f"],
+                    vec![column("b", 9), named("ab", column("a", 38), 12)],
+                    false,
+                    7,
+                ),
+            ),
+            (
+                "SELECT substring(U&\"q\" => a)",
+                call(
+                    &["substring"],
+                    vec![named("q", column("a", 26), 17)],
+                    false,
+                    7,
+                ),
+            ),
+            (
+                long_sql.as_str(),
+                call(&["f"], vec![named(&cut, int(1, 87), 9)], false, 7),
+            ),
+        ] {
+            assert_eq!(target_value(sql), Ok(tree), "{sql}");
+        }
+    }
+
     /// Each decoration alone and together, in the contexts a call is in.
     /// The oracle accepts each (corpus/sql/m2e/call_decorations.sql).
     #[test]
