@@ -5074,21 +5074,16 @@ mod tests {
     }
 
     /// `(` after an operand of a lower bound may open a call's arguments,
-    /// which the oracle accepts (`a BETWEEN json_array(1) AND c`): Unsupported
+    /// which the oracle accepts (`a BETWEEN substring() AND c`): Unsupported
     /// at the `(`, as after a target, never a syntax error.
     #[test]
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
-        for sql in [
-            // M2e-5 built coalesce, nullif, greatest and least, which were
-            // here, M2e-9 the XML forms and M2e-10 the JSON constructors.
-            // M2e-8 built `exists (SELECT 1)` here (parser/sublink.rs).
-            "SELECT a BETWEEN substring() AND c",
-            // M2e-2 and M2e-3 built calls and their decorations, and
-            // M2e-9 the XML calls that were here.
-        ] {
-            let offset = sql.find('(').expect("a (");
-            unsupported_at(sql, offset);
-        }
+        // M2e-2 and M2e-3 built calls and their decorations, M2e-5 coalesce,
+        // nullif, greatest and least, M2e-8 `exists (SELECT 1)`, M2e-9 the
+        // XML forms and M2e-10 the JSON constructors, which were here.
+        // substring (M2e-6) is the call shape left.
+        let sql = "SELECT a BETWEEN substring() AND c";
+        unsupported_at(sql, sql.find('(').expect("a ("));
         // A window call (M3) in a lower bound is Unsupported at its OVER.
         for sql in [
             "SELECT a BETWEEN f(b) OVER () AND c",
