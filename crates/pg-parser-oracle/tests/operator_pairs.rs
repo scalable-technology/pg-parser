@@ -8,6 +8,13 @@
 //! added 22 rows, A2: the other BETWEEN, ESCAPE and IS spellings, prefix
 //! `NOT_LA`, and more operator and quantifier mixes.)
 //!
+//! Since M2e-0b the table, its operand slots ([`operand_slots`],
+//! [`case_operand`]) and operand kinds ([`operand_kinds`]) are in
+//! `tests/common/operators.rs`, because `special_forms.rs` puts each M2e
+//! special form in each of those slots. The gate and the baseline parser
+//! are `tests/common/sweep.rs`, shared with `keyword_contexts.rs` and
+//! `special_forms.rs`.
+//!
 //! The test writes every ordered pair `(op1, op2)` of forms, op1 first in
 //! the text, as one complete statement in two variants, and parses each case
 //! with both parsers. It also writes each form alone, in two variants.
@@ -263,6 +270,14 @@
 //! `a ::int NOT b` and the five `a ::int (op2 b)` with a prefix op2 are
 //! rejected by both.
 
+mod common;
+
+use common::operators::Shape::{Postfix, Prefix};
+use common::operators::*;
+use common::sweep::{
+    self, failure_detail, header, kwlist_keywords, on_big_stack, row, run_case, sum_counts, Counts,
+    Group, KEYWORD_COUNT,
+};
 use pg_parser_oracle::{classify, Outcome};
 
 /// One reason a case may still be Unsupported. See the module doc.
@@ -617,179 +632,6 @@ impl Reasons {
 
 const BASELINE: &str = include_str!("../../../corpus/operator-pairs-baseline.txt");
 const BASELINE_PATH: &str = "corpus/operator-pairs-baseline.txt";
-const KWLIST: &str = include_str!("../../../third_party/libpg_query/kwlist.h");
-const KEYWORD_COUNT: usize = 491;
-
-/// Which operands a form takes. See the module doc.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
-    Binary,
-    Ternary,
-    Postfix,
-    Prefix,
-    List,
-}
-
-const SHAPES: [Shape; 5] = [
-    Shape::Binary,
-    Shape::Ternary,
-    Shape::Postfix,
-    Shape::Prefix,
-    Shape::List,
-];
-
-impl Shape {
-    fn takes_left(self) -> bool {
-        self != Shape::Prefix
-    }
-
-    fn takes_right(self) -> bool {
-        matches!(self, Shape::Binary | Shape::Ternary | Shape::Prefix)
-    }
-
-    /// How many `{}` operands the form's text holds inside it.
-    fn inside_operands(self) -> std::ops::RangeInclusive<usize> {
-        match self {
-            Shape::Ternary => 1..=1,
-            Shape::List => 1..=2,
-            Shape::Binary | Shape::Postfix | Shape::Prefix => 0..=0,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Shape::Binary => "binary",
-            Shape::Ternary => "ternary",
-            Shape::Postfix => "postfix",
-            Shape::Prefix => "prefix",
-            Shape::List => "list",
-        }
-    }
-}
-
-/// One operator form: a stable id, its shape and its SQL text.
-struct Form {
-    id: &'static str,
-    shape: Shape,
-    text: &'static str,
-}
-
-const fn form(id: &'static str, shape: Shape, text: &'static str) -> Form {
-    Form { id, shape, text }
-}
-
-use Shape::{Binary, List, Postfix, Prefix, Ternary};
-
-/// The M2d forms (gram.y `a_expr` / `b_expr`). The single source of the
-/// sweep: later slices add rows here.
-const FORMS: &[Form] = &[
-    // Binary infix: the math and comparison operators, generic `Op`
-    // samples, `OPERATOR(...)`, the boolean and pattern operators.
-    form("plus", Binary, "+"),
-    form("minus", Binary, "-"),
-    form("mul", Binary, "*"),
-    form("div", Binary, "/"),
-    form("mod", Binary, "%"),
-    form("pow", Binary, "^"),
-    form("lt", Binary, "<"),
-    form("gt", Binary, ">"),
-    form("eq", Binary, "="),
-    form("le", Binary, "<="),
-    form("ge", Binary, ">="),
-    form("ne", Binary, "<>"),
-    form("ne-bang", Binary, "!="),
-    form("op-concat", Binary, "||"),
-    form("op-arrow", Binary, "->>"),
-    form("op-contains", Binary, "@>"),
-    form("op-tilde", Binary, "~"),
-    form("operator-plus", Binary, "OPERATOR(pg_catalog.+)"),
-    form("and", Binary, "AND"),
-    form("or", Binary, "OR"),
-    form("like", Binary, "LIKE"),
-    form("ilike", Binary, "ILIKE"),
-    form("similar", Binary, "SIMILAR TO"),
-    form("not-like", Binary, "NOT LIKE"),
-    form("not-ilike", Binary, "NOT ILIKE"),
-    form("not-similar", Binary, "NOT SIMILAR TO"),
-    form("is-distinct", Binary, "IS DISTINCT FROM"),
-    form("is-not-distinct", Binary, "IS NOT DISTINCT FROM"),
-    form("at-time-zone", Binary, "AT TIME ZONE"),
-    // Ternary-shaped: one operand inside the form.
-    form("between", Ternary, "BETWEEN {} AND"),
-    form("not-between", Ternary, "NOT BETWEEN {} AND"),
-    form("between-symmetric", Ternary, "BETWEEN SYMMETRIC {} AND"),
-    form("between-asymmetric", Ternary, "BETWEEN ASYMMETRIC {} AND"),
-    form("like-escape", Ternary, "LIKE {} ESCAPE"),
-    form("similar-escape", Ternary, "SIMILAR TO {} ESCAPE"),
-    // The review fix of M2d (A2): the rest of BETWEEN's and ESCAPE's
-    // spellings.
-    form(
-        "not-between-symmetric",
-        Ternary,
-        "NOT BETWEEN SYMMETRIC {} AND",
-    ),
-    form(
-        "not-between-asymmetric",
-        Ternary,
-        "NOT BETWEEN ASYMMETRIC {} AND",
-    ),
-    form("ilike-escape", Ternary, "ILIKE {} ESCAPE"),
-    form("not-like-escape", Ternary, "NOT LIKE {} ESCAPE"),
-    form("not-ilike-escape", Ternary, "NOT ILIKE {} ESCAPE"),
-    form("not-similar-escape", Ternary, "NOT SIMILAR TO {} ESCAPE"),
-    // Postfix. `::int` was built in M2c; it is here so later slices test
-    // mixes with casts.
-    form("is-null", Postfix, "IS NULL"),
-    form("is-not-null", Postfix, "IS NOT NULL"),
-    form("isnull", Postfix, "ISNULL"),
-    form("notnull", Postfix, "NOTNULL"),
-    form("is-true", Postfix, "IS TRUE"),
-    form("is-not-true", Postfix, "IS NOT TRUE"),
-    form("is-false", Postfix, "IS FALSE"),
-    form("is-unknown", Postfix, "IS UNKNOWN"),
-    form("is-not-unknown", Postfix, "IS NOT UNKNOWN"),
-    form("is-document", Postfix, "IS DOCUMENT"),
-    form("is-normalized", Postfix, "IS NORMALIZED"),
-    form("is-nfc-normalized", Postfix, "IS NFC NORMALIZED"),
-    form("is-not-nfkd-normalized", Postfix, "IS NOT NFKD NORMALIZED"),
-    // The review fix of M2d (A2): the other IS spellings.
-    form("is-not-false", Postfix, "IS NOT FALSE"),
-    form("is-not-document", Postfix, "IS NOT DOCUMENT"),
-    form("is-not-normalized", Postfix, "IS NOT NORMALIZED"),
-    form("is-nfd-normalized", Postfix, "IS NFD NORMALIZED"),
-    form("is-nfkc-normalized", Postfix, "IS NFKC NORMALIZED"),
-    form("is-nfkd-normalized", Postfix, "IS NFKD NORMALIZED"),
-    form("is-not-nfc-normalized", Postfix, "IS NOT NFC NORMALIZED"),
-    form("is-not-nfd-normalized", Postfix, "IS NOT NFD NORMALIZED"),
-    form("is-not-nfkc-normalized", Postfix, "IS NOT NFKC NORMALIZED"),
-    form("collate", Postfix, "COLLATE \"C\""),
-    form("at-local", Postfix, "AT LOCAL"),
-    form("cast", Postfix, "::int"),
-    // Prefix.
-    form("neg", Prefix, "-"),
-    form("pos", Prefix, "+"),
-    form("not", Prefix, "NOT"),
-    form("prefix-tilde", Prefix, "~"),
-    form("operator-minus", Prefix, "OPERATOR(pg_catalog.-)"),
-    // `NOT` before `BETWEEN` is scan.l's `NOT_LA` (parser.c's lookahead),
-    // and gram.y has `NOT_LA a_expr %prec NOT`: BETWEEN is a col_name
-    // keyword, so `between . a` is a column reference (review fix, A2).
-    form("not-la", Prefix, "NOT between ."),
-    // List and array: operands inside their own parentheses.
-    form("in", List, "IN ({}, {})"),
-    form("not-in", List, "NOT IN ({})"),
-    form("eq-any", List, "= ANY ({})"),
-    form("lt-all", List, "< ALL ({})"),
-    form("like-any", List, "LIKE ANY ({})"),
-    form("eq-some", List, "= SOME ({})"),
-    // The review fix of M2d (A2): more operator and quantifier mixes.
-    form("ilike-any", List, "ILIKE ANY ({})"),
-    form("not-like-all", List, "NOT LIKE ALL ({})"),
-    form("not-ilike-all", List, "NOT ILIKE ALL ({})"),
-    form("ne-all", List, "<> ALL ({})"),
-    form("gt-some", List, ">= SOME ({})"),
-    form("operator-some", List, "OPERATOR(pg_catalog.=) SOME ({})"),
-];
 
 /// The two ways a pair is written. See the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -799,29 +641,6 @@ enum Variant {
 }
 
 const VARIANTS: [Variant; 2] = [Variant::Plain, Variant::Paren];
-
-/// Hands out the operand names `a`, `b`, `c`, ... in text order.
-struct Names(u8);
-
-impl Names {
-    fn next(&mut self) -> String {
-        assert!(self.0 < 26, "out of operand names");
-        let name = char::from(b'a' + self.0).to_string();
-        self.0 += 1;
-        name
-    }
-
-    /// The form's text with each `{}` replaced by the next name.
-    fn fill(&mut self, text: &str) -> String {
-        let mut parts = text.split("{}");
-        let mut out = parts.next().unwrap_or_default().to_owned();
-        for rest in parts {
-            out.push_str(&self.next());
-            out.push_str(rest);
-        }
-        out
-    }
-}
 
 /// The statement for one ordered pair in one variant.
 fn case_sql(op1: &Form, op2: &Form, variant: Variant) -> String {
@@ -890,21 +709,6 @@ fn case_slot(op1: &Form, op2: &Form, variant: Variant) -> String {
     format!("SELECT {left} {before}{inside}{after} {right}")
 }
 
-/// The form with all its operands, `X [r]`, taking names from `names`.
-fn single_expr(op: &Form, names: &mut Names) -> String {
-    let mut x = String::new();
-    if op.shape.takes_left() {
-        x.push_str(&names.next());
-        x.push(' ');
-    }
-    x.push_str(&names.fill(op.text));
-    if op.shape.takes_right() {
-        x.push(' ');
-        x.push_str(&names.next());
-    }
-    x
-}
-
 /// Cases per baseline line: every op2 and the form alone, in each variant.
 const PER_OP1: usize = (FORMS.len() + 1) * VARIANTS.len();
 
@@ -958,80 +762,6 @@ fn case_keyword(op: &Form, kw: &str, variant: KwVariant) -> String {
     match variant {
         KwVariant::Bare => format!("SELECT {x} {kw}"),
         KwVariant::Completed => format!("SELECT {x} {kw} {}", names.next()),
-    }
-}
-
-/// `(name, category)` of every `PG_KEYWORD(...)` line of kwlist.h, in
-/// order (the same reading as `keyword_contexts.rs`).
-fn kwlist_keywords() -> Vec<(String, String)> {
-    KWLIST
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("PG_KEYWORD("))
-        .map(|rest| {
-            let fields: Vec<&str> = rest
-                .split_once(')')
-                .unwrap_or_else(|| panic!("no `)` in kwlist entry {rest:?}"))
-                .0
-                .split(',')
-                .map(str::trim)
-                .collect();
-            let name = fields[0]
-                .strip_prefix('"')
-                .and_then(|n| n.strip_suffix('"'))
-                .unwrap_or_else(|| panic!("unquoted kwlist name {rest:?}"));
-            (name.to_owned(), fields[2].to_owned())
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Counts {
-    equal: usize,
-    both_reject: usize,
-    unsupported: usize,
-    /// Of `unsupported`, how many the oracle accepts.
-    unsupported_oracle_ok: usize,
-    mismatch: usize,
-    fail_open: usize,
-    depth: usize,
-    oracle_error: usize,
-}
-
-impl Counts {
-    fn add(&mut self, oracle_ok: bool, outcome: &Outcome) {
-        match outcome {
-            Outcome::Equal if oracle_ok => self.equal += 1,
-            Outcome::Equal => self.both_reject += 1,
-            Outcome::Unsupported => {
-                self.unsupported += 1;
-                if oracle_ok {
-                    self.unsupported_oracle_ok += 1;
-                }
-            }
-            Outcome::Mismatch(_) => self.mismatch += 1,
-            Outcome::FailOpen(_) => self.fail_open += 1,
-            Outcome::Depth => self.depth += 1,
-            Outcome::OracleError(_) => self.oracle_error += 1,
-        }
-    }
-
-    fn failures(&self) -> usize {
-        self.mismatch + self.fail_open + self.depth + self.oracle_error
-    }
-
-    fn total(&self) -> usize {
-        self.equal + self.both_reject + self.unsupported + self.failures()
-    }
-
-    fn sum(&mut self, other: &Counts) {
-        self.equal += other.equal;
-        self.both_reject += other.both_reject;
-        self.unsupported += other.unsupported;
-        self.unsupported_oracle_ok += other.unsupported_oracle_ok;
-        self.mismatch += other.mismatch;
-        self.fail_open += other.fail_open;
-        self.depth += other.depth;
-        self.oracle_error += other.oracle_error;
     }
 }
 
@@ -1097,26 +827,6 @@ impl Tally {
     fn total(&self) -> Counts {
         sum_counts(&self.by_op1)
     }
-}
-
-/// The failure line for a failing outcome; `None` for equal and
-/// unsupported.
-fn failure_detail(o: &Outcome) -> Option<String> {
-    match o {
-        Outcome::Mismatch(d) => Some(format!("mismatch: {d}")),
-        Outcome::FailOpen(d) => Some(format!("fail-open: {d}")),
-        Outcome::Depth => Some("depth: RecursionLimit on a shallow case".to_owned()),
-        Outcome::OracleError(d) => Some(format!("oracle-error: {d}")),
-        Outcome::Equal | Outcome::Unsupported => None,
-    }
-}
-
-fn sum_counts(counts: &[Counts]) -> Counts {
-    let mut sum = Counts::default();
-    for c in counts {
-        sum.sum(c);
-    }
-    sum
 }
 
 /// Every count of the keyword family: per form (the `kw:` baseline lines),
@@ -1259,28 +969,6 @@ impl Family {
         }
     }
 
-    /// The family a key belongs to, and the key without its prefix.
-    fn of_key(key: &str) -> (Family, &str) {
-        if let Some(id) = key.strip_prefix("kw:") {
-            (Family::Keywords, id)
-        } else if let Some(id) = key.strip_prefix("slot:") {
-            (Family::Slots, id)
-        } else if let Some(id) = key.strip_prefix("operand:") {
-            (Family::Operands, id)
-        } else {
-            (Family::Pairs, key)
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Family::Pairs => 0,
-            Family::Keywords => 1,
-            Family::Slots => 2,
-            Family::Operands => 3,
-        }
-    }
-
     /// Whether the family has a line for `form`: the slot family only for
     /// the `Ternary` and `List` forms, the others for every form.
     fn covers(self, form: &Form) -> bool {
@@ -1300,143 +988,85 @@ struct Baseline {
 
 /// The baseline file: `<op1-id> unsupported=<n>` per form, then
 /// `total unsupported=<n>`, and the same with a `kw:` prefix for the
-/// keyword family and a `slot:` prefix for the slot family. Blank lines and
-/// `#` comments are skipped. Every key must appear once, no other key may
-/// appear (a `slot:` line only for a `Ternary` form), and each `total` must
-/// be the sum of its family's lines.
+/// keyword family, a `slot:` prefix for the slot family (a `Ternary` or
+/// `List` form only) and an `operand:` prefix for the operand-kind family.
+/// The format and what fails: the shared parser,
+/// [`sweep::parse_baseline`] (`tests/common/sweep.rs`).
 fn parse_baseline(text: &str) -> Result<Baseline, String> {
-    let mut counts: [Vec<Option<usize>>; 4] = [
-        vec![None; FORMS.len()],
-        vec![None; FORMS.len()],
-        vec![None; FORMS.len()],
-        vec![None; FORMS.len()],
-    ];
-    let mut totals: [Option<usize>; 4] = [None; 4];
-    for (no, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let bad = || {
-            format!(
-                "{BASELINE_PATH}:{}: expected `<id> unsupported=<n>`, got {raw:?}",
-                no + 1
-            )
-        };
-        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
-        let n: usize = value
-            .trim()
-            .strip_prefix("unsupported=")
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(bad)?;
-        let (family, id) = Family::of_key(key);
-        let f = family.index();
-        let slot = if id == "total" {
-            &mut totals[f]
-        } else {
-            let i = FORMS
-                .iter()
-                .position(|f| f.id == id)
-                .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown form id {key:?}", no + 1))?;
-            if !family.covers(&FORMS[i]) {
-                return Err(format!(
-                    "{BASELINE_PATH}:{}: {key:?} is no ternary or list form",
-                    no + 1
-                ));
-            }
-            &mut counts[f][i]
-        };
-        if slot.replace(n).is_some() {
-            return Err(format!("{BASELINE_PATH}:{}: {key} appears twice", no + 1));
-        }
-    }
-    let mut pinned: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for family in FAMILIES {
-        let f = family.index();
-        let lines: Vec<usize> = counts[f]
+    let groups: Vec<Group> = FAMILIES
+        .iter()
+        .map(|&family| Group {
+            keys: covered_keys(family),
+            total: family.key("total"),
+        })
+        .collect();
+    let pinned = sweep::parse_baseline(BASELINE_PATH, text, &groups)?;
+    let mut by_form = FAMILIES.iter().zip(pinned).map(|(&family, lines)| {
+        let mut lines = lines.into_iter();
+        FORMS
             .iter()
-            .zip(FORMS)
-            .map(|(n, form)| match n {
-                Some(n) => Ok(*n),
-                None if !family.covers(form) => Ok(0),
-                None => Err(format!(
-                    "{BASELINE_PATH}: no line for {}",
-                    family.key(form.id)
-                )),
+            .map(|form| {
+                if family.covers(form) {
+                    lines.next().unwrap_or_else(|| panic!("a line per key"))
+                } else {
+                    0
+                }
             })
-            .collect::<Result<_, _>>()?;
-        let total_key = family.key("total");
-        let total = totals[f].ok_or_else(|| format!("{BASELINE_PATH}: no `{total_key}` line"))?;
-        let sum: usize = lines.iter().sum();
-        if total != sum {
-            return Err(format!(
-                "{BASELINE_PATH}: {total_key}={total} but its lines sum to {sum}"
-            ));
-        }
-        pinned[f] = lines;
-    }
-    let [pairs, keywords, slots, operands] = pinned;
+            .collect::<Vec<usize>>()
+    });
+    let mut next = || {
+        by_form
+            .next()
+            .unwrap_or_else(|| panic!("a group per family"))
+    };
     Ok(Baseline {
-        pairs,
-        keywords,
-        slots,
-        operands,
+        pairs: next(),
+        keywords: next(),
+        slots: next(),
+        operands: next(),
     })
 }
 
+/// The baseline keys of `family`, one per form it covers, in table order.
+fn covered_keys(family: Family) -> Vec<String> {
+    FORMS
+        .iter()
+        .filter(|f| family.covers(f))
+        .map(|f| family.key(f.id))
+        .collect()
+}
+
 /// Apply the gate to one family: `by_form` holds its counts per form,
-/// `case_failures` its failing cases, `baseline` its pinned lines. `Err`
-/// lists every failure; `Ok` lists the notices (a count that fell below its
-/// baseline line).
+/// `case_failures` its failing cases, `baseline` its pinned lines (both 0
+/// for a form the family does not cover). The shared gate,
+/// [`sweep::gate`], decides.
 fn gate(
     family: Family,
     by_form: &[Counts],
     case_failures: &[String],
     baseline: &[usize],
 ) -> Result<Vec<String>, Vec<String>> {
-    let mut failures = Vec::new();
-    let mut notices = Vec::new();
-    let total = family.key("total");
-    for ((form, counts), &pinned) in FORMS.iter().zip(by_form).zip(baseline) {
-        if !family.covers(form) {
-            continue;
-        }
-        let id = family.key(form.id);
-        if counts.failures() > 0 {
-            failures.push(format!(
-                "{id}: mismatch={} fail-open={} depth={} oracle-error={} (must be 0)",
-                counts.mismatch, counts.fail_open, counts.depth, counts.oracle_error
-            ));
-        }
-        if counts.unsupported > pinned {
-            failures.push(format!(
-                "{id}: unsupported={} rose above baseline={pinned} in {BASELINE_PATH}",
-                counts.unsupported
-            ));
-        } else if counts.unsupported < pinned {
-            notices.push(format!(
-                "NOTICE {id}: unsupported={} is below baseline={pinned}: lower {BASELINE_PATH} to `{id} unsupported={}` (and `{total}`) in this slice",
-                counts.unsupported, counts.unsupported
-            ));
-        }
-    }
-    failures.extend(case_failures.iter().take(50).cloned());
-    if failures.is_empty() {
-        Ok(notices)
-    } else {
-        Err(failures)
-    }
+    let covered = |i: &usize| family.covers(&FORMS[*i]);
+    let index: Vec<usize> = (0..FORMS.len()).filter(covered).collect();
+    let counts: Vec<Counts> = index.iter().map(|&i| by_form[i]).collect();
+    let pinned: Vec<usize> = index.iter().map(|&i| baseline[i]).collect();
+    sweep::gate(
+        BASELINE_PATH,
+        &family.key("total"),
+        &covered_keys(family),
+        &counts,
+        &pinned,
+        case_failures,
+    )
 }
 
 fn run_sweep() -> (Tally, Reasons) {
     let mut tally = Tally::new();
     let mut reasons = Reasons::new();
     let mut run = |op1: usize, op2: Option<usize>, sql: String| {
-        let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
-        let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
-        let outcome = classify(&sql, &oracle, &pure);
-        tally.record(op1, op2, &sql, oracle.is_ok(), &outcome);
-        reasons.record(Family::Pairs, &sql, oracle.is_ok(), &pure);
+        let case = run_case(&sql);
+        tally.record(op1, op2, &sql, case.oracle_ok, &case.outcome);
+        reasons.record(Family::Pairs, &sql, case.oracle_ok, &case.pure);
     };
     for (i1, op1) in FORMS.iter().enumerate() {
         for variant in VARIANTS {
@@ -1465,11 +1095,9 @@ fn run_keyword_sweep() -> (KwTally, Reasons) {
                 let kw = spelling.write(name);
                 for variant in KW_VARIANTS {
                     let sql = case_keyword(op, &kw, variant);
-                    let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
-                    let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
-                    let outcome = classify(&sql, &oracle, &pure);
-                    tally.record(i, c, spelling, variant, &sql, oracle.is_ok(), &outcome);
-                    reasons.record(Family::Keywords, &sql, oracle.is_ok(), &pure);
+                    let case = run_case(&sql);
+                    tally.record(i, c, spelling, variant, &sql, case.oracle_ok, &case.outcome);
+                    reasons.record(Family::Keywords, &sql, case.oracle_ok, &case.pure);
                 }
             }
         }
@@ -1487,11 +1115,9 @@ fn run_slot_sweep() -> (SlotTally, Reasons) {
         for (i2, op2) in FORMS.iter().enumerate() {
             for variant in VARIANTS {
                 let sql = case_slot(op1, op2, variant);
-                let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
-                let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
-                let outcome = classify(&sql, &oracle, &pure);
-                tally.record(i1, i2, variant, &sql, oracle.is_ok(), &outcome);
-                reasons.record(Family::Slots, &sql, oracle.is_ok(), &pure);
+                let case = run_case(&sql);
+                tally.record(i1, i2, variant, &sql, case.oracle_ok, &case.outcome);
+                reasons.record(Family::Slots, &sql, case.oracle_ok, &case.pure);
             }
         }
     }
@@ -1521,195 +1147,6 @@ fn print_slot_tables(tally: &SlotTally) {
             row(&label, counts);
         }
     }
-}
-
-/// What an operand kind of the operand-kind family is. See the module doc.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KindClass {
-    /// [`VALUE_KINDS`]: DEFAULT, the constants, a typed literal, a
-    /// parenthesis, a cast, a subscript, a qualified name.
-    Value,
-    /// A [`Shape::Prefix`] form over `k`.
-    Prefix,
-    /// A [`Shape::Postfix`] form over `k`.
-    Postfix,
-    /// A kwlist.h keyword alone, as a name: `abort`, `default`.
-    Keyword,
-    /// A call shape of a kwlist.h keyword: `kw(k)`, `kw(k, 1)`, `kw()`.
-    Call,
-}
-
-const KIND_CLASSES: [KindClass; 5] = [
-    KindClass::Value,
-    KindClass::Prefix,
-    KindClass::Postfix,
-    KindClass::Keyword,
-    KindClass::Call,
-];
-
-/// One operand kind: an id for the failure lines, its class and its text.
-struct OperandKind {
-    id: String,
-    class: KindClass,
-    text: String,
-}
-
-/// The operand kinds that are no form and no call. Their own names are
-/// `k` and `l`, so a case reads apart from the form's `a`, `b`, ...
-const VALUE_KINDS: &[(&str, &str)] = &[
-    ("default", "DEFAULT"),
-    ("null", "NULL"),
-    ("true", "TRUE"),
-    ("false", "FALSE"),
-    ("integer", "1"),
-    ("float", "1.5"),
-    ("string", "'x'"),
-    ("bit-string", "B'101'"),
-    ("hex-string", "X'1F'"),
-    ("param", "$1"),
-    ("typed-literal", "text 'x'"),
-    ("paren", "(k)"),
-    ("paren-default", "(DEFAULT)"),
-    ("cast", "k::int"),
-    ("subscript", "k[1]"),
-    ("qualified", "k.l"),
-];
-
-/// The call shapes, `{}` the keyword.
-const CALL_SHAPES: [&str; 3] = ["{}(k)", "{}(k, 1)", "{}()"];
-
-/// Every operand kind: [`VALUE_KINDS`], each prefix and postfix form of
-/// [`FORMS`] over `k`, and every kwlist.h keyword (lower case) alone and
-/// in the three [`CALL_SHAPES`].
-fn operand_kinds() -> Vec<OperandKind> {
-    let mut kinds: Vec<OperandKind> = VALUE_KINDS
-        .iter()
-        .map(|(id, text)| OperandKind {
-            id: (*id).to_owned(),
-            class: KindClass::Value,
-            text: (*text).to_owned(),
-        })
-        .collect();
-    for f in FORMS {
-        let (class, text) = match f.shape {
-            Shape::Prefix => (KindClass::Prefix, format!("{} k", f.text)),
-            Shape::Postfix => (KindClass::Postfix, format!("k {}", f.text)),
-            _ => continue,
-        };
-        kinds.push(OperandKind {
-            id: f.id.to_owned(),
-            class,
-            text,
-        });
-    }
-    for (kw, _) in kwlist_keywords() {
-        kinds.push(OperandKind {
-            id: kw.clone(),
-            class: KindClass::Keyword,
-            text: kw.clone(),
-        });
-        for shape in CALL_SHAPES {
-            let text = shape.replace("{}", &kw);
-            kinds.push(OperandKind {
-                id: text.clone(),
-                class: KindClass::Call,
-                text,
-            });
-        }
-    }
-    kinds
-}
-
-/// The contexts a kind takes inside a ternary form's slot, `{}` the kind:
-/// in a BETWEEN's lower bound (gram.y's `b_expr`), after a prefix operator,
-/// a binary operator, `OPERATOR(+)` or `IS DISTINCT FROM`, and before a
-/// cast or `IS DOCUMENT`.
-const LOWER_CONTEXTS: [&str; 6] = [
-    "- {}",
-    "m + {}",
-    "OPERATOR(+) {}",
-    "m IS DISTINCT FROM {}",
-    "{}::int",
-    "{} IS DOCUMENT",
-];
-
-/// Where the operand-kind family puts the kind in a form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OperandSlot {
-    /// The left operand.
-    Left,
-    /// The `n`th `{}` inside the form: BETWEEN's lower bound, the pattern
-    /// of an ESCAPE form, an IN element, the ANY operand.
-    Inside(usize),
-    /// The right operand: a BETWEEN's upper bound, the ESCAPE operand, the
-    /// AT TIME ZONE zone, a prefix or `OPERATOR` operand.
-    Right,
-    /// The first `{}` of a ternary form, in the [`LOWER_CONTEXTS`] entry.
-    Lower(usize),
-}
-
-const SLOT_LABELS: [&str; 4] = ["left", "inside", "right", "lower"];
-
-impl OperandSlot {
-    fn label_index(self) -> usize {
-        match self {
-            OperandSlot::Left => 0,
-            OperandSlot::Inside(_) => 1,
-            OperandSlot::Right => 2,
-            OperandSlot::Lower(_) => 3,
-        }
-    }
-}
-
-/// Every operand slot of `form`, in text order, then the lower-bound
-/// contexts of a ternary form.
-fn operand_slots(form: &Form) -> Vec<OperandSlot> {
-    let mut slots = Vec::new();
-    if form.shape.takes_left() {
-        slots.push(OperandSlot::Left);
-    }
-    slots.extend((0..form.text.matches("{}").count()).map(OperandSlot::Inside));
-    if form.shape.takes_right() {
-        slots.push(OperandSlot::Right);
-    }
-    if form.shape == Shape::Ternary {
-        slots.extend((0..LOWER_CONTEXTS.len()).map(OperandSlot::Lower));
-    }
-    slots
-}
-
-/// The statement for `kind` in `slot` of `form`: the form's single
-/// expression ([`single_expr`]) with `kind` in place of one operand name.
-fn case_operand(form: &Form, slot: OperandSlot, kind: &str) -> String {
-    let mut names = Names(0);
-    let operand = |here: bool, names: &mut Names| {
-        if here {
-            kind.to_owned()
-        } else {
-            names.next()
-        }
-    };
-    let mut x = String::new();
-    if form.shape.takes_left() {
-        x.push_str(&operand(slot == OperandSlot::Left, &mut names));
-        x.push(' ');
-    }
-    let mut parts = form.text.split("{}");
-    x.push_str(parts.next().unwrap_or_default());
-    for (i, rest) in parts.enumerate() {
-        match slot {
-            OperandSlot::Lower(c) if i == 0 => {
-                x.push_str(&LOWER_CONTEXTS[c].replace("{}", kind));
-            }
-            _ => x.push_str(&operand(slot == OperandSlot::Inside(i), &mut names)),
-        }
-        x.push_str(rest);
-    }
-    if form.shape.takes_right() {
-        x.push(' ');
-        x.push_str(&operand(slot == OperandSlot::Right, &mut names));
-    }
-    format!("SELECT {x}")
 }
 
 /// Every count of the operand-kind family: per form (the `operand:`
@@ -1777,11 +1214,9 @@ fn run_operand_sweep() -> (OperandTally, Reasons) {
         for slot in operand_slots(form) {
             for kind in &kinds {
                 let sql = case_operand(form, slot, &kind.text);
-                let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
-                let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
-                let outcome = classify(&sql, &oracle, &pure);
-                tally.record(i, kind, slot, &sql, oracle.is_ok(), &outcome);
-                reasons.record(Family::Operands, &sql, oracle.is_ok(), &pure);
+                let case = run_case(&sql);
+                tally.record(i, kind, slot, &sql, case.oracle_ok, &case.outcome);
+                reasons.record(Family::Operands, &sql, case.oracle_ok, &case.pure);
             }
         }
     }
@@ -1833,34 +1268,6 @@ fn print_keyword_tables(tally: &KwTally) {
             }
         }
     }
-}
-
-fn header(first: &str) {
-    println!(
-        "{first:<44} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
-        "equal",
-        "both-reject",
-        "unsupported",
-        "(oracle-ok)",
-        "mismatch",
-        "fail-open",
-        "depth",
-        "oracle-error"
-    );
-}
-
-fn row(label: &str, c: &Counts) {
-    println!(
-        "{label:<44} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
-        c.equal,
-        c.both_reject,
-        c.unsupported,
-        c.unsupported_oracle_ok,
-        c.mismatch,
-        c.fail_open,
-        c.depth,
-        c.oracle_error
-    );
 }
 
 fn print_tables(tally: &Tally) {
@@ -2029,14 +1436,7 @@ fn single_forms_compose_as_documented() {
 #[test]
 fn every_operator_pair() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
-    let (tally, reasons) = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, run_sweep)
-            .expect("start the sweep thread")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    });
+    let (tally, reasons) = on_big_stack(run_sweep);
     print_tables(&tally);
 
     assert_eq!(
@@ -2134,14 +1534,7 @@ fn keyword_cases_compose_as_documented() {
 fn every_keyword_after_every_form() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
     let started = std::time::Instant::now();
-    let (tally, reasons) = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, run_keyword_sweep)
-            .expect("start the sweep thread")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    });
+    let (tally, reasons) = on_big_stack(run_keyword_sweep);
     println!("keyword sweep: {:?}", started.elapsed());
     print_keyword_tables(&tally);
 
@@ -2271,14 +1664,7 @@ fn slot_cases_compose_as_documented() {
 #[test]
 fn every_form_inside_every_ternary_slot() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
-    let (tally, reasons) = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, run_slot_sweep)
-            .expect("start the sweep thread")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    });
+    let (tally, reasons) = on_big_stack(run_slot_sweep);
     print_slot_tables(&tally);
 
     let slotted = FORMS.iter().filter(|f| Family::Slots.covers(f)).count();
@@ -2432,14 +1818,7 @@ fn operand_cases_compose_as_documented() {
 fn every_operand_kind_in_every_slot() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
     let started = std::time::Instant::now();
-    let (tally, reasons) = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, run_operand_sweep)
-            .expect("start the sweep thread")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    });
+    let (tally, reasons) = on_big_stack(run_operand_sweep);
     println!("operand sweep: {:?}", started.elapsed());
     print_operand_tables(&tally);
 
