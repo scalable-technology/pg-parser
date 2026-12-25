@@ -1535,9 +1535,9 @@ mod tests {
         // operator not built yet; `SELECT FROM;` is a proven syntax error
         // since M2c-12, `SELECT 1 + ;` since M2d-1, `SELECT 1 < ;` since
         // M2d-2, `SELECT 1 and );` since M2d-4, `SELECT 1 like );` since
-        // M2d-6).
+        // M2d-6, `SELECT 1 between );` since M2d-7).
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT 1 between );"),
+            check_parse_block("SELECT 1; SELECT 1 in );"),
             vec![Outcome::Unsupported]
         );
     }
