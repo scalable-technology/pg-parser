@@ -211,6 +211,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         max_depth: opts.max_depth,
         height: 0,
         subquery: None,
+        c_expr_at: None,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -337,6 +338,11 @@ struct Parser<'a> {
     /// The rules after a target that name the end of the statement there
     /// take the subquery's `)` instead ([`Parser::ends_target_list`]).
     subquery: Option<usize>,
+    /// Where an XMLEXISTS operand is read (M2e-9, parser/xml.rs): the
+    /// nesting depth ([`Parser::depth`]) it starts at. It is a `c_expr`,
+    /// which no `::` follows, so a `::` at that depth ends it
+    /// ([`Parser::read_casts`]); one inside a bracket of it is deeper.
+    c_expr_at: Option<usize>,
 }
 
 /// The target list [`Parser::read_targets`] is reading. On the heap: in a
@@ -1526,41 +1532,30 @@ mod tests {
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
             ("SELECT * FROM t", 9),
-            // M2e-8 built IN over a subquery (two nesting levels, so these
-            // take an XML call, M2e-9, to stay within max_depth 1).
-            ("SELECT 1 in (xmlconcat(2), 3)", 22),
-            ("SELECT a.b(xmlconcat(c))", 20),
-            ("SELECT a::int in (xmlconcat(1))", 27),
+            ("SELECT a.b(c) OVER ()", 14),
             ("SELECT 'x'::text FROM t", 17),
             ("SELECT a FROM t", 9),
-            // M2e-7 built `(1, 2)`: a call in a row is not.
-            ("SELECT (1, xmlconcat(2))", 20),
-            ("SELECT (a).b in (xmlconcat(1))", 26),
+            // M2e-7 built `(1, 2)` (an XML call in it was Unsupported until
+            // M2e-9).
+            ("SELECT (1, 2) FROM t", 14),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
             ("SELECT (SELECT 1 FROM t)", 17),
-            ("SELECT (1 + xmlconcat(2))", 21),
-            ("SELECT -1 in (xmlconcat(2))", 23),
-            // An XML call (M2e-9) in a call's arguments, Unsupported at its
-            // `(`, and OVER after a call (M3).
-            ("SELECT a(xmlconcat(b))", 18),
-            ("SELECT a(b, xmlconcat(c))", 21),
-            ("SELECT a(xmlconcat(b)) + 1", 18),
+            ("SELECT (1 + 2) FROM t", 15),
+            // A call (M2e-2) and then a FROM clause (it was an XML call in
+            // the arguments until M2e-9), and OVER after a call (M3).
+            // (`a(b) + 1` is below: two nodes high.)
+            ("SELECT a(b) FROM t", 12),
+            ("SELECT a(b, c) FROM t", 15),
             ("SELECT a() OVER ()", 11),
             ("SELECT a(b) OVER w", 12),
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
-            // (M2e-5 built `current_date`, which was here.)
-            ("SELECT xmlconcat(a)", 16),
+            // (M2e-5 built `current_date`, which was here, and M2e-9
+            // `xmlconcat(a)`, now Unsupported at the FROM after it.)
+            ("SELECT xmlconcat(a) FROM t", 20),
             ("SELECT 1 collate \"C\" + f(a) OVER ()", 28),
-            ("SELECT 1 not in (xmlconcat(b))", 26),
-            ("SELECT 1 in (xmlconcat(1))", 22),
-            ("SELECT 1 not in (xmlconcat(b), c)", 26),
             ("SELECT 1 abort from t", 15),
-            (
-                "SELECT 1; SELECT 'x'::int in (xmlconcat(1)); SELECT 1 1",
-                39,
-            ),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
@@ -1574,6 +1569,28 @@ mod tests {
                     "{name}({sql:?}) must be Unsupported at byte {offset}: {result:?}"
                 );
             }
+        }
+        // Trees two nodes high (an A_Expr over an IN list, a cast or a
+        // call), Unsupported at the FROM after them, so at the default
+        // max_depth only: at max_depth 1 each is RecursionLimit before the
+        // FROM. Until M2e-9 an XML call in them was Unsupported at its `(`
+        // first, and M2e-8 built IN over a subquery (two nesting levels).
+        for (sql, offset) in [
+            ("SELECT 1 in (2), 3 FROM t", 19),
+            ("SELECT a::int in (1) FROM t", 21),
+            ("SELECT (a).b in (1) FROM t", 20),
+            ("SELECT -1 in (2) FROM t", 17),
+            ("SELECT a(b) + 1 FROM t", 16),
+            ("SELECT 1 not in (b) FROM t", 20),
+            ("SELECT 1 in (1) FROM t", 16),
+            ("SELECT 1 not in (b, c) FROM t", 23),
+            ("SELECT 1; SELECT 'x'::int in (1) FROM t; SELECT 1 1", 33),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
+            );
         }
     }
 

@@ -977,7 +977,8 @@ impl Parser<'_> {
                 None => {}
             }
             match self.peek() {
-                Some(t) if t.kind == TokenKind::Typecast => {}
+                // No `::` after an XMLEXISTS operand (parser/xml.rs).
+                Some(t) if t.kind == TokenKind::Typecast && self.c_expr_at != Some(self.depth) => {}
                 _ => return Ok(false),
             }
             let cast_at = self.pos;
@@ -1176,7 +1177,7 @@ impl Parser<'_> {
     /// `opt_type_modifiers`, and whether it takes them: `GenericType`,
     /// `DECIMAL`, `DEC`, `NUMERIC`, and `BIT [VARYING]` before a `(`.
     #[inline(never)]
-    fn parse_simple_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
+    pub(super) fn parse_simple_type_name(&mut self) -> Result<(Box<TypeName>, bool)> {
         let Some(first) = self.peek() else {
             return Err(self.syntax(None));
         };
@@ -2129,22 +2130,23 @@ pub(super) mod tests {
     }
 
     /// A `func_name` and its arguments with no string or `$n` after the `)`
-    /// is a function call (parser/func.rs). What M2e-9 and M3 build in or
-    /// after one is Unsupported: an XML call in its arguments (at the XML
-    /// call's `(`) and `OVER`, whatever decorations come first; also inside
-    /// a typed literal's arguments.
+    /// is a function call (parser/func.rs). What M3 builds in or after one
+    /// is Unsupported: `OVER`, whatever decorations come first, after it
+    /// and after a call in its arguments (an XML call there was the
+    /// placeholder until M2e-9 built it); also inside a typed literal's
+    /// arguments.
     #[test]
     fn function_calls_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a(xmlconcat(b))", 18),
-            ("SELECT a.b(1, c => xmlconcat(b))", 28),
+            ("SELECT a(f(b) OVER ())", 14),
+            ("SELECT a.b(1, c => f(b) OVER ())", 24),
             ("SELECT a(b := 1) OVER ()", 17),
             ("SELECT a(1) OVER ()", 12),
             ("SELECT a(DISTINCT 1) OVER w", 21),
             ("SELECT a(VARIADIC b) FILTER (WHERE c) OVER ()", 38),
             ("SELECT a(1 ORDER BY 1) OVER ()", 23),
-            ("SELECT a(xmlconcat(b)) 'x'", 18),
-            ("SELECT left(xmlconcat(1))", 21),
+            ("SELECT a(f(b) OVER ()) 'x'", 14),
+            ("SELECT left(f(1) OVER ())", 17),
         ] {
             let result = parse(sql);
             assert!(

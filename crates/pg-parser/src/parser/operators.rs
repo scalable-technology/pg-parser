@@ -5070,27 +5070,29 @@ mod tests {
     }
 
     /// `(` after an operand of a lower bound may open a call's arguments,
-    /// which the oracle accepts (`a BETWEEN xmlforest(b) AND c`): Unsupported
+    /// which the oracle accepts (`a BETWEEN json_array(1) AND c`): Unsupported
     /// at the `(`, as after a target, never a syntax error.
     #[test]
     fn a_call_shape_in_a_lower_bound_is_unsupported() {
         for sql in [
             // M2e-5 built coalesce, nullif, greatest and least, which were
-            // here: XML and JSON forms are not built.
-            "SELECT a BETWEEN xmlforest(b) AND c",
-            "SELECT a BETWEEN xmlconcat(b) AND c",
-            "SELECT a BETWEEN xmlconcat(b, 1) AND c",
+            // here, and M2e-9 the XML forms: JSON forms are not built.
             "SELECT a BETWEEN b + json_array(1) AND c",
-            "SELECT a BETWEEN - xmlconcat(1) AND c",
             // M2e-8 built `exists (SELECT 1)` here (parser/sublink.rs).
             "SELECT a BETWEEN substring() AND c",
-            // M2e-2 and M2e-3 built calls and their decorations; XML
-            // calls are M2e-9's.
-            "SELECT a BETWEEN b IS DISTINCT FROM xmlconcat(a) AND c",
-            "SELECT a BETWEEN xmlforest(a) AND c",
+            // M2e-2 and M2e-3 built calls and their decorations, and
+            // M2e-9 the XML calls that were here.
         ] {
             let offset = sql.find('(').expect("a (");
             unsupported_at(sql, offset);
+        }
+        // A window call (M3) in a lower bound is Unsupported at its OVER.
+        for sql in [
+            "SELECT a BETWEEN f(b) OVER () AND c",
+            "SELECT a BETWEEN - f(b) OVER () AND c",
+            "SELECT a BETWEEN b IS DISTINCT FROM f(a) OVER () AND c",
+        ] {
+            unsupported_at(sql, sql.find("OVER").expect("OVER"));
         }
     }
 
@@ -5144,7 +5146,7 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a BETWEEN b AND c = ANY (SELECT d FROM t)", 41),
             ("SELECT a between from t", 9),
-            ("SELECT a BETWEEN b(xmlconcat(c)) AND c", 28),
+            ("SELECT a BETWEEN b(f(c) OVER ()) AND c", 24),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
         ] {
@@ -5660,11 +5662,11 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
-            ("SELECT a IN (xmlconcat(a))", 22),
+            ("SELECT a IN (f(a) OVER ())", 18),
             // M2e-7 built `((b, c))` and `array[1]` here.
-            ("SELECT a = ANY ((b, xmlconcat(c)))", 29),
-            ("SELECT 1 + any(xmlconcat(b))", 24),
-            ("SELECT a IN (b) COLLATE \"C\" + xmlconcat(a)", 39),
+            ("SELECT a = ANY ((b, f(c) OVER ()))", 25),
+            ("SELECT 1 + any(f(b) OVER ())", 20),
+            ("SELECT a IN (b) COLLATE \"C\" + f(a) OVER ()", 35),
             // A `(` after an element, as after a parenthesis (`close_paren`):
             // the oracle rejects these two at the `(`, but a `(` after a
             // name is a call (M2e).
@@ -6183,13 +6185,14 @@ mod tests {
             ("SELECT a || some (TABLE b)", 18),
             ("SELECT a < b not in ((SELECT c FROM t))", 31),
             ("SELECT - 1 in (SELECT b FROM t)", 24),
-            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a call in
-            // its operand is not (M2e; M2e-7 built the `array[1]` these had).
-            ("SELECT 1 + any(xmlconcat(b))", 24),
-            ("SELECT 1 * some(xmlconcat(b))", 25),
-            ("SELECT 1 - all(xmlconcat(b))", 24),
-            // (M2e-5 built `current_date`, which was here.)
-            ("SELECT 1 + xmlconcat(b)", 20),
+            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
+            // call in its operand is not (M3; M2e-7 built the `array[1]`
+            // these had, M2e-9 the XML call after them).
+            ("SELECT 1 + any(f(b) OVER ())", 20),
+            ("SELECT 1 * some(f(b) OVER ())", 21),
+            ("SELECT 1 - all(f(b) OVER ())", 20),
+            // (M2e-5 built `current_date`, which was here, M2e-9 an XML call.)
+            ("SELECT 1 + f(b) OVER ()", 16),
         ] {
             unsupported_at(sql, offset);
         }
