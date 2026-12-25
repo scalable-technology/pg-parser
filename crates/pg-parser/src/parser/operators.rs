@@ -20,9 +20,13 @@
 //! `OPERATOR '(' any_operator ')'`, binary and prefix, at the precedence of
 //! `Op` ([`Parser::read_qual_op`]).
 //! **(M2d-4):** `AND` and `OR`, each a flattened `BoolExpr`
-//! ([`Parser::reduce_bool`]), and prefix `NOT` and `NOT_LA`. Every other
-//! operator keyword (`IS`, `LIKE`, `a NOT LIKE b`, ...) is not built: it
-//! ends the expression where it stands (see [`Parser::end_operators`]).
+//! ([`Parser::reduce_bool`]), and prefix `NOT` and `NOT_LA`.
+//! **(M2d-5):** the IS forms, `ISNULL` and `NOTNULL`
+//! ([`Parser::test_step`]): `NullTest`, `BooleanTest`, `IS [NOT] DISTINCT
+//! FROM`, `IS [NOT] DOCUMENT` and `IS [NOT] [form] NORMALIZED`. `IS [NOT]
+//! JSON` is M2e, Unsupported. Every other operator keyword (`LIKE`,
+//! `a NOT LIKE b`, `BETWEEN`, ...) is not built: it ends the expression
+//! where it stands (see [`Parser::end_operators`]).
 //!
 //! **No recursion per operator.** Binary and prefix operators wait on an
 //! explicit stack and are reduced by [`PRECEDENCE`], as Bison does: on an
@@ -30,7 +34,9 @@
 //! higher, or equal and left associative; equal and `%nonassoc` is a syntax
 //! error at the token ([`Parser::reduce_before`]): the oracle rejects
 //! `SELECT a < b < c` at the second `<` and `SELECT a <= b > c` at the `>`.
-//! The rule is the row's, so every `%nonassoc` level gets it. Only an
+//! The rule is the row's, so every `%nonassoc` level gets it. A postfix
+//! form (`IS NULL`, `ISNULL`, ...) is built over the operand on top at
+//! once, with no stack entry. Only an
 //! operand recurses (parentheses, `CAST`, type modifiers, subscripts), each
 //! through [`Parser::enter`].
 //!
@@ -49,8 +55,9 @@ use super::{internal, is_keyword, offset_i32, Parser, SELECT_CLAUSES};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    a_const, node, AExpr, AExprKind, BoolExpr, BoolExprType, Node, String as PgString,
-    Token as PgToken,
+    a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
+    CoercionForm, FuncCall, Node, NullTest, NullTestType, String as PgString, Token as PgToken,
+    XmlExpr, XmlExprOp, XmlOptionType,
 };
 
 /// How the operators of one level group (`%left`, `%right`, `%nonassoc`).
@@ -217,22 +224,33 @@ fn is_prefix_not(token: &Token) -> bool {
     is_keyword(token, PgToken::Not) || is_keyword(token, PgToken::NotLa)
 }
 
+/// The gram.y symbol of a keyword that starts an IS form after an operand
+/// (M2d-5, [`Parser::test_step`]): `IS ...`, `ISNULL` and `NOTNULL`.
+fn test_keyword(token: &Token) -> Option<&'static str> {
+    if is_keyword(token, PgToken::Is) {
+        Some("IS")
+    } else if is_keyword(token, PgToken::Isnull) {
+        Some("ISNULL")
+    } else if is_keyword(token, PgToken::Notnull) {
+        Some("NOTNULL")
+    } else {
+        None
+    }
+}
+
 /// The gram.y symbol of an operator keyword that may follow an `a_expr`
-/// as the left operand of a larger one, and is not built: `IS ...`,
-/// `ISNULL`, `NOTNULL`, `BETWEEN`, `IN_P`, `LIKE`, `ILIKE`, `SIMILAR TO`,
-/// `NOT_LA` (`NOT LIKE`, `NOT IN`, ...), `qual_Op`'s `OPERATOR`,
-/// `AT TIME ZONE` / `AT LOCAL` and `COLLATE`; see
-/// [`Parser::end_operators`]. (`ESCAPE` follows only the pattern of `LIKE`
-/// or `SIMILAR TO`, never an operator's right operand, so it is not here.
-/// `AND` and `OR` are built: [`bool_operator`].)
+/// as the left operand of a larger one, and is not built: `BETWEEN`,
+/// `IN_P`, `LIKE`, `ILIKE`, `SIMILAR TO`, `NOT_LA` (`NOT LIKE`, `NOT IN`,
+/// ...), `qual_Op`'s `OPERATOR`, `AT TIME ZONE` / `AT LOCAL` and
+/// `COLLATE`; see [`Parser::end_operators`]. (`ESCAPE` follows only the
+/// pattern of `LIKE` or `SIMILAR TO`, never an operator's right operand, so
+/// it is not here. `AND` and `OR` are built: [`bool_operator`]; the IS
+/// forms too: [`test_keyword`].)
 fn continuing_keyword(token: &Token) -> Option<&'static str> {
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
     };
     Some(match id {
-        PgToken::Is => "IS",
-        PgToken::Isnull => "ISNULL",
-        PgToken::Notnull => "NOTNULL",
         PgToken::Between => "BETWEEN",
         PgToken::InP => "IN_P",
         PgToken::Like => "LIKE",
@@ -259,6 +277,33 @@ enum OpName<'a> {
     Or,
     /// `NOT a_expr`, `NOT_LA a_expr`: a `BoolExpr` (`makeNotExpr`).
     Not,
+    /// `a_expr IS [NOT] DISTINCT FROM a_expr`: an `A_Expr` of this kind
+    /// (`AEXPR_DISTINCT`, `AEXPR_NOT_DISTINCT`) named `=`.
+    Distinct(AExprKind),
+}
+
+/// A postfix IS form ([`Parser::read_is_form`]), with `IS NOT` folded into
+/// the test type where gram.y has one.
+#[derive(Clone, Copy)]
+enum Test {
+    /// `IS [NOT] NULL`, `ISNULL`, `NOTNULL`: a `NullTest`.
+    Null(NullTestType),
+    /// `IS [NOT] TRUE`, `FALSE`, `UNKNOWN`: a `BooleanTest`.
+    Bool(BoolTestType),
+    /// `IS DOCUMENT`: an `XmlExpr`.
+    Document,
+    /// `IS [form] NORMALIZED`: a `FuncCall` of `is_normalized`, with the
+    /// form's name and byte offset.
+    Normalized(Option<(&'static str, usize)>),
+}
+
+/// What follows `IS` ([`Parser::read_is_form`]).
+enum IsForm {
+    /// A postfix form, and whether a `NOT` is over it (`IS NOT DOCUMENT`,
+    /// `IS NOT [form] NORMALIZED`: `makeNotExpr` at the `IS`).
+    Postfix(Test, bool),
+    /// `IS [NOT] DISTINCT FROM`, a binary operator.
+    Distinct(AExprKind),
 }
 
 /// An operator read and not reduced yet.
@@ -296,6 +341,9 @@ struct Operators<'a> {
     done: bool,
     /// [`Parser::prefix_step`] read a prefix operator.
     more: bool,
+    /// A postfix form a `::` follows ([`Parser::test_step`]): the operand
+    /// [`Parser::operator_step`] casts next, in place of a new one.
+    recast: Option<Box<Node>>,
     /// The error that ends the parse, once one happened.
     error: Option<Error>,
 }
@@ -331,6 +379,85 @@ fn negate(operand: &mut Node, location: i32) -> bool {
     }
 }
 
+/// `no` after `IS NOT`, else `yes`.
+fn pick<T>(not: bool, yes: T, no: T) -> T {
+    if not {
+        no
+    } else {
+        yes
+    }
+}
+
+/// The node of a postfix IS form over `arg`, at the `IS` (or `ISNULL`,
+/// `NOTNULL`) at `location`, as gram.y builds it: a `NullTest`
+/// (`argisrow` false), a `BooleanTest`, `makeXmlExpr(IS_DOCUMENT, NULL,
+/// NIL, list_make1($1), @2)` (whose `xmloption` is 0, `XMLOPTION_DOCUMENT`)
+/// or `makeFuncCall(SystemFuncName("is_normalized"), args,
+/// COERCE_SQL_SYNTAX, @2)` with the form as `makeStringConst` at its token;
+/// with `negated`, `makeNotExpr` over it at the same location.
+fn test_node(arg: Box<Node>, test: Test, negated: bool, location: i32) -> Result<Box<Node>> {
+    let node = match test {
+        Test::Null(nulltesttype) => node::Node::NullTest(Box::new(NullTest {
+            xpr: None,
+            arg: Some(arg),
+            nulltesttype: nulltesttype.into(),
+            argisrow: false,
+            location,
+        })),
+        Test::Bool(booltesttype) => node::Node::BooleanTest(Box::new(BooleanTest {
+            xpr: None,
+            arg: Some(arg),
+            booltesttype: booltesttype.into(),
+            location,
+        })),
+        Test::Document => node::Node::XmlExpr(Box::new(XmlExpr {
+            op: XmlExprOp::IsDocument.into(),
+            args: vec![*arg],
+            xmloption: XmlOptionType::XmloptionDocument.into(),
+            location,
+            ..XmlExpr::default()
+        })),
+        Test::Normalized(form) => {
+            let string = |sval: &str| Node {
+                node: Some(node::Node::String(PgString {
+                    sval: sval.to_owned(),
+                })),
+            };
+            let mut args = vec![*arg];
+            if let Some((name, at)) = form {
+                args.push(Node {
+                    node: Some(node::Node::AConst(AConst {
+                        isnull: false,
+                        location: offset_i32(at)?,
+                        val: Some(a_const::Val::Sval(PgString {
+                            sval: name.to_owned(),
+                        })),
+                    })),
+                });
+            }
+            node::Node::FuncCall(Box::new(FuncCall {
+                funcname: vec![string("pg_catalog"), string("is_normalized")],
+                args,
+                funcformat: CoercionForm::CoerceSqlSyntax.into(),
+                location,
+                ..FuncCall::default()
+            }))
+        }
+    };
+    let node = Box::new(Node { node: Some(node) });
+    if !negated {
+        return Ok(node);
+    }
+    Ok(Box::new(Node {
+        node: Some(node::Node::BoolExpr(Box::new(BoolExpr {
+            xpr: None,
+            boolop: BoolExprType::NotExpr.into(),
+            args: vec![*node],
+            location,
+        }))),
+    }))
+}
+
 impl<'a> Parser<'a> {
     /// An `a_expr`: operands ([`Parser::parse_operand`]) joined by the
     /// operators built so far (see the module docs). Sets
@@ -347,7 +474,12 @@ impl<'a> Parser<'a> {
     /// `((a AND a) AND a ...)`, 256 levels; `NOT (NOT (...))`, 128 repeats,
     /// 96 KiB). A fast path that skips the state for a lone operand made the
     /// frame larger (232 KiB), and a separate frame for the operand step too
-    /// (200 KiB).
+    /// (200 KiB). M2d-5, with the depth bound lifted on a 256 KiB thread:
+    /// 710 bytes a `(` level, as before it (so 256 levels are about
+    /// 178 KiB), 736 for `((a IS NULL) IS NULL ...)`; casting a postfix form
+    /// here instead of in [`Parser::operator_step`] cost 18 to 34 bytes a
+    /// level. (macOS rounds a thread's stack to 16 KiB, so a bisected stack
+    /// size moves in 16 KiB steps.)
     #[inline(never)]
     pub(super) fn parse_expr(&mut self) -> Result<Box<Node>> {
         let mut ops = self.start_operators();
@@ -365,6 +497,7 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             done: false,
             more: false,
+            recast: None,
             error: None,
         })
     }
@@ -372,8 +505,19 @@ impl<'a> Parser<'a> {
     /// Read the prefix operators before the next operand, each opening a
     /// nesting level. Whether an operand is to be read next: false once the
     /// expression ended or failed.
+    ///
+    /// First, a postfix form that a `::` follows ([`Operators::recast`]) is
+    /// cast ([`Parser::parse_typecasts`]) and is the operand, as many times
+    /// as one follows (`a IS NULL::int IS NULL::int`). This is here, not in
+    /// [`Parser::parse_expr`], so that frame, which is on every recursion,
+    /// stays as small as it was: a type modifier of such a cast is the only
+    /// recursion through this frame.
     #[inline(never)]
     fn operator_step(&mut self, ops: &mut Operators<'a>) -> bool {
+        while let Some(form) = ops.recast.take() {
+            let operand = self.parse_typecasts(form);
+            self.push_operand(ops, operand);
+        }
         if ops.done || ops.error.is_some() {
             return false;
         }
@@ -521,6 +665,9 @@ impl<'a> Parser<'a> {
     /// `a < (b OPERATOR(<) c)`, and `OPERATOR(=)` is left associative,
     /// never `%nonassoc`).
     ///
+    /// `IS`, `ISNULL` and `NOTNULL` are [`Parser::test_step`]'s; after a
+    /// postfix form the token after it is read here again.
+    ///
     /// `AND` and `OR` ([`bool_operator`]) reduce what binds tighter, as any
     /// binary operator does. Both are `BARE_LABEL` keywords, so after the
     /// reductions, with nothing pending, the keyword is the target's label
@@ -544,10 +691,18 @@ impl<'a> Parser<'a> {
     /// `SOME` start no `a_expr`: after a prefix operator they are the syntax
     /// error of [`Parser::parse_atom`], `SELECT - ANY (ARRAY[1])`.)
     fn after_operand(&mut self, ops: &mut Operators<'a>) -> Result<()> {
-        let next = self.peek();
-        let Some(token) = next else {
-            return self.end_operators(ops, None);
+        let token = loop {
+            let Some(token) = self.peek() else {
+                return self.end_operators(ops, None);
+            };
+            let Some(symbol) = test_keyword(token) else {
+                break token;
+            };
+            if !self.test_step(ops, token, symbol)? {
+                return Ok(());
+            }
         };
+        let next = Some(token);
         let offset = token.span.start;
         let (name, symbol) = if self.at_qual_op() {
             (None, "OPERATOR")
@@ -605,6 +760,155 @@ impl<'a> Parser<'a> {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
         })
+    }
+
+    /// `IS`, `ISNULL` or `NOTNULL` at `token` (the cursor, [`test_keyword`])
+    /// after an operand (M2d-5). Whether a postfix form was built and the
+    /// token after it is read as after an operand (the caller's loop).
+    ///
+    /// gram.y: `%nonassoc IS ISNULL NOTNULL`, above `NOT` and below the
+    /// comparisons. What binds tighter reduces first
+    /// ([`Parser::reduce_before`]), and a pending `IS DISTINCT FROM` at
+    /// this level is the `%nonassoc` error at the token (the oracle rejects
+    /// `SELECT a IS DISTINCT FROM b IS NULL` and `... b ISNULL` at the
+    /// second keyword). Then:
+    ///
+    /// - `IS` is a `BARE_LABEL` keyword, so with nothing pending and the
+    ///   target ending right after it ([`Parser::label_follows`]), it is
+    ///   the target's label, as `AND` is (the oracle names the target `is`
+    ///   in `SELECT a IS`, `SELECT a < b is` and `SELECT a IS NULL is`, and
+    ///   rejects `SELECT a OR b is` and `SELECT NOT a is` at the end);
+    /// - `ISNULL` and `NOTNULL` are always the operator (`SELECT 1 isnull`
+    ///   is a `NullTest`);
+    /// - `IS [NOT] DISTINCT FROM` waits on the stack for its right operand,
+    ///   at this level;
+    /// - a postfix form ([`Parser::read_is_form`]) is built over the
+    ///   operand on top at once: every one ends at its last keyword, so
+    ///   nothing is pending at this level and they chain
+    ///   (`a IS NULL IS NULL`, `a ISNULL = b`). It is one node higher than
+    ///   its operand, two with a `NOT` over it, and adds no nesting level.
+    ///
+    /// A postfix form is an `a_expr`, not a `c_expr`: `::` casts the whole
+    /// form (`a_expr TYPECAST Typename`: `SELECT a IS NULL::int` is
+    /// `(a IS NULL)::int`), so it waits in [`Operators::recast`] for
+    /// [`Parser::operator_step`] to cast it; `[` and `.` are the oracle's
+    /// syntax error there (`SELECT a IS NULL[1]`, `SELECT a IS NULL.b`).
+    fn test_step(&mut self, ops: &mut Operators<'a>, token: &Token, symbol: &str) -> Result<bool> {
+        let (rank, assoc) = precedence(symbol)
+            .ok_or_else(|| internal(token.span.start, "an IS form has no precedence"))?;
+        self.reduce_before(ops, rank, assoc, token)?;
+        if symbol == "IS" && ops.pending.is_empty() && self.label_follows() {
+            self.end_operators(ops, Some(token))?;
+            return Ok(false);
+        }
+        self.bump();
+        let (test, negated) = match symbol {
+            "ISNULL" => (Test::Null(NullTestType::IsNull), false),
+            "NOTNULL" => (Test::Null(NullTestType::IsNotNull), false),
+            _ => match self.read_is_form(token)? {
+                IsForm::Postfix(test, negated) => (test, negated),
+                IsForm::Distinct(kind) => {
+                    ops.pending.push(Pending {
+                        name: OpName::Distinct(kind),
+                        prefix: false,
+                        rank,
+                        offset: token.span.start,
+                    });
+                    return Ok(false);
+                }
+            },
+        };
+        let Some((arg, height)) = ops.operands.pop() else {
+            return Err(internal(token.span.start, "an IS form lost its operand"));
+        };
+        let offset = token.span.start;
+        let height = self.bounded_height(height + 1 + usize::from(negated), offset)?;
+        let form = test_node(arg, test, negated, offset_i32(offset)?)?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::Typecast => {
+                self.height = height;
+                ops.recast = Some(form);
+                Ok(false)
+            }
+            Some(t) if matches!(t.kind, TokenKind::LBracket | TokenKind::Dot) => {
+                Err(self.syntax(Some(t)))
+            }
+            _ => {
+                ops.operands.push((form, height));
+                Ok(true)
+            }
+        }
+    }
+
+    /// What follows `IS` (at `is`; the cursor is past it), up to the
+    /// form's last keyword. gram.y's `a_expr IS ...` rules: `[NOT] NULL_P`,
+    /// `[NOT] TRUE_P`, `FALSE_P`, `UNKNOWN`, `[NOT] DISTINCT FROM`,
+    /// `[NOT] DOCUMENT_P`, `[NOT] [unicode_normal_form] NORMALIZED`
+    /// (`NFC`, `NFD`, `NFKC`, `NFKD`, whose value is upper case) and
+    /// `[NOT] json_predicate_type_constraint`. Every other token is the
+    /// oracle's syntax error at it (`SELECT a IS NOT`, `SELECT a IS NFC`
+    /// and `SELECT a IS DISTINCT` at the end, `SELECT a IS DISTINCT b` at
+    /// `b`, `SELECT a IS BOGUS NORMALIZED` at `BOGUS`, `SELECT a IS NOT NOT
+    /// NULL` at the second `NOT`, and `SELECT a IS NOT LIKE b` at `NOT`,
+    /// which is `NOT_LA` there).
+    ///
+    /// `IS [NOT] JSON ...` (`JsonIsPredicate`) is M2e: Unsupported at the
+    /// `IS`.
+    fn read_is_form(&mut self, is: &Token) -> Result<IsForm> {
+        let not = self.peek().is_some_and(|t| is_keyword(t, PgToken::Not));
+        if not {
+            self.bump();
+        }
+        let token = self.peek();
+        let id = match token.map(|t| &t.kind) {
+            Some(&TokenKind::Keyword { token: id, .. }) => id,
+            _ => return Err(self.syntax(token)),
+        };
+        let test = match id {
+            PgToken::NullP => Test::Null(pick(not, NullTestType::IsNull, NullTestType::IsNotNull)),
+            PgToken::TrueP => Test::Bool(pick(not, BoolTestType::IsTrue, BoolTestType::IsNotTrue)),
+            PgToken::FalseP => {
+                Test::Bool(pick(not, BoolTestType::IsFalse, BoolTestType::IsNotFalse))
+            }
+            PgToken::Unknown => Test::Bool(pick(
+                not,
+                BoolTestType::IsUnknown,
+                BoolTestType::IsNotUnknown,
+            )),
+            PgToken::DocumentP => Test::Document,
+            PgToken::Normalized => Test::Normalized(None),
+            PgToken::Nfc | PgToken::Nfd | PgToken::Nfkc | PgToken::Nfkd => {
+                let name = match id {
+                    PgToken::Nfc => "NFC",
+                    PgToken::Nfd => "NFD",
+                    PgToken::Nfkc => "NFKC",
+                    _ => "NFKD",
+                };
+                let at = token.map_or(0, |t| t.span.start);
+                self.bump();
+                let next = self.peek();
+                if !next.is_some_and(|t| is_keyword(t, PgToken::Normalized)) {
+                    return Err(self.syntax(next));
+                }
+                Test::Normalized(Some((name, at)))
+            }
+            PgToken::Distinct => {
+                self.bump();
+                let next = self.peek();
+                if !next.is_some_and(|t| is_keyword(t, PgToken::From)) {
+                    return Err(self.syntax(next));
+                }
+                self.bump();
+                let kind = pick(not, AExprKind::AexprDistinct, AExprKind::AexprNotDistinct);
+                return Ok(IsForm::Distinct(kind));
+            }
+            PgToken::Json => return Err(self.unsupported(is, "an IS JSON predicate")),
+            _ => return Err(self.syntax(token)),
+        };
+        self.bump();
+        // `IS NOT NULL` and `IS NOT TRUE` (...) are folded into the type.
+        let negated = not && matches!(test, Test::Document | Test::Normalized(_));
+        Ok(IsForm::Postfix(test, negated))
     }
 
     /// Bison's shift-reduce choice at `token`, whose precedence is `rank`
@@ -709,9 +1013,10 @@ impl<'a> Parser<'a> {
         let string = |sval: String| Node {
             node: Some(node::Node::String(PgString { sval })),
         };
-        let name = match op.name {
-            OpName::Token(name) => vec![string(name.to_owned())],
-            OpName::Qualified(name) => name.into_iter().map(string).collect(),
+        let (kind, name) = match op.name {
+            OpName::Token(name) => (AExprKind::AexprOp, vec![string(name.to_owned())]),
+            OpName::Qualified(name) => (AExprKind::AexprOp, name.into_iter().map(string).collect()),
+            OpName::Distinct(kind) => (kind, vec![string("=".to_owned())]),
             OpName::And => {
                 let left = (left, left_height);
                 return self.reduce_bool(
@@ -748,7 +1053,7 @@ impl<'a> Parser<'a> {
         };
         let height = self.bounded_height(left_height.max(right_height) + 1, op.offset)?;
         let expr = AExpr {
-            kind: AExprKind::AexprOp.into(),
+            kind: kind.into(),
             name,
             lexpr: left,
             rexpr: Some(right),
@@ -851,8 +1156,10 @@ mod tests {
     use super::super::{parse, parse_with_options, ParserOptions};
     use crate::error::Error;
     use crate::protobuf::{
-        a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, Boolean, ColumnRef, Float,
-        Integer, Node, ParamRef, String as PgString, TypeCast, TypeName,
+        a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, Boolean,
+        BooleanTest, CoercionForm, ColumnRef, Float, FuncCall, Integer, Node, NullTest,
+        NullTestType, ParamRef, String as PgString, TypeCast, TypeName, XmlExpr, XmlExprOp,
+        XmlOptionType,
     };
 
     /// Each gram.y symbol is in one row, and each built operator has a
@@ -893,6 +1200,15 @@ mod tests {
         assert_eq!(rank("'<'").1, super::Associativity::NonAssoc);
         assert_eq!(rank("Op").1, super::Associativity::Left);
         for (low, high) in [("'<'", "Op"), ("Op", "'+'"), ("LIKE", "Op")] {
+            assert!(rank(low).0 < rank(high).0, "{low} {high}");
+        }
+        // M2d-5: IS, ISNULL and NOTNULL are one %nonassoc level, above NOT
+        // and below the comparisons.
+        for symbol in ["IS", "ISNULL", "NOTNULL"] {
+            assert_eq!(rank(symbol), rank("IS"), "{symbol}");
+        }
+        assert_eq!(rank("IS").1, super::Associativity::NonAssoc);
+        for (low, high) in [("NOT", "IS"), ("IS", "'<'")] {
             assert!(rank(low).0 < rank(high).0, "{low} {high}");
         }
     }
@@ -1723,9 +2039,9 @@ mod tests {
     }
 
     /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
-    /// forms (`a NOT LIKE b`, `a NOT IN (...)`, `a NOT BETWEEN ...`), `IS`
-    /// under AND or NOT (it binds tighter, so it takes their operand), and
-    /// the label `and` before a clause (M3).
+    /// forms (`a NOT LIKE b`, `a NOT IN (...)`, `a NOT BETWEEN ...`),
+    /// `LIKE` under AND or NOT (it binds tighter, so it takes their
+    /// operand), and the label `and` before a clause (M3).
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
@@ -1734,9 +2050,386 @@ mod tests {
             ("SELECT a NOT BETWEEN b AND c", 9),
             ("SELECT NOT a NOT LIKE b", 13),
             ("SELECT a AND b NOT LIKE c", 15),
-            ("SELECT a AND b IS NULL", 15),
-            ("SELECT NOT a IS NULL", 13),
+            ("SELECT a AND b LIKE c", 15),
+            ("SELECT NOT a LIKE b", 13),
             ("SELECT a and from t", 9),
+        ] {
+            unsupported_at(sql, offset);
+        }
+    }
+
+    /// `makeNode(NullTest)`: `argisrow` false, at the `IS`, `ISNULL` or
+    /// `NOTNULL` token.
+    fn null_test(arg: Node, nulltesttype: NullTestType, location: i32) -> Node {
+        wrap(node::Node::NullTest(Box::new(NullTest {
+            xpr: None,
+            arg: Some(Box::new(arg)),
+            nulltesttype: nulltesttype.into(),
+            argisrow: false,
+            location,
+        })))
+    }
+
+    fn bool_test(arg: Node, booltesttype: BoolTestType, location: i32) -> Node {
+        wrap(node::Node::BooleanTest(Box::new(BooleanTest {
+            xpr: None,
+            arg: Some(Box::new(arg)),
+            booltesttype: booltesttype.into(),
+            location,
+        })))
+    }
+
+    /// `makeXmlExpr(IS_DOCUMENT, NULL, NIL, list_make1(arg), @2)`. The C
+    /// node's `xmloption` is 0, `XMLOPTION_DOCUMENT`.
+    fn is_document(arg: Node, location: i32) -> Node {
+        wrap(node::Node::XmlExpr(Box::new(XmlExpr {
+            op: XmlExprOp::IsDocument.into(),
+            args: vec![arg],
+            xmloption: XmlOptionType::XmloptionDocument.into(),
+            location,
+            ..XmlExpr::default()
+        })))
+    }
+
+    /// `makeFuncCall(SystemFuncName("is_normalized"), args,
+    /// COERCE_SQL_SYNTAX, @2)`; the form is `makeStringConst` at its token.
+    fn is_normalized(arg: Node, form: Option<(&str, i32)>, location: i32) -> Node {
+        let mut args = vec![arg];
+        if let Some((form, at)) = form {
+            args.push(sval(form, at));
+        }
+        wrap(node::Node::FuncCall(Box::new(FuncCall {
+            funcname: ["pg_catalog", "is_normalized"]
+                .iter()
+                .map(|s| {
+                    wrap(node::Node::String(PgString {
+                        sval: (*s).to_owned(),
+                    }))
+                })
+                .collect(),
+            args,
+            funcformat: CoercionForm::CoerceSqlSyntax.into(),
+            location,
+            ..FuncCall::default()
+        })))
+    }
+
+    /// `makeSimpleA_Expr(AEXPR_DISTINCT or AEXPR_NOT_DISTINCT, "=", ...)`.
+    fn distinct(kind: AExprKind, lexpr: Node, rexpr: Node, location: i32) -> Node {
+        wrap(node::Node::AExpr(Box::new(AExpr {
+            kind: kind.into(),
+            name: vec![wrap(node::Node::String(PgString {
+                sval: "=".to_owned(),
+            }))],
+            lexpr: Some(Box::new(lexpr)),
+            rexpr: Some(Box::new(rexpr)),
+            location,
+        })))
+    }
+
+    /// M2d-5: the IS forms, `ISNULL` and `NOTNULL`, each node at its `IS`
+    /// (or `ISNULL`, `NOTNULL`) token. Each tree is the one the oracle dumps
+    /// (pg_query 6.1.1).
+    #[test]
+    fn is_form_trees_match_the_oracle_dump() {
+        use AExprKind::{AexprDistinct, AexprNotDistinct};
+        use BoolTestType::{IsFalse, IsNotFalse, IsNotTrue, IsNotUnknown, IsTrue, IsUnknown};
+        use NullTestType::{IsNotNull, IsNull};
+        let (a, b, c, d) = (
+            |at| col("a", at),
+            |at| col("b", at),
+            |at| col("c", at),
+            |at| col("d", at),
+        );
+        for (sql, want) in [
+            ("SELECT a IS NULL", null_test(a(7), IsNull, 9)),
+            ("SELECT a IS NOT NULL", null_test(a(7), IsNotNull, 9)),
+            ("SELECT a ISNULL", null_test(a(7), IsNull, 9)),
+            ("SELECT a NOTNULL", null_test(a(7), IsNotNull, 9)),
+            ("SELECT 1 isnull", null_test(int(1, 7), IsNull, 9)),
+            ("SELECT 1 notnull", null_test(int(1, 7), IsNotNull, 9)),
+            ("SELECT a IS TRUE", bool_test(a(7), IsTrue, 9)),
+            ("SELECT a IS NOT TRUE", bool_test(a(7), IsNotTrue, 9)),
+            ("SELECT a IS FALSE", bool_test(a(7), IsFalse, 9)),
+            ("SELECT a IS NOT FALSE", bool_test(a(7), IsNotFalse, 9)),
+            ("SELECT a IS UNKNOWN", bool_test(a(7), IsUnknown, 9)),
+            ("SELECT a IS NOT UNKNOWN", bool_test(a(7), IsNotUnknown, 9)),
+            (
+                "SELECT a IS DISTINCT FROM b",
+                distinct(AexprDistinct, a(7), b(26), 9),
+            ),
+            (
+                "SELECT a IS NOT DISTINCT FROM b",
+                distinct(AexprNotDistinct, a(7), b(30), 9),
+            ),
+            ("SELECT a IS DOCUMENT", is_document(a(7), 9)),
+            ("SELECT a IS NOT DOCUMENT", not(is_document(a(7), 9), 9)),
+            ("SELECT a IS NORMALIZED", is_normalized(a(7), None, 9)),
+            (
+                "SELECT a IS NOT NORMALIZED",
+                not(is_normalized(a(7), None, 9), 9),
+            ),
+            // The form's value is upper case however it is spelled, at its
+            // own token.
+            (
+                "SELECT a IS NFC NORMALIZED",
+                is_normalized(a(7), Some(("NFC", 12)), 9),
+            ),
+            (
+                "SELECT a IS nfd normalized",
+                is_normalized(a(7), Some(("NFD", 12)), 9),
+            ),
+            (
+                "SELECT a IS nfkc normalized",
+                is_normalized(a(7), Some(("NFKC", 12)), 9),
+            ),
+            (
+                "SELECT a IS NOT NFKD NORMALIZED",
+                not(is_normalized(a(7), Some(("NFKD", 16)), 9), 9),
+            ),
+            // The postfix forms reduce at once, so they chain, with
+            // themselves and with each other: no %nonassoc error.
+            (
+                "SELECT a IS NULL IS NULL",
+                null_test(null_test(a(7), IsNull, 9), IsNull, 17),
+            ),
+            (
+                "SELECT a IS TRUE IS FALSE",
+                bool_test(bool_test(a(7), IsTrue, 9), IsFalse, 17),
+            ),
+            (
+                "SELECT a ISNULL ISNULL",
+                null_test(null_test(a(7), IsNull, 9), IsNull, 16),
+            ),
+            (
+                "SELECT a NOTNULL IS NULL",
+                null_test(null_test(a(7), IsNotNull, 9), IsNull, 17),
+            ),
+            (
+                "SELECT a IS NULL ISNULL",
+                null_test(null_test(a(7), IsNull, 9), IsNull, 17),
+            ),
+            // A comparison binds tighter than IS; a postfix form is a whole
+            // operand of what follows it.
+            (
+                "SELECT a = b IS NULL",
+                null_test(bin("=", a(7), b(11), 9), IsNull, 13),
+            ),
+            (
+                "SELECT a IS NULL = b",
+                bin("=", null_test(a(7), IsNull, 9), b(19), 17),
+            ),
+            (
+                "SELECT a ISNULL = b",
+                bin("=", null_test(a(7), IsNull, 9), b(18), 16),
+            ),
+            (
+                "SELECT a + b is null",
+                null_test(bin("+", a(7), b(11), 9), IsNull, 13),
+            ),
+            (
+                "SELECT a IS NULL + 1",
+                bin("+", null_test(a(7), IsNull, 9), int(1, 19), 17),
+            ),
+            (
+                "SELECT a IS NULL || b",
+                bin("||", null_test(a(7), IsNull, 9), b(20), 17),
+            ),
+            (
+                "SELECT a < b IS DISTINCT FROM c",
+                distinct(AexprDistinct, bin("<", a(7), b(11), 9), c(30), 13),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM b = c",
+                distinct(AexprDistinct, a(7), bin("=", b(26), c(30), 28), 9),
+            ),
+            (
+                "SELECT a < b IS DISTINCT FROM c < d",
+                distinct(
+                    AexprDistinct,
+                    bin("<", a(7), b(11), 9),
+                    bin("<", c(30), d(34), 32),
+                    13,
+                ),
+            ),
+            // UMINUS binds tighter than IS; NOT, AND and OR less tightly.
+            (
+                "SELECT - a IS NULL",
+                null_test(op("-", None, a(9), 7), IsNull, 11),
+            ),
+            ("SELECT NOT a IS NULL", not(null_test(a(11), IsNull, 13), 7)),
+            ("SELECT NOT a isnull", not(null_test(a(11), IsNull, 13), 7)),
+            (
+                "SELECT a IS NULL AND b",
+                and(vec![null_test(a(7), IsNull, 9), b(21)], 17),
+            ),
+            (
+                "SELECT a AND b IS NULL",
+                and(vec![a(7), null_test(b(13), IsNull, 15)], 9),
+            ),
+            (
+                "SELECT a OR b isnull",
+                or(vec![a(7), null_test(b(12), IsNull, 14)], 9),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM b AND c",
+                and(vec![distinct(AexprDistinct, a(7), b(26), 9), c(32)], 28),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM NOT b",
+                distinct(AexprDistinct, a(7), not(b(30), 26), 9),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM NOT b IS NULL",
+                distinct(
+                    AexprDistinct,
+                    a(7),
+                    not(null_test(b(30), IsNull, 32), 26),
+                    9,
+                ),
+            ),
+            (
+                "SELECT a IS DISTINCT FROM - b",
+                distinct(AexprDistinct, a(7), op("-", None, b(28), 26), 9),
+            ),
+            // `::` binds tighter than everything, but a postfix form is
+            // whole before it: `(a IS NULL)::int`.
+            (
+                "SELECT a IS NULL::int",
+                int4_cast(null_test(a(7), IsNull, 9), 18, 16),
+            ),
+            (
+                "SELECT a IS NULL::int IS NULL",
+                null_test(int4_cast(null_test(a(7), IsNull, 9), 18, 16), IsNull, 22),
+            ),
+            (
+                "SELECT a IS NOT DOCUMENT::int",
+                int4_cast(not(is_document(a(7), 9), 9), 26, 24),
+            ),
+            ("SELECT (a IS NULL)", null_test(a(8), IsNull, 10)),
+        ] {
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// `IS` is a `BARE_LABEL` keyword: with nothing pending that binds less
+    /// tightly than IS, and the target ending right after it, it is the
+    /// label (the AND rule). `ISNULL` and `NOTNULL` after an operand are
+    /// always the operator. A label may follow a postfix form.
+    #[test]
+    fn is_after_a_whole_target_is_its_label() {
+        use NullTestType::{IsNotNull, IsNull};
+        for (sql, name, want) in [
+            ("SELECT a IS", "is", col("a", 7)),
+            ("SELECT 1 is", "is", int(1, 7)),
+            ("SELECT a is;", "is", col("a", 7)),
+            ("SELECT a is, b", "is", col("a", 7)),
+            (
+                "SELECT a < b is",
+                "is",
+                bin("<", col("a", 7), col("b", 11), 9),
+            ),
+            (
+                "SELECT a = b is",
+                "is",
+                bin("=", col("a", 7), col("b", 11), 9),
+            ),
+            (
+                "SELECT a + b is",
+                "is",
+                bin("+", col("a", 7), col("b", 11), 9),
+            ),
+            (
+                "SELECT a OPERATOR(+) b is",
+                "is",
+                qop(&["+"], Some(col("a", 7)), col("b", 21), 9),
+            ),
+            (
+                "SELECT a IS NULL is",
+                "is",
+                null_test(col("a", 7), IsNull, 9),
+            ),
+            ("SELECT a IS NULL x", "x", null_test(col("a", 7), IsNull, 9)),
+            ("SELECT 1 isnull x", "x", null_test(int(1, 7), IsNull, 9)),
+            (
+                "SELECT a IS NULL NULL",
+                "null",
+                null_test(col("a", 7), IsNull, 9),
+            ),
+            (
+                "SELECT a IS NOT NULL NOT",
+                "not",
+                null_test(col("a", 7), IsNotNull, 9),
+            ),
+            (
+                "SELECT a IS NFC NORMALIZED x",
+                "x",
+                is_normalized(col("a", 7), Some(("NFC", 12)), 9),
+            ),
+        ] {
+            assert_eq!(label(sql), Ok(name.to_owned()), "{sql}");
+            assert_eq!(value(sql), Ok(want), "{sql}");
+        }
+    }
+
+    /// The oracle rejects each one at the byte named.
+    #[test]
+    fn invalid_is_forms_are_syntax_errors() {
+        for (sql, offset) in [
+            ("SELECT a IS NOT", 15),
+            ("SELECT a IS NOT DISTINCT", 24),
+            ("SELECT a IS DISTINCT", 20),
+            ("SELECT a IS DISTINCT b", 21),
+            ("SELECT a IS NOT DISTINCT b", 25),
+            ("SELECT a IS DISTINCT FROM", 25),
+            ("SELECT a IS NFC", 15),
+            ("SELECT a IS NOT NFC", 19),
+            ("SELECT a IS BOGUS NORMALIZED", 12),
+            ("SELECT a IS NOT NOT NULL", 16),
+            // `NOT` before `LIKE` is `NOT_LA`, which no IS form takes.
+            ("SELECT a IS NOT LIKE b", 12),
+            ("SELECT 1 is is", 12),
+            ("SELECT a is x", 12),
+            // Nothing pending binds less tightly than IS only after the
+            // reductions: under OR or NOT, `is` is the operator.
+            ("SELECT a OR b is", 16),
+            ("SELECT NOT a is", 15),
+            ("SELECT a OR b is, c", 16),
+            ("SELECT (a is)", 12),
+            ("SELECT a[b is]", 13),
+            ("SELECT CAST(a is AS int)", 17),
+            // IS DISTINCT FROM is %nonassoc with every IS form.
+            ("SELECT a IS DISTINCT FROM b IS NULL", 28),
+            ("SELECT a IS DISTINCT FROM b IS", 28),
+            ("SELECT a IS DISTINCT FROM b ISNULL", 28),
+            ("SELECT a IS DISTINCT FROM b IS DISTINCT FROM c", 28),
+            ("SELECT a IS NOT DISTINCT FROM b IS NOT NULL", 32),
+            ("SELECT a IS DISTINCT FROM - b IS NULL", 30),
+            // No subquery_Op: ANY and ALL start no a_expr.
+            ("SELECT a IS DISTINCT FROM ANY (b)", 26),
+            // A postfix form is no c_expr, so no indirection follows it.
+            ("SELECT a IS NULL[1]", 16),
+            ("SELECT a ISNULL[1]", 15),
+            ("SELECT a IS NULL.b", 16),
+            ("SELECT a IS NULL .5", 17),
+        ] {
+            syntax_at(sql, offset);
+        }
+    }
+
+    /// `IS [NOT] JSON ...` (`json_predicate_type_constraint`) is M2e: valid,
+    /// not built, so Unsupported at the `IS`, never Syntax and never Ok.
+    #[test]
+    fn is_json_stays_unsupported() {
+        for (sql, offset) in [
+            ("SELECT a IS JSON", 9),
+            ("SELECT a is json", 9),
+            ("SELECT a IS NOT JSON", 9),
+            ("SELECT a IS JSON OBJECT", 9),
+            ("SELECT a IS NOT JSON ARRAY", 9),
+            ("SELECT a IS JSON garbage", 9),
+            ("SELECT a OR b IS JSON", 14),
+            ("SELECT a IS NULL IS JSON", 17),
         ] {
             unsupported_at(sql, offset);
         }
@@ -1875,7 +2568,7 @@ mod tests {
     }
 
     /// What this slice does not build stays Unsupported:
-    /// - the other operators (`IS`, `LIKE`, ...);
+    /// - the other operators (`LIKE`, `IN`, ...);
     /// - `MathOp sub_type` (`1 + ANY (...)`, `SOME`, `ALL`): the oracle
     ///   accepts it, so never the syntax error `ANY` is at an expression
     ///   start;
@@ -1908,8 +2601,8 @@ mod tests {
             ("SELECT a || b collate", 14),
             ("SELECT a = ANY (b)", 9),
             ("SELECT a || some (b)", 9),
-            ("SELECT a < b is null", 13),
-            ("SELECT - 1 is null", 11),
+            ("SELECT a < b not in (c)", 13),
+            ("SELECT - 1 like b", 11),
             ("SELECT 1 + any(array[1])", 9),
             ("SELECT 1 * some(array[1])", 9),
             ("SELECT 1 - all(array[1])", 9),
@@ -2010,6 +2703,26 @@ mod tests {
         assert_eq!(limit("SELECT NOT NOT a", 1), Some(11));
         assert_eq!(limit("SELECT NOT NOT a", 2), None);
         assert_eq!(limit("SELECT NOT between", 0), Some(7));
+        // M2d-5: a postfix IS form is one node over its operand and opens
+        // no level; IS NOT DOCUMENT and IS NOT NORMALIZED are two (a NOT
+        // over the node). IS DISTINCT FROM is one node, like `=`.
+        assert_eq!(limit("SELECT a IS NULL", 0), Some(9));
+        assert_eq!(limit("SELECT a IS NULL", 1), None);
+        assert_eq!(limit("SELECT a ISNULL ISNULL", 1), Some(16));
+        assert_eq!(limit("SELECT a ISNULL ISNULL", 2), None);
+        assert_eq!(limit("SELECT a IS TRUE IS NULL", 1), Some(17));
+        assert_eq!(limit("SELECT a IS NOT DOCUMENT", 1), Some(9));
+        assert_eq!(limit("SELECT a IS NOT DOCUMENT", 2), None);
+        assert_eq!(limit("SELECT a IS NOT NFC NORMALIZED", 1), Some(9));
+        assert_eq!(limit("SELECT a IS NOT NFC NORMALIZED", 2), None);
+        assert_eq!(limit("SELECT a IS NFC NORMALIZED", 1), None);
+        assert_eq!(limit("SELECT a IS DISTINCT FROM b", 0), Some(9));
+        assert_eq!(limit("SELECT a IS DISTINCT FROM b", 1), None);
+        assert_eq!(limit("SELECT a = b IS NULL", 1), Some(13));
+        assert_eq!(limit("SELECT a = b IS NULL", 2), None);
+        // A cast after a postfix form wraps it: `(a IS NULL)::t` is two.
+        assert_eq!(limit("SELECT a IS NULL::t", 1), Some(16));
+        assert_eq!(limit("SELECT a IS NULL::t", 2), None);
         // 5000 terms are one flat AND, one high, built without recursion.
         let chain = format!("SELECT a{}", " AND a".repeat(4999));
         assert_eq!(limit(&chain, 1), None);
@@ -2087,6 +2800,18 @@ mod tests {
     /// - `and_paren_left`: `(((a AND a) AND a) AND a)`, `n` levels, one
     ///   flat AND, one high;
     /// - `and_paren_right`: `(a AND (a AND (...a)))`, `n` levels, `n` nodes.
+    /// - `is_null_chain`, `isnull_chain`: `a IS NULL IS NULL ...` and
+    ///   `a ISNULL ISNULL ...`, `n` postfix forms, `n` nodes, no level;
+    /// - `is_not_document_chain`: `a IS NOT DOCUMENT IS NOT DOCUMENT ...`,
+    ///   `n` forms, two nodes each (a NOT over the XmlExpr);
+    /// - `paren_is_null`: `((a IS NULL) IS NULL ...)`, `n` levels, `n` nodes;
+    /// - `paren_distinct`: `(a IS DISTINCT FROM (a IS DISTINCT FROM (...a)))`,
+    ///   `n` levels, `n` nodes;
+    /// - `not_paren_is_null`: `NOT (NOT (... a IS NULL))`, two levels per
+    ///   repeat;
+    /// - `typmod_is_null`: `a IS NULL::t(a IS NULL::t(...a))`, a cast over a
+    ///   postfix form whose modifier holds the next one: one level per
+    ///   repeat, and the tree is one higher than the repeats.
     fn deep_sql(case: &str) -> String {
         let (shape, n) = case.split_once(' ').expect("case");
         let n: usize = n.parse().expect("n");
@@ -2131,6 +2856,13 @@ mod tests {
             "not_paren" => nest("NOT (", "a", ")", n / 2),
             "and_paren_left" => nest("(", "a", " AND a)", n),
             "and_paren_right" => nest("(a AND ", "a", ")", n),
+            "is_null_chain" => format!("a{}", " IS NULL".repeat(n)),
+            "isnull_chain" => format!("a{}", " ISNULL".repeat(n)),
+            "is_not_document_chain" => format!("a{}", " IS NOT DOCUMENT".repeat(n)),
+            "paren_is_null" => nest("(", "a", " IS NULL)", n),
+            "paren_distinct" => nest("(a IS DISTINCT FROM ", "a", ")", n),
+            "not_paren_is_null" => nest("NOT (", "a IS NULL", ")", n / 2),
+            "typmod_is_null" => nest("a IS NULL::t(", "a", ")", n),
             _ => panic!("shape {shape:?}"),
         };
         format!("SELECT {body}")
@@ -2248,6 +2980,18 @@ mod tests {
             // 256 levels; the left AND flattens, so one node.
             ("and_paren_left", max),
             ("and_paren_right", max),
+            // M2d-5: 256 postfix forms are 256 high; IS NOT DOCUMENT is two
+            // nodes a form, so 128.
+            ("is_null_chain", max),
+            ("isnull_chain", max),
+            ("is_not_document_chain", max / 2),
+            ("paren_is_null", max),
+            ("paren_distinct", max),
+            // A repeat is a NOT and a `(`: two levels, so 128 repeats.
+            ("not_paren_is_null", max),
+            // n repeats are n levels and n + 1 high: the tree bound stops
+            // the 256th.
+            ("typmod_is_null", max - 1),
         ] {
             assert_eq!(
                 outcome_in_child(&format!("{shape} {at_bound}")),
@@ -2256,7 +3000,11 @@ mod tests {
             );
             let past = if matches!(
                 shape,
-                "subscript_minus" | "minus_paren" | "qual_paren" | "not_paren"
+                "subscript_minus"
+                    | "minus_paren"
+                    | "qual_paren"
+                    | "not_paren"
+                    | "not_paren_is_null"
             ) {
                 at_bound + 2
             } else {
@@ -2306,6 +3054,15 @@ mod tests {
         );
         // M2d-4: the 257th prefix NOT.
         assert_eq!(outcome_in_child("not_chain 100000"), limit_at(7 + 4 * max));
+        // M2d-5: the 257th IS NULL and the 257th ISNULL (their height).
+        assert_eq!(
+            outcome_in_child("is_null_chain 100000"),
+            limit_at(7 + 2 + 8 * max)
+        );
+        assert_eq!(
+            outcome_in_child("isnull_chain 100000"),
+            limit_at(7 + 2 + 7 * max)
+        );
         // A flat AND or OR has no bound on its terms: 5000 and 10^5 terms
         // build iteratively, one or two high, and drop on the small stack.
         for shape in ["and_chain", "or_chain", "and_not_chain", "or_and_chain"] {

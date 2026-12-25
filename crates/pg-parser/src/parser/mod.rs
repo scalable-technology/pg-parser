@@ -1389,10 +1389,10 @@ mod tests {
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             ("SELECT current_date", 7),
-            ("SELECT 1 isnull", 9),
+            ("SELECT 1 between b and c", 9),
             ("SELECT 1 like b", 9),
             ("SELECT 1 in (1)", 9),
-            ("SELECT 1 is null", 9),
+            ("SELECT 1 ilike b", 9),
             ("SELECT 1 abort from t", 15),
             ("SELECT 1; SELECT 'x'::int like 1; SELECT 1 1", 26),
         ] {
