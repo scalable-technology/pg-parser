@@ -64,6 +64,37 @@
 //! Every ordered pair is generated, so each pair is tested in both orders
 //! (`a + b * c` and `a * b + c`), and each form against itself (`a < b < c`).
 //!
+//! # Keywords after a form (M2d-1b)
+//!
+//! A third family, [`every_keyword_after_every_form`]: each form's plain
+//! single expression `X` (as above), then each of the 491 keywords of
+//! `third_party/libpg_query/kwlist.h`, as kwlist.h spells it (lower case)
+//! and in upper case, in two variants:
+//!
+//! - **bare**: `SELECT X kw`: `SELECT a + b at`, `SELECT a IS NULL AND`.
+//! - **completed**: `SELECT X kw n`, where `n` is the next operand name:
+//!   `SELECT a + b at c`, `SELECT a IS NULL AND b`, `SELECT - a like b`.
+//!
+//! Why: M2d-1 found that `SELECT 1 + 2 at` is a syntax error in the oracle
+//! while `SELECT 1 at` is an alias. AT binds tighter than `+`, so it takes
+//! the right operand, and the label reading is gone. Every later M2d slice
+//! turns keywords into operators (AND, OR, IS, LIKE, BETWEEN, IN, COLLATE,
+//! AT), and each one moves this line between "the target's bare label" and
+//! "an operator over the operand". The bare variant catches a label that
+//! pg-parser keeps where the oracle has none. The completed variant gives
+//! the keyword an operand, so the statement is whole either way: an
+//! operator keyword (`AND b`, `LIKE b`, `COLLATE b`, `AS b`, `FROM b`)
+//! is accepted with a tree to compare, and a label followed by a stray
+//! name (`SELECT a + b abort c`) must be rejected; a parser that reads
+//! one keyword too many, or too few, shows as a fail-open or a mismatch.
+//! The next operand is a column name, not `1`, because a name completes
+//! more keywords: `AS c`, `COLLATE c` (`any_name`) and `FROM c` are valid,
+//! `AS 1`, `COLLATE 1` and `FROM 1` are not.
+//!
+//! 62 forms x 491 keywords x 2 spellings x 2 variants = 121768 cases,
+//! 1964 a form. Every case runs (no sampling): about 6 s on a debug build
+//! (aarch64), so no sampling rule is needed.
+//!
 //! Cases the oracle rejects stay in, unchanged: both rejecting is `equal`,
 //! and they are the cases that catch a fail-open once the grammar exists.
 //! Every case is a complete statement: a sweep of prefixes cannot see a
@@ -79,6 +110,10 @@
 //!   per form (all op2 forms and the form alone, both variants: 126 cases a
 //!   line) plus
 //!   `total unsupported=<n>`.
+//! - The keyword family has its own lines in the same file:
+//!   `kw:<id> unsupported=<n>` per form (1964 cases a line) and
+//!   `kw:total unsupported=<n>`, with the same gate and ratchet. One line
+//!   per form, so the slice that builds a form lowers that form's line.
 //!
 //! **"May only go down".** The baseline is a ratchet, like
 //! `corpus/keyword-contexts-baseline.txt`: a count above its line fails; a
@@ -112,6 +147,8 @@ use pg_parser_oracle::{classify, Outcome};
 
 const BASELINE: &str = include_str!("../../../corpus/operator-pairs-baseline.txt");
 const BASELINE_PATH: &str = "corpus/operator-pairs-baseline.txt";
+const KWLIST: &str = include_str!("../../../third_party/libpg_query/kwlist.h");
+const KEYWORD_COUNT: usize = 491;
 
 /// Which operands a form takes. See the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,7 +346,15 @@ fn case_sql(op1: &Form, op2: &Form, variant: Variant) -> String {
 /// The statement for one form alone in one variant: plain `SELECT X`, paren
 /// `SELECT (X)`, where `X` is the form with all its operands.
 fn case_single(op: &Form, variant: Variant) -> String {
-    let mut names = Names(0);
+    let x = single_expr(op, &mut Names(0));
+    match variant {
+        Variant::Plain => format!("SELECT {x}"),
+        Variant::Paren => format!("SELECT ({x})"),
+    }
+}
+
+/// The form with all its operands, `X [r]`, taking names from `names`.
+fn single_expr(op: &Form, names: &mut Names) -> String {
     let mut x = String::new();
     if op.shape.takes_left() {
         x.push_str(&names.next());
@@ -320,14 +365,84 @@ fn case_single(op: &Form, variant: Variant) -> String {
         x.push(' ');
         x.push_str(&names.next());
     }
-    match variant {
-        Variant::Plain => format!("SELECT {x}"),
-        Variant::Paren => format!("SELECT ({x})"),
-    }
+    x
 }
 
 /// Cases per baseline line: every op2 and the form alone, in each variant.
 const PER_OP1: usize = (FORMS.len() + 1) * VARIANTS.len();
+
+/// The two ways the keyword family writes a keyword after a form. See the
+/// module doc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KwVariant {
+    Bare,
+    Completed,
+}
+
+const KW_VARIANTS: [KwVariant; 2] = [KwVariant::Bare, KwVariant::Completed];
+
+/// How the keyword is spelled: as kwlist.h has it, or in upper case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spelling {
+    Lower,
+    Upper,
+}
+
+const SPELLINGS: [Spelling; 2] = [Spelling::Lower, Spelling::Upper];
+
+impl Spelling {
+    fn write(self, kw: &str) -> String {
+        match self {
+            Spelling::Lower => kw.to_owned(),
+            Spelling::Upper => kw.to_ascii_uppercase(),
+        }
+    }
+}
+
+/// The kwlist.h categories, in the order the keyword table prints them.
+const CATEGORIES: [&str; 4] = [
+    "UNRESERVED_KEYWORD",
+    "COL_NAME_KEYWORD",
+    "TYPE_FUNC_NAME_KEYWORD",
+    "RESERVED_KEYWORD",
+];
+
+/// Cases per `kw:` baseline line: every keyword, spelling and variant.
+const PER_FORM_KW: usize = KEYWORD_COUNT * SPELLINGS.len() * KW_VARIANTS.len();
+
+/// The statement for one form, then one keyword, in one variant:
+/// `SELECT X kw` or `SELECT X kw n` with `n` the next operand name.
+fn case_keyword(op: &Form, kw: &str, variant: KwVariant) -> String {
+    let mut names = Names(0);
+    let x = single_expr(op, &mut names);
+    match variant {
+        KwVariant::Bare => format!("SELECT {x} {kw}"),
+        KwVariant::Completed => format!("SELECT {x} {kw} {}", names.next()),
+    }
+}
+
+/// `(name, category)` of every `PG_KEYWORD(...)` line of kwlist.h, in
+/// order (the same reading as `keyword_contexts.rs`).
+fn kwlist_keywords() -> Vec<(String, String)> {
+    KWLIST
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("PG_KEYWORD("))
+        .map(|rest| {
+            let fields: Vec<&str> = rest
+                .split_once(')')
+                .unwrap_or_else(|| panic!("no `)` in kwlist entry {rest:?}"))
+                .0
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let name = fields[0]
+                .strip_prefix('"')
+                .and_then(|n| n.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("unquoted kwlist name {rest:?}"));
+            (name.to_owned(), fields[2].to_owned())
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts {
@@ -432,14 +547,7 @@ impl Tally {
         if oracle_ok {
             *ok += 1;
         }
-        let detail = match o {
-            Outcome::Mismatch(d) => Some(format!("mismatch: {d}")),
-            Outcome::FailOpen(d) => Some(format!("fail-open: {d}")),
-            Outcome::Depth => Some("depth: RecursionLimit on a shallow case".to_owned()),
-            Outcome::OracleError(d) => Some(format!("oracle-error: {d}")),
-            Outcome::Equal | Outcome::Unsupported => None,
-        };
-        if let Some(d) = detail {
+        if let Some(d) = failure_detail(o) {
             let op2 = op2.map_or("single", |i| FORMS[i].id);
             self.failures
                 .push(format!("{} {op2} {sql:?}: {d}", FORMS[op1].id));
@@ -447,20 +555,135 @@ impl Tally {
     }
 
     fn total(&self) -> Counts {
-        let mut sum = Counts::default();
-        for c in &self.by_op1 {
-            sum.sum(c);
-        }
-        sum
+        sum_counts(&self.by_op1)
     }
 }
 
+/// The failure line for a failing outcome; `None` for equal and
+/// unsupported.
+fn failure_detail(o: &Outcome) -> Option<String> {
+    match o {
+        Outcome::Mismatch(d) => Some(format!("mismatch: {d}")),
+        Outcome::FailOpen(d) => Some(format!("fail-open: {d}")),
+        Outcome::Depth => Some("depth: RecursionLimit on a shallow case".to_owned()),
+        Outcome::OracleError(d) => Some(format!("oracle-error: {d}")),
+        Outcome::Equal | Outcome::Unsupported => None,
+    }
+}
+
+fn sum_counts(counts: &[Counts]) -> Counts {
+    let mut sum = Counts::default();
+    for c in counts {
+        sum.sum(c);
+    }
+    sum
+}
+
+/// Every count of the keyword family: per form (the `kw:` baseline lines),
+/// and per keyword category, spelling and variant.
+struct KwTally {
+    by_form: Vec<Counts>,
+    /// `[category][spelling][variant]`, in [`CATEGORIES`], [`SPELLINGS`]
+    /// and [`KW_VARIANTS`] order, with the oracle accepts among them.
+    by_class: [[[Counts; 2]; 2]; 4],
+    oracle_ok_by_class: [[[usize; 2]; 2]; 4],
+    /// One line per failing case, for the failure message.
+    failures: Vec<String>,
+}
+
+impl KwTally {
+    fn new() -> Self {
+        KwTally {
+            by_form: vec![Counts::default(); FORMS.len()],
+            by_class: [[[Counts::default(); 2]; 2]; 4],
+            oracle_ok_by_class: [[[0; 2]; 2]; 4],
+            failures: Vec::new(),
+        }
+    }
+
+    /// Count one case: form `op` then a keyword of `category`.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        op: usize,
+        category: usize,
+        spelling: Spelling,
+        variant: KwVariant,
+        sql: &str,
+        oracle_ok: bool,
+        o: &Outcome,
+    ) {
+        self.by_form[op].add(oracle_ok, o);
+        let s = SPELLINGS
+            .iter()
+            .position(|&x| x == spelling)
+            .unwrap_or_else(|| panic!("{spelling:?} not in SPELLINGS"));
+        let v = KW_VARIANTS
+            .iter()
+            .position(|&x| x == variant)
+            .unwrap_or_else(|| panic!("{variant:?} not in KW_VARIANTS"));
+        self.by_class[category][s][v].add(oracle_ok, o);
+        if oracle_ok {
+            self.oracle_ok_by_class[category][s][v] += 1;
+        }
+        if let Some(d) = failure_detail(o) {
+            self.failures
+                .push(format!("kw:{} {sql:?}: {d}", FORMS[op].id));
+        }
+    }
+}
+
+/// The two families the baseline file pins, each with one line per form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    /// The pair and single-form cases: `<id>` and `total`.
+    Pairs,
+    /// The keyword-after-form cases: `kw:<id>` and `kw:total`.
+    Keywords,
+}
+
+const FAMILIES: [Family; 2] = [Family::Pairs, Family::Keywords];
+
+impl Family {
+    /// The baseline key of a form id (or of `total`) in this family.
+    fn key(self, id: &str) -> String {
+        match self {
+            Family::Pairs => id.to_owned(),
+            Family::Keywords => format!("kw:{id}"),
+        }
+    }
+
+    /// The family a key belongs to, and the key without its prefix.
+    fn of_key(key: &str) -> (Family, &str) {
+        match key.strip_prefix("kw:") {
+            Some(id) => (Family::Keywords, id),
+            None => (Family::Pairs, key),
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Family::Pairs => 0,
+            Family::Keywords => 1,
+        }
+    }
+}
+
+/// The pinned `unsupported` counts, per form, of each family.
+#[derive(Debug, PartialEq, Eq)]
+struct Baseline {
+    pairs: Vec<usize>,
+    keywords: Vec<usize>,
+}
+
 /// The baseline file: `<op1-id> unsupported=<n>` per form, then
-/// `total unsupported=<n>`. Blank lines and `#` comments are skipped. Every
-/// id must appear once, no other id may appear, and `total` must be the sum.
-fn parse_baseline(text: &str) -> Result<Vec<usize>, String> {
-    let mut counts: Vec<Option<usize>> = vec![None; FORMS.len()];
-    let mut total = None;
+/// `total unsupported=<n>`, and the same with a `kw:` prefix for the
+/// keyword family. Blank lines and `#` comments are skipped. Every key must
+/// appear once, no other key may appear, and each `total` must be the sum
+/// of its family's lines.
+fn parse_baseline(text: &str) -> Result<Baseline, String> {
+    let mut counts: [Vec<Option<usize>>; 2] = [vec![None; FORMS.len()], vec![None; FORMS.len()]];
+    let mut totals: [Option<usize>; 2] = [None, None];
     for (no, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -472,47 +695,66 @@ fn parse_baseline(text: &str) -> Result<Vec<usize>, String> {
                 no + 1
             )
         };
-        let (id, value) = line.split_once(' ').ok_or_else(bad)?;
+        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
         let n: usize = value
             .trim()
             .strip_prefix("unsupported=")
             .and_then(|n| n.parse().ok())
             .ok_or_else(bad)?;
+        let (family, id) = Family::of_key(key);
+        let f = family.index();
         let slot = if id == "total" {
-            &mut total
+            &mut totals[f]
         } else {
             let i = FORMS
                 .iter()
                 .position(|f| f.id == id)
-                .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown form id {id:?}", no + 1))?;
-            &mut counts[i]
+                .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown form id {key:?}", no + 1))?;
+            &mut counts[f][i]
         };
         if slot.replace(n).is_some() {
-            return Err(format!("{BASELINE_PATH}:{}: {id} appears twice", no + 1));
+            return Err(format!("{BASELINE_PATH}:{}: {key} appears twice", no + 1));
         }
     }
-    let counts: Vec<usize> = counts
-        .into_iter()
-        .zip(FORMS)
-        .map(|(n, f)| n.ok_or_else(|| format!("{BASELINE_PATH}: no line for {}", f.id)))
-        .collect::<Result<_, _>>()?;
-    let total = total.ok_or_else(|| format!("{BASELINE_PATH}: no `total` line"))?;
-    let sum: usize = counts.iter().sum();
-    if total != sum {
-        return Err(format!(
-            "{BASELINE_PATH}: total={total} but the lines sum to {sum}"
-        ));
+    let mut pinned: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for family in FAMILIES {
+        let f = family.index();
+        let lines: Vec<usize> = counts[f]
+            .iter()
+            .zip(FORMS)
+            .map(|(n, form)| {
+                n.ok_or_else(|| format!("{BASELINE_PATH}: no line for {}", family.key(form.id)))
+            })
+            .collect::<Result<_, _>>()?;
+        let total_key = family.key("total");
+        let total = totals[f].ok_or_else(|| format!("{BASELINE_PATH}: no `{total_key}` line"))?;
+        let sum: usize = lines.iter().sum();
+        if total != sum {
+            return Err(format!(
+                "{BASELINE_PATH}: {total_key}={total} but its lines sum to {sum}"
+            ));
+        }
+        pinned[f] = lines;
     }
-    Ok(counts)
+    let [pairs, keywords] = pinned;
+    Ok(Baseline { pairs, keywords })
 }
 
-/// Apply the gate: `Err` lists every failure; `Ok` lists the notices (a
-/// count that fell below its baseline line).
-fn gate(tally: &Tally, baseline: &[usize]) -> Result<Vec<String>, Vec<String>> {
+/// Apply the gate to one family: `by_form` holds its counts per form,
+/// `case_failures` its failing cases, `baseline` its pinned lines. `Err`
+/// lists every failure; `Ok` lists the notices (a count that fell below its
+/// baseline line).
+fn gate(
+    family: Family,
+    by_form: &[Counts],
+    case_failures: &[String],
+    baseline: &[usize],
+) -> Result<Vec<String>, Vec<String>> {
     let mut failures = Vec::new();
     let mut notices = Vec::new();
-    for ((form, counts), &pinned) in FORMS.iter().zip(&tally.by_op1).zip(baseline) {
-        let id = form.id;
+    let total = family.key("total");
+    for ((form, counts), &pinned) in FORMS.iter().zip(by_form).zip(baseline) {
+        let id = family.key(form.id);
         if counts.failures() > 0 {
             failures.push(format!(
                 "{id}: mismatch={} fail-open={} depth={} oracle-error={} (must be 0)",
@@ -526,12 +768,12 @@ fn gate(tally: &Tally, baseline: &[usize]) -> Result<Vec<String>, Vec<String>> {
             ));
         } else if counts.unsupported < pinned {
             notices.push(format!(
-                "NOTICE {id}: unsupported={} is below baseline={pinned}: lower {BASELINE_PATH} to `{id} unsupported={}` (and its total) in this slice",
+                "NOTICE {id}: unsupported={} is below baseline={pinned}: lower {BASELINE_PATH} to `{id} unsupported={}` (and `{total}`) in this slice",
                 counts.unsupported, counts.unsupported
             ));
         }
     }
-    failures.extend(tally.failures.iter().take(50).cloned());
+    failures.extend(case_failures.iter().take(50).cloned());
     if failures.is_empty() {
         Ok(notices)
     } else {
@@ -560,33 +802,84 @@ fn run_sweep() -> Tally {
     tally
 }
 
+fn run_keyword_sweep() -> KwTally {
+    let keywords = kwlist_keywords();
+    let mut tally = KwTally::new();
+    for (i, op) in FORMS.iter().enumerate() {
+        for (name, category) in &keywords {
+            let c = CATEGORIES
+                .iter()
+                .position(|k| k == category)
+                .unwrap_or_else(|| panic!("{name}: unknown kwlist category {category}"));
+            for spelling in SPELLINGS {
+                let kw = spelling.write(name);
+                for variant in KW_VARIANTS {
+                    let sql = case_keyword(op, &kw, variant);
+                    let oracle = pg_query::parse(&sql).map(|r| r.protobuf);
+                    let pure = pg_parser::parse(&sql).map(|r| r.protobuf);
+                    let outcome = classify(&sql, &oracle, &pure);
+                    tally.record(i, c, spelling, variant, &sql, oracle.is_ok(), &outcome);
+                }
+            }
+        }
+    }
+    tally
+}
+
+fn print_keyword_tables(tally: &KwTally) {
+    header("kw: form");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        row(&Family::Keywords.key(form.id), c);
+    }
+    row("kw:total", &sum_counts(&tally.by_form));
+    println!();
+    println!("per keyword category, spelling and variant: cases, oracle accepts");
+    header("kw: class");
+    for (c, category) in CATEGORIES.iter().enumerate() {
+        for (s, spelling) in SPELLINGS.iter().enumerate() {
+            for (v, variant) in KW_VARIANTS.iter().enumerate() {
+                let counts = &tally.by_class[c][s][v];
+                let label = format!(
+                    "{}/{spelling:?}/{variant:?} ok={}/{}",
+                    category.trim_end_matches("_KEYWORD").to_ascii_lowercase(),
+                    tally.oracle_ok_by_class[c][s][v],
+                    counts.total()
+                );
+                row(&label, counts);
+            }
+        }
+    }
+}
+
+fn header(first: &str) {
+    println!(
+        "{first:<44} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
+        "equal",
+        "both-reject",
+        "unsupported",
+        "(oracle-ok)",
+        "mismatch",
+        "fail-open",
+        "depth",
+        "oracle-error"
+    );
+}
+
+fn row(label: &str, c: &Counts) {
+    println!(
+        "{label:<44} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
+        c.equal,
+        c.both_reject,
+        c.unsupported,
+        c.unsupported_oracle_ok,
+        c.mismatch,
+        c.fail_open,
+        c.depth,
+        c.oracle_error
+    );
+}
+
 fn print_tables(tally: &Tally) {
-    let header = |first: &str| {
-        println!(
-            "{first:<32} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
-            "equal",
-            "both-reject",
-            "unsupported",
-            "(oracle-ok)",
-            "mismatch",
-            "fail-open",
-            "depth",
-            "oracle-error"
-        );
-    };
-    let row = |label: &str, c: &Counts| {
-        println!(
-            "{label:<32} {:>6} {:>11} {:>11} {:>11} {:>8} {:>9} {:>5} {:>12}",
-            c.equal,
-            c.both_reject,
-            c.unsupported,
-            c.unsupported_oracle_ok,
-            c.mismatch,
-            c.fail_open,
-            c.depth,
-            c.oracle_error
-        );
-    };
     header("op1");
     for (form, c) in FORMS.iter().zip(&tally.by_op1) {
         row(form.id, c);
@@ -634,7 +927,7 @@ fn form_table_is_well_formed() {
             f.id
         );
         assert!(
-            f.id != "total" && !f.id.contains(' '),
+            f.id != "total" && !f.id.contains(' ') && !f.id.starts_with("kw:"),
             "form id {:?} cannot be a baseline id",
             f.id
         );
@@ -778,7 +1071,12 @@ fn every_operator_pair() {
     let singles: usize = tally.single.iter().map(Counts::total).sum();
     assert_eq!(singles, FORMS.len() * VARIANTS.len(), "single-form cases");
 
-    match gate(&tally, &baseline) {
+    match gate(
+        Family::Pairs,
+        &tally.by_op1,
+        &tally.failures,
+        &baseline.pairs,
+    ) {
         Ok(notices) => {
             for n in notices {
                 println!("{n}");
@@ -788,59 +1086,225 @@ fn every_operator_pair() {
     }
 }
 
-/// The baseline file itself is well formed and covers every form id.
+/// The keyword cases compose as the module doc says.
+#[test]
+fn keyword_cases_compose_as_documented() {
+    let by_id = |id: &str| {
+        FORMS
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("no form {id}"))
+    };
+    let cases = [
+        ("plus", "at", "SELECT a + b at", "SELECT a + b at c"),
+        ("neg", "LIKE", "SELECT - a LIKE", "SELECT - a LIKE b"),
+        (
+            "is-null",
+            "and",
+            "SELECT a IS NULL and",
+            "SELECT a IS NULL and b",
+        ),
+        (
+            "between",
+            "COLLATE",
+            "SELECT a BETWEEN b AND c COLLATE",
+            "SELECT a BETWEEN b AND c COLLATE d",
+        ),
+        (
+            "in",
+            "as",
+            "SELECT a IN (b, c) as",
+            "SELECT a IN (b, c) as d",
+        ),
+        (
+            "cast",
+            "from",
+            "SELECT a ::int from",
+            "SELECT a ::int from b",
+        ),
+    ];
+    for (id, kw, bare, completed) in cases {
+        let f = by_id(id);
+        assert_eq!(case_keyword(f, kw, KwVariant::Bare), bare, "{id} {kw} bare");
+        assert_eq!(
+            case_keyword(f, kw, KwVariant::Completed),
+            completed,
+            "{id} {kw} completed"
+        );
+    }
+    let keywords = kwlist_keywords();
+    assert_eq!(keywords.len(), KEYWORD_COUNT, "kwlist.h PG_KEYWORD lines");
+    assert_eq!(keywords[0].0, "abort");
+    for (name, category) in &keywords {
+        assert!(
+            CATEGORIES.contains(&category.as_str()),
+            "{name}: unknown category {category}"
+        );
+    }
+}
+
+/// The keyword family: every form, then every kwlist.h keyword, in both
+/// spellings and both variants, gated by the `kw:` baseline lines.
+#[test]
+fn every_keyword_after_every_form() {
+    let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
+    let started = std::time::Instant::now();
+    let tally = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(s, run_keyword_sweep)
+            .expect("start the sweep thread")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    });
+    println!("keyword sweep: {:?}", started.elapsed());
+    print_keyword_tables(&tally);
+
+    let total = sum_counts(&tally.by_form);
+    assert_eq!(total.total(), FORMS.len() * PER_FORM_KW, "cases generated");
+    for (form, c) in FORMS.iter().zip(&tally.by_form) {
+        assert_eq!(
+            c.total(),
+            PER_FORM_KW,
+            "kw:{}: one case per keyword, spelling and variant",
+            form.id
+        );
+    }
+
+    match gate(
+        Family::Keywords,
+        &tally.by_form,
+        &tally.failures,
+        &baseline.keywords,
+    ) {
+        Ok(notices) => {
+            for n in notices {
+                println!("{n}");
+            }
+        }
+        Err(failures) => panic!("keyword-after-form gate failed:\n{}", failures.join("\n")),
+    }
+}
+
+/// A baseline text with every line of both families set to 1.
+fn ones_baseline() -> String {
+    FAMILIES
+        .iter()
+        .flat_map(|&family| {
+            FORMS
+                .iter()
+                .map(move |f| format!("{} unsupported=1\n", family.key(f.id)))
+                .chain([format!(
+                    "{} unsupported={}\n",
+                    family.key("total"),
+                    FORMS.len()
+                )])
+        })
+        .collect()
+}
+
+/// The baseline file itself is well formed and covers every form id, in
+/// both families.
 #[test]
 fn baseline_parser_is_strict() {
-    let good: String = FORMS
-        .iter()
-        .map(|f| format!("{} unsupported=1\n", f.id))
-        .chain([format!("total unsupported={}\n", FORMS.len())])
-        .collect();
-    assert_eq!(parse_baseline(&good), Ok(vec![1; FORMS.len()]));
-    let first = FORMS[0].id;
-    let missing = good.replacen(&format!("{first} unsupported=1\n"), "", 1);
-    assert!(parse_baseline(&missing).is_err(), "a missing id fails");
-    let twice = format!("{good}{first} unsupported=1\n");
-    assert!(parse_baseline(&twice).is_err(), "a repeated id fails");
-    let unknown = format!("{good}nope unsupported=0\n");
-    assert!(parse_baseline(&unknown).is_err(), "an unknown id fails");
-    let bad_total = good.replace(
-        &format!("total unsupported={}", FORMS.len()),
-        "total unsupported=0",
+    let good = ones_baseline();
+    assert_eq!(
+        parse_baseline(&good),
+        Ok(Baseline {
+            pairs: vec![1; FORMS.len()],
+            keywords: vec![1; FORMS.len()],
+        })
     );
-    assert!(parse_baseline(&bad_total).is_err(), "a wrong total fails");
+    let n = FORMS.len();
+    for family in FAMILIES {
+        let first = family.key(FORMS[0].id);
+        let total = family.key("total");
+        let missing = good.replacen(&format!("{first} unsupported=1\n"), "", 1);
+        assert!(
+            parse_baseline(&missing).is_err(),
+            "{family:?}: a missing id fails"
+        );
+        let twice = format!("{good}{first} unsupported=1\n");
+        assert!(
+            parse_baseline(&twice).is_err(),
+            "{family:?}: a repeated id fails"
+        );
+        let unknown = format!("{good}{} unsupported=0\n", family.key("nope"));
+        assert!(
+            parse_baseline(&unknown).is_err(),
+            "{family:?}: an unknown id fails"
+        );
+        let no_total = good.replacen(&format!("\n{total} unsupported={n}\n"), "\n", 1);
+        assert_ne!(no_total, good, "{family:?}: the total line was removed");
+        assert!(
+            parse_baseline(&no_total).is_err(),
+            "{family:?}: a missing total fails"
+        );
+        let bad_total = good.replacen(
+            &format!("\n{total} unsupported={n}\n"),
+            &format!("\n{total} unsupported=0\n"),
+            1,
+        );
+        assert_ne!(bad_total, good, "{family:?}: the total line was changed");
+        assert!(
+            parse_baseline(&bad_total).is_err(),
+            "{family:?}: a wrong total fails"
+        );
+    }
     let garbage = good.replacen("unsupported=1", "unsupported=x", 1);
     assert!(parse_baseline(&garbage).is_err(), "a bad number fails");
 }
 
-/// The ratchet: a rise fails, a fall passes with a notice, equal is silent.
+/// The ratchet: a rise fails, a fall passes with a notice, equal is silent,
+/// in both families.
 #[test]
 fn gate_is_a_ratchet() {
-    let mut tally = Tally::new();
-    tally.record(0, Some(0), "SELECT a + b + c", true, &Outcome::Unsupported);
-    let mut lower = vec![0; FORMS.len()];
-    assert!(
-        gate(&tally, &lower).is_err(),
-        "a rise above the baseline fails"
+    let mut pairs = Tally::new();
+    pairs.record(0, Some(0), "SELECT a + b + c", true, &Outcome::Unsupported);
+    let mut keywords = KwTally::new();
+    keywords.record(
+        0,
+        0,
+        Spelling::Lower,
+        KwVariant::Bare,
+        "SELECT a + b abort",
+        true,
+        &Outcome::Unsupported,
     );
-    lower[0] = 1;
-    assert_eq!(gate(&tally, &lower), Ok(vec![]), "equal passes silently");
-    lower[0] = 2;
-    let notices = gate(&tally, &lower).expect("a fall passes");
-    assert_eq!(notices.len(), 1);
-    assert!(
-        notices[0].contains("lower corpus/operator-pairs-baseline.txt"),
-        "{notices:?}"
-    );
+    for (family, by_form, failures) in [
+        (Family::Pairs, &pairs.by_op1, &pairs.failures),
+        (Family::Keywords, &keywords.by_form, &keywords.failures),
+    ] {
+        let mut lower = vec![0; FORMS.len()];
+        assert!(
+            gate(family, by_form, failures, &lower).is_err(),
+            "{family:?}: a rise above the baseline fails"
+        );
+        lower[0] = 1;
+        assert_eq!(
+            gate(family, by_form, failures, &lower),
+            Ok(vec![]),
+            "{family:?}: equal passes silently"
+        );
+        lower[0] = 2;
+        let notices = gate(family, by_form, failures, &lower).expect("a fall passes");
+        assert_eq!(notices.len(), 1);
+        let line = format!("`{} unsupported=1`", family.key(FORMS[0].id));
+        assert!(
+            notices[0].contains("lower corpus/operator-pairs-baseline.txt")
+                && notices[0].contains(&line),
+            "{notices:?}"
+        );
+    }
 }
 
 /// The failure counters reach the gate: a real tree difference from
 /// `classify` (two parsers, different SQL), a fail-open from `classify` (an
 /// oracle reject against a pg-parser accept), a depth hit and an oracle
-/// error each fail it, even under a generous baseline.
+/// error each fail it, even under a generous baseline, in both families.
 #[test]
 fn gate_fails_on_every_failure_bucket() {
-    let generous = vec![PER_OP1; FORMS.len()];
+    let generous = vec![PER_FORM_KW.max(PER_OP1); FORMS.len()];
     let oracle = pg_query::parse("SELECT 1 AS a").map(|r| r.protobuf);
     let pure = pg_parser::parse("SELECT 1 AS b").map(|r| r.protobuf);
     let differs = classify("SELECT 1 AS a", &oracle, &pure);
@@ -862,10 +1326,44 @@ fn gate_fails_on_every_failure_bucket() {
     ] {
         let mut tally = Tally::new();
         tally.record(lt, Some(lt), "SELECT a < b < c", false, &outcome);
-        let err = gate(&tally, &generous).expect_err("a failure bucket must fail the gate");
+        let err = gate(Family::Pairs, &tally.by_op1, &tally.failures, &generous)
+            .expect_err("a failure bucket must fail the gate");
         assert!(err.iter().any(|e| e.contains("lt")), "{outcome:?}: {err:?}");
+        let mut kw = KwTally::new();
+        kw.record(
+            lt,
+            0,
+            Spelling::Upper,
+            KwVariant::Completed,
+            "SELECT a < b AT c",
+            false,
+            &outcome,
+        );
+        let err = gate(Family::Keywords, &kw.by_form, &kw.failures, &generous)
+            .expect_err("a keyword failure bucket must fail the gate");
+        assert!(
+            err.iter().any(|e| e.contains("kw:lt")),
+            "{outcome:?}: {err:?}"
+        );
     }
     let mut tally = Tally::new();
     tally.record(lt, Some(lt), "SELECT a < b < c", false, &Outcome::Equal);
-    assert!(gate(&tally, &generous).is_ok(), "both-reject passes");
+    assert!(
+        gate(Family::Pairs, &tally.by_op1, &tally.failures, &generous).is_ok(),
+        "both-reject passes"
+    );
+    let mut kw = KwTally::new();
+    kw.record(
+        lt,
+        0,
+        Spelling::Lower,
+        KwVariant::Bare,
+        "SELECT a < b at",
+        false,
+        &Outcome::Equal,
+    );
+    assert!(
+        gate(Family::Keywords, &kw.by_form, &kw.failures, &generous).is_ok(),
+        "keyword both-reject passes"
+    );
 }
