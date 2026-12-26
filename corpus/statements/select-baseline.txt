@@ -1,0 +1,68 @@
+# Unsupported cases per row of crates/pg-parser-oracle/tests/statements/select.rs,
+# swept by tests/statements.rs (M3a-0b). Every such case matches a row of
+# REASONS there, which fails on a case no row explains: a later M3 slice
+# builds it (the oracle accepts), or pg-parser fails closed on SQL the
+# oracle rejects.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: <row> and <row>; SELECT 1 = 2 cases per line.
+alone:select-where unsupported=2
+alone:select-distinct-on-group unsupported=2
+alone:select-grouping-sets unsupported=2
+alone:select-into unsupported=2
+alone:select-limit-offset unsupported=2
+alone:select-offset-limit unsupported=2
+alone:select-fetch-ties unsupported=2
+alone:select-for-update unsupported=2
+alone:select-lock-limit unsupported=2
+alone:select-set-ops unsupported=2
+alone:values unsupported=2
+alone:table unsupported=2
+alone:total unsupported=24
+
+# Family context: the row in the 7 statement contexts = 7 cases per line.
+context:select-where unsupported=7
+context:select-distinct-on-group unsupported=7
+context:select-grouping-sets unsupported=7
+context:select-into unsupported=7
+context:select-limit-offset unsupported=7
+context:select-offset-limit unsupported=7
+context:select-fetch-ties unsupported=7
+context:select-for-update unsupported=7
+context:select-lock-limit unsupported=7
+context:select-set-ops unsupported=7
+context:values unsupported=7
+context:table unsupported=7
+context:total unsupported=84
+
+# Family operand: each kind in each slot of the row (its slot kinds' kinds).
+operand:select-where unsupported=3986
+operand:select-distinct-on-group unsupported=8684
+operand:select-grouping-sets unsupported=6513
+operand:select-into unsupported=2309
+operand:select-limit-offset unsupported=8328
+operand:select-offset-limit unsupported=6157
+operand:select-fetch-ties unsupported=8328
+operand:select-for-update unsupported=1833
+operand:select-lock-limit unsupported=3986
+operand:select-set-ops unsupported=6513
+operand:values unsupported=6513
+operand:table unsupported=18
+operand:total unsupported=63168
+
+# Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
+kw:select-where unsupported=1964
+kw:select-distinct-on-group unsupported=1964
+kw:select-grouping-sets unsupported=1964
+kw:select-into unsupported=1964
+kw:select-limit-offset unsupported=1964
+kw:select-offset-limit unsupported=1964
+kw:select-fetch-ties unsupported=1964
+kw:select-for-update unsupported=1964
+kw:select-lock-limit unsupported=1964
+kw:select-set-ops unsupported=1964
+kw:values unsupported=1964
+kw:table unsupported=1964
+kw:total unsupported=23568
