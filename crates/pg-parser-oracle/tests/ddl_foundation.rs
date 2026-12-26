@@ -183,11 +183,6 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
         "REFRESH MATERIALIZED VIEW v",
         // table
-        "CREATE TABLE t (a int)",
-        "CREATE TEMP TABLE t (a int)",
-        "CREATE GLOBAL TEMPORARY TABLE t (a int)",
-        "CREATE UNLOGGED TABLE t (a int)",
-        "CREATE FOREIGN TABLE t (a int) SERVER s",
         "ALTER TABLE t ADD COLUMN a int",
         // routine
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
