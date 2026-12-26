@@ -1,6 +1,10 @@
-//! Helpers every statement family shares (M4a-0): token tests, the
-//! `CREATE` head, names, `RangeVar`, `RoleSpec`, constants, `DefElem`
-//! lists, the whole `Typename`, and the end of an expression in DDL.
+//! Helpers every statement family shares (M4a-0, M4a-6a): token tests,
+//! node and statement builders (`RenameStmt`, `DropStmt`), the `CREATE`
+//! head, names, `RangeVar`, `RoleSpec`, constants, `DefElem` lists, column
+//! lists, the whole `Typename`, `ConstraintAttributeSpec`, the `RENAME TO`
+//! / `OWNER TO` / `SET SCHEMA` / `DEPENDS ON EXTENSION` forms, and
+//! expressions in DDL (`'(' a_expr ')'`, `DEFAULT b_expr`, the end of an
+//! expression).
 //!
 //! Each helper cites its rule in the vendored `third_party/postgresql/gram.y`
 //! (REL_17_4) and was checked with `pg-parser-oracle dump-ast`. A helper

@@ -65,7 +65,9 @@
 //! - any number of statements separated by `;`, with PostgreSQL's exact
 //!   `stmt_location` / `stmt_len`;
 //! - every other statement goes to the router of `parser/ddl/` (M4a), which
-//!   builds `DISCARD`, `RESET` and the generic `SET` so far.
+//!   builds the utility, security, catalog object, table and routine
+//!   statements (its module docs list each family's files); a statement
+//!   that holds a `SELECT` (views, `CREATE TABLE AS`, DML) is Wave 2.
 //!
 //! Token values come from the crate's `values` decoders, which mirror
 //! `scan.l`; the grammar reads the token stream that `base_yylex` makes

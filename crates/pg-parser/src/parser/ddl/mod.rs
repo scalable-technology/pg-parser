@@ -2,22 +2,27 @@
 //! fail-closed contract every statement parser keeps, and the helpers the
 //! statement families share.
 //!
-//! **Files.** The router is here. Each family has one file, and its
-//! builder touches only that file:
+//! **Files.** The router is here. Each family has a file whose entry the
+//! router calls, and submodules beside it (`<family>_*.rs`):
 //!
-//! | File | Owns |
-//! | --- | --- |
-//! | `utility.rs` | `SET`/`RESET`/`SHOW`, `DISCARD`, transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `COMMENT`, cursors, `REINDEX`, `CLUSTER`, `ALTER SYSTEM` |
-//! | `security.rs` | roles, users and groups, `GRANT`/`REVOKE`, policies, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`, `REASSIGN OWNED`, `DROP OWNED` |
-//! | `schema_obj.rs` | schemas, indexes, sequences, types, domains, extensions, the other catalog objects, and every generic `DROP` (`DropStmt`) |
-//! | `table.rs` | `CREATE TABLE` (no `AS`), `CREATE FOREIGN TABLE`, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
-//! | `routine.rs` | functions, procedures, aggregates, operators, casts, transforms, triggers, event triggers, languages, rules |
+//! | Family | Files | Built (M4a) |
+//! | --- | --- | --- |
+//! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT` |
+//! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`; not `SECURITY LABEL` or user mappings |
+//! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, the other catalog objects, every generic `DROP` |
+//! | table | `table.rs`, `table_column.rs`, `table_alter.rs` | `CREATE [FOREIGN] TABLE` (no `AS`), columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
+//! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs` | functions, procedures, triggers, event triggers, `ALTER`/`DROP` of routines, languages, triggers and rules; not aggregates, operators, casts, transforms, `CREATE LANGUAGE`, `CREATE RULE` |
 //!
 //! Shared helpers: `common.rs` (tokens, names, `RangeVar`, `RoleSpec`,
-//! constants, `DefElem` lists, the full `Typename`, expressions in DDL),
-//! `signature.rs` (function arguments, `ObjectWithArgs`), `set.rs` (the
-//! generic `SET` and `RESET` core), `seqopt.rs` (sequence options, for
-//! sequences and identity columns).
+//! constants, node and statement builders, `DefElem` lists, the full
+//! `Typename`, `ConstraintAttributeSpec`, the `RENAME`/`OWNER`/`SET
+//! SCHEMA` forms, expressions in DDL and the `DEFAULT b_expr` reader),
+//! `signature.rs` (`func_name`, function arguments, `ObjectWithArgs`),
+//! `set.rs` (the generic `SET` and `RESET` core), `seqopt.rs` (sequence
+//! options, for sequences and identity columns). Unit tests: `tests.rs`
+//! (the shared helpers), `routine_tests.rs`, `security_tests.rs`,
+//! `table_tests.rs`; each family's oracle tests are
+//! crates/pg-parser-oracle/tests/ddl_*.rs.
 //!
 //! **Routing** ([`Parser::parse_ddl_stmt`]): by the statement's first
 //! keyword, and for `CREATE`, `ALTER` and `DROP` by the object keyword.
@@ -40,7 +45,8 @@
 //! it, so [`Parser::finish_stmt`] makes any other token a syntax error.
 //!
 //! **Expressions in DDL.** [`Parser::parse_expr`] reads an `a_expr`;
-//! [`Parser::parse_b_expr`] a `b_expr` (a column `DEFAULT`). Both stop at
+//! [`Parser::parse_b_expr`] a `b_expr` (a column or domain `DEFAULT`,
+//! through [`Parser::parse_default_b_expr`]). Both stop at
 //! the first token that cannot go on with the expression, and leave it at
 //! the cursor. One rule needs care: in a `SELECT` target, `AND`, `OR`,
 //! `IS` and the other `BARE_LABEL` keywords that can continue an

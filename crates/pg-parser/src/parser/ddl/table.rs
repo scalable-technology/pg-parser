@@ -21,15 +21,15 @@
 //! - `AlterTableStmt` (gram.y 2081) with every `alter_table_cmd`,
 //!   `partition_cmd` and `index_partition_cmd`, and the `RenameStmt`,
 //!   `AlterObjectSchemaStmt` and `AlterObjectDependsStmt` forms of the
-//!   same objects.
+//!   same objects; the sequence options of an identity column
+//!   (parser/ddl/seqopt.rs). `ALTER SEQUENCE ... alter_table_cmds`
+//!   (parser/ddl/schema_obj.rs) reads its commands here too.
 //!
 //! **Unsupported** (fail closed): `CREATE TABLE ... AS` and `... EXECUTE`
 //! (Wave 2: any `CREATE TABLE` whose name is followed by neither `(`, `OF`
 //! nor `PARTITION`, or by a `(` list of bare column names); `EXCLUDE`
 //! constraints; a `PARTITION BY` element that is a function call
-//! (`func_expr_windowless`); `ALTER ... ALL IN TABLESPACE`; and, until
-//! parser/ddl/seqopt.rs is built, every sequence option (`GENERATED ...
-//! AS IDENTITY (...)`, `ALTER COLUMN ... SET <seq option>`).
+//! (`func_expr_windowless`); `ALTER ... ALL IN TABLESPACE`.
 
 #[path = "table_alter.rs"]
 mod table_alter;
