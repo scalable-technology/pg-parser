@@ -159,11 +159,6 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
         // table
         // routine
-        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
-        "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS ''",
-        "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f()",
-        "DROP FUNCTION f(int)",
-        "ALTER FUNCTION f() OWNER TO a",
         "CREATE CAST (int AS text) WITH INOUT",
         // Wave 2: not routed
         "CREATE VIEW v AS SELECT 1",

@@ -1,0 +1,1 @@
+CREATE PROCEDURE p() RETURNS int AS ''

@@ -1,0 +1,1 @@
+CREATE EVENT TRIGGER e ON x WHEN tag IN ('a') OR t IN ('b') EXECUTE FUNCTION f()
