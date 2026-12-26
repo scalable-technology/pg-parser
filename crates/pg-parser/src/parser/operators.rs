@@ -828,15 +828,15 @@ impl<'a> Parser<'a> {
             let right = self.parse_overlaps_row();
             self.push_overlaps(ops, right, at);
         }
-        while let Some(form) = ops.recast.take() {
-            let operand = self.parse_typecasts(form);
-            self.push_operand(ops, operand);
-        }
-        // The subquery after IN or ANY (M2e-8), in its own frame, so the
-        // frame of this one (on the recursion of the two above) does not
-        // grow.
-        if ops.subquery.is_some() {
-            self.read_subqueries(ops);
+        loop {
+            if let Some(form) = ops.recast.take() {
+                let operand = self.parse_typecasts(form);
+                self.push_operand(ops, operand);
+            } else if ops.subquery.is_some() {
+                self.read_subqueries(ops);
+            } else {
+                break;
+            }
         }
         if ops.done || ops.error.is_some() {
             return false;
@@ -855,22 +855,15 @@ impl<'a> Parser<'a> {
     }
 
     /// The subquery waiting after IN or ANY ([`Operators::subquery`],
-    /// M2e-8), read as the row after OVERLAPS is, then any cast or other
-    /// subquery that waits after its form, until none does
-    /// (`a IN (SELECT 1) IN (SELECT 2)`, `a IN (SELECT 1)::int IN
-    /// (SELECT 2)`).
+    /// M2e-8), read in its own frame so [`Parser::operator_step`] stays small.
+    /// Any trailing cast (`ops.recast`) is handled after this frame returns,
+    /// so `a IN (SELECT 1)::t(a IN (SELECT 1)::t(...))` does not pin both
+    /// `read_subqueries` and `parse_typecasts` on the recursion stack.
     #[inline(never)]
     fn read_subqueries(&mut self, ops: &mut Operators<'a>) {
-        loop {
-            if let Some(subquery) = ops.subquery.take() {
-                let select = self.parse_subquery_operand();
-                self.push_subquery(ops, subquery, select);
-            } else if let Some(form) = ops.recast.take() {
-                let operand = self.parse_typecasts(form);
-                self.push_operand(ops, operand);
-            } else {
-                break;
-            }
+        while let Some(subquery) = ops.subquery.take() {
+            let select = self.parse_subquery_operand();
+            self.push_subquery(ops, subquery, select);
         }
     }
 
@@ -7400,5 +7393,49 @@ mod tests {
             limited[2]
         );
         assert!(ok[0] > 0 && limited[2] > 0, "the bound is reached and held");
+    }
+
+    /// Regression test for report `6r5raf`: recasting an `IN (SELECT ...)` /
+    /// `ANY (SELECT ...)` / `NOT IN (SELECT ...)` operand with a type modifier
+    /// (`::t(...)`), alone or inside `OVERLAPS`, must never overflow a 256 KiB
+    /// debug stack under default `max_depth = 256` (parse and drop).
+    #[test]
+    fn recast_subquery_and_overlaps_mixes_stay_within_256k_stack() {
+        let shapes: &[(&str, &str, &str)] = &[
+            ("in_select_recast", "a IN (SELECT 1)::t(", ")"),
+            ("any_select_recast", "a = ANY (SELECT 1)::t(", ")"),
+            ("not_in_select_recast", "a NOT IN (SELECT 1)::t(", ")"),
+            (
+                "overlaps_in_select_recast",
+                "(1, 2) OVERLAPS (1, a IN (SELECT 1)::t(",
+                "))",
+            ),
+        ];
+        for &(name, open, close) in shapes {
+            for n in [115usize, 116, 190, 191, 255, 256, 260, 1_000] {
+                let sql = format!("SELECT {}1{}", open.repeat(n), close.repeat(n));
+                let handle = std::thread::Builder::new()
+                    .name(format!("{name}-{n}"))
+                    .stack_size(SMALL_STACK)
+                    .spawn(move || {
+                        let res = crate::parse(&sql);
+                        match &res {
+                            Ok(_) | Err(Error::RecursionLimit { limit: 256, .. }) => {}
+                            Err(other) => panic!("unexpected error on {name} x{n}: {other:?}"),
+                        }
+                        if n >= 260 {
+                            assert!(
+                                matches!(res, Err(Error::RecursionLimit { limit: 256, .. })),
+                                "{name} x{n} must hit RecursionLimit"
+                            );
+                        }
+                        drop(res);
+                    })
+                    .expect("spawn 256 KiB thread");
+                handle
+                    .join()
+                    .unwrap_or_else(|e| panic!("{name} x{n} panicked on 256 KiB stack: {e:?}"));
+            }
+        }
     }
 }
