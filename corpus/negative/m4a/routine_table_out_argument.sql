@@ -1,0 +1,1 @@
+CREATE FUNCTION f(out a int) RETURNS TABLE (b int)

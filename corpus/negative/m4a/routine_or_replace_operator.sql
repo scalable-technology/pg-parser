@@ -1,0 +1,1 @@
+CREATE OR REPLACE OPERATOR + (procedure = f)
