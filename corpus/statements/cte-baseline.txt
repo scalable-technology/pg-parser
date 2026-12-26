@@ -39,18 +39,18 @@ context:total unsupported=84
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:cte-basic unsupported=528
-operand:cte-recursive-materialized unsupported=3159
+operand:cte-recursive-materialized unsupported=3164
 operand:cte-search unsupported=988
 operand:cte-cycle unsupported=1482
-operand:with-la-time unsupported=2171
-operand:with-la-ordinality unsupported=2171
-operand:with-la-parens unsupported=2171
-operand:with-la-subqueries unsupported=4342
+operand:with-la-time unsupported=2176
+operand:with-la-ordinality unsupported=2176
+operand:with-la-parens unsupported=2176
+operand:with-la-subqueries unsupported=4352
 operand:cte-delete-returning unsupported=0
 operand:cte-update-then-insert unsupported=0
 operand:cte-merge-returning unsupported=0
-operand:cte-insert-then-update unsupported=6513
-operand:total unsupported=23525
+operand:cte-insert-then-update unsupported=6528
+operand:total unsupported=23570
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:cte-basic unsupported=1964

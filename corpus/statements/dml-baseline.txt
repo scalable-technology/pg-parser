@@ -38,19 +38,19 @@ context:delete-plain unsupported=7
 context:total unsupported=82
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
-operand:insert-values unsupported=2171
-operand:insert-select unsupported=2171
+operand:insert-values unsupported=2176
+operand:insert-select unsupported=2176
 operand:insert-default-values-returning unsupported=0
 operand:insert-target-source unsupported=1022
-operand:on-conflict-do-update unsupported=6513
+operand:on-conflict-do-update unsupported=6528
 operand:on-conflict-on-constraint unsupported=0
-operand:on-conflict-index-where unsupported=4342
-operand:update-from-returning unsupported=6513
-operand:update-multi-current-of unsupported=2171
-operand:delete-using-returning unsupported=2171
-operand:delete-relation-returning unsupported=6531
+operand:on-conflict-index-where unsupported=4352
+operand:update-from-returning unsupported=6528
+operand:update-multi-current-of unsupported=2176
+operand:delete-using-returning unsupported=2176
+operand:delete-relation-returning unsupported=6546
 operand:delete-plain unsupported=0
-operand:total unsupported=33605
+operand:total unsupported=33680
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:insert-values unsupported=1964

@@ -62,17 +62,17 @@ context:json-array-query unsupported=6
 context:total unsupported=156
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
-operand:select-where unsupported=3967
-operand:select-distinct-on-group unsupported=7841
-operand:select-grouping-sets unsupported=6513
-operand:select-into unsupported=2189
-operand:select-limit-offset unsupported=8309
-operand:select-offset-limit unsupported=6138
-operand:select-fetch-ties unsupported=8309
-operand:select-for-update unsupported=1814
-operand:select-lock-limit unsupported=3967
-operand:select-set-ops unsupported=6513
-operand:values unsupported=6513
+operand:select-where unsupported=3977
+operand:select-distinct-on-group unsupported=7861
+operand:select-grouping-sets unsupported=6528
+operand:select-into unsupported=2194
+operand:select-limit-offset unsupported=8329
+operand:select-offset-limit unsupported=6153
+operand:select-fetch-ties unsupported=8329
+operand:select-for-update unsupported=1819
+operand:select-lock-limit unsupported=3977
+operand:select-set-ops unsupported=6528
+operand:values unsupported=6528
 operand:table unsupported=18
 operand:where-alone unsupported=140
 operand:having-alone unsupported=140
@@ -86,7 +86,7 @@ operand:into-where unsupported=140
 operand:into-unlogged unsupported=101
 operand:label-before-clause unsupported=138
 operand:json-array-query unsupported=191
-operand:total unsupported=63940
+operand:total unsupported=64090
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:select-where unsupported=1964
