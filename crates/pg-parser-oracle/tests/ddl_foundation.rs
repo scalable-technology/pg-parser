@@ -159,17 +159,8 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "CALL f()",
         "ALTER SYSTEM SET a = 1",
         "PREPARE TRANSACTION 'x'",
-        // security
-        "GRANT SELECT ON a TO b",
-        "REVOKE a FROM b",
-        "CREATE ROLE a",
-        "ALTER ROLE a SET b TO 1",
-        "DROP ROLE a",
-        "CREATE POLICY p ON t USING (true)",
-        "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO a",
+        // security (the rest is built: tests/ddl_security.rs)
         "SECURITY LABEL ON TABLE a IS 'x'",
-        "REASSIGN OWNED BY a TO b",
-        "DROP OWNED BY a",
         "CREATE USER MAPPING FOR a SERVER s",
         // schema_obj
         "CREATE SCHEMA a",
