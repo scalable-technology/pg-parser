@@ -2499,7 +2499,7 @@ mod tests {
             ("SELECT json_objectagg(a : b) over ()", 29),
             ("SELECT json_objectagg(a : b) over w", 29),
             ("SELECT json_arrayagg(a) filter (where c) over ()", 41),
-            ("SELECT json_array(select 1 from t JOIN u ON true)", 34),
+            ("SELECT json_array(select 1 from t WINDOW w AS ())", 34),
             ("SELECT json_array(select 1 union select 2)", 27),
             ("SELECT json_array(table t)", 18),
             ("SELECT json_array(values (1))", 18),
@@ -2509,10 +2509,10 @@ mod tests {
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
             // were here; M3's FROM and OVER in each of their expressions
             // stay unbuilt.
-            ("SELECT json_value((select a from t JOIN u ON true), '$')", 35),
-            ("SELECT json_value(a, (select '$' from t JOIN u ON true))", 40),
+            ("SELECT json_value((select a from t WINDOW w AS ()), '$')", 35),
+            ("SELECT json_value(a, (select '$' from t WINDOW w AS ()))", 40),
             (
-                "SELECT json_query(a, '$' PASSING (select 1 from t JOIN u ON true) AS x)",
+                "SELECT json_query(a, '$' PASSING (select 1 from t WINDOW w AS ()) AS x)",
                 50,
             ),
             (
@@ -2520,7 +2520,7 @@ mod tests {
                 39,
             ),
             (
-                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t JOIN u ON true) ON EMPTY)",
+                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t WINDOW w AS ()) ON EMPTY)",
                 64,
             ),
             ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),

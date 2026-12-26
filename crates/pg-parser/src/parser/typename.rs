@@ -2262,7 +2262,7 @@ pub(super) mod tests {
     /// `NEVER_AFTER_TARGET`), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
-        let result = parse("SELECT 1::int in (SELECT 1 FROM t JOIN u ON true)");
+        let result = parse("SELECT 1::int in (SELECT 1 FROM t WINDOW w AS ())");
         assert!(
             matches!(&result, Err(Error::Unsupported { offset: 34, .. })),
             "{result:?}"
@@ -2369,7 +2369,7 @@ pub(super) mod tests {
         for (sql, offset) in [
             ("SELECT CAST(1 int)", 14),
             (
-                "SELECT CAST(1 in (SELECT 1 FROM t JOIN u ON true) AS int)",
+                "SELECT CAST(1 in (SELECT 1 FROM t WINDOW w AS ()) AS int)",
                 34,
             ),
         ] {

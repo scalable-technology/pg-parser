@@ -1,0 +1,61 @@
+-- M3a-3: joins: every join_type, CROSS and NATURAL, ON and USING (with its
+-- alias), parenthesized joins with and without an alias, chains, the
+-- right-nested form, joins mixed with commas, in subqueries and FROM
+-- subqueries. Every unit is accepted by the oracle and parses to the same
+-- tree.
+SELECT * FROM a JOIN b ON true;
+SELECT * FROM a INNER JOIN b ON a.x = b.y;
+SELECT * FROM a CROSS JOIN b;
+SELECT * FROM a LEFT JOIN b ON x, c LEFT OUTER JOIN d ON y;
+SELECT * FROM a RIGHT JOIN b ON x, c RIGHT OUTER JOIN d ON y;
+SELECT * FROM a FULL JOIN b ON x, c FULL OUTER JOIN d ON y;
+SELECT * FROM a NATURAL JOIN b, c NATURAL INNER JOIN d;
+SELECT * FROM a NATURAL LEFT JOIN b, c NATURAL RIGHT OUTER JOIN d, e NATURAL FULL JOIN f;
+SELECT * FROM a JOIN b USING (c);
+SELECT * FROM a LEFT JOIN b USING (c, d) AS e;
+SELECT * FROM a JOIN b USING ("C", abort) AS "E";
+SELECT * FROM a JOIN b ON x JOIN c ON y JOIN d USING (z);
+SELECT * FROM a CROSS JOIN b JOIN c ON x;
+SELECT * FROM a NATURAL JOIN b CROSS JOIN c;
+SELECT * FROM a JOIN b JOIN c ON x ON y;
+SELECT * FROM a JOIN b CROSS JOIN c ON x;
+SELECT * FROM a LEFT JOIN b NATURAL JOIN c USING (d);
+SELECT * FROM a JOIN b LEFT JOIN c JOIN d ON x USING (y) ON z;
+SELECT * FROM (a JOIN b ON true);
+SELECT * FROM (a JOIN b ON true) x;
+SELECT * FROM (a JOIN b ON true) AS x (c, d);
+SELECT * FROM ((a JOIN b ON true));
+SELECT * FROM ((a JOIN b ON true)) x;
+SELECT * FROM ((a JOIN b ON x) JOIN c ON y);
+SELECT * FROM (a JOIN b ON true) x JOIN c ON true;
+SELECT * FROM a JOIN (b JOIN c ON x) ON y;
+SELECT * FROM a JOIN (b CROSS JOIN c) AS d USING (e);
+SELECT * FROM ((SELECT 1) s JOIN u ON true);
+SELECT * FROM ((SELECT 1) JOIN u ON true);
+SELECT * FROM (((SELECT 1)) s JOIN u ON true);
+SELECT * FROM (((SELECT 1)) JOIN c ON y);
+SELECT * FROM (LATERAL (SELECT 1) s JOIN u ON true);
+SELECT * FROM a JOIN LATERAL (SELECT 1) s ON true;
+SELECT * FROM a JOIN (SELECT 1) ON true;
+SELECT * FROM a JOIN ONLY b ON true, c * NATURAL JOIN s.d x (y);
+SELECT * FROM a JOIN b TABLESAMPLE system (1) ON true;
+SELECT * FROM a x TABLESAMPLE system (1) CROSS JOIN b;
+SELECT * FROM a, b JOIN c ON true;
+SELECT * FROM a JOIN b ON true, c;
+SELECT * FROM a, b JOIN c ON true, d;
+SELECT * FROM a JOIN b ON x, LATERAL (SELECT 1) s;
+SELECT * FROM a JOIN b ON a.x = b.x AND (b.y IS NULL OR b.z > 1);
+SELECT * FROM a JOIN b ON x IN (SELECT y FROM c JOIN d ON true);
+SELECT * FROM a JOIN b ON EXISTS (SELECT 1 FROM c CROSS JOIN d) JOIN e ON true;
+SELECT * FROM a JOIN b ON f(x) AND x BETWEEN 1 AND 2 AND x::int > 0;
+SELECT * FROM a JOIN b ON CASE WHEN x THEN y END;
+SELECT * FROM a JOIN b ON x WHERE y GROUP BY z HAVING w;
+SELECT (SELECT 1 FROM a JOIN b ON true);
+SELECT (SELECT 1 FROM (a JOIN b ON true) x);
+SELECT a IN (SELECT 1 FROM a NATURAL JOIN b);
+SELECT EXISTS (SELECT 1 FROM a CROSS JOIN b), ARRAY(SELECT 1 FROM a JOIN b USING (c));
+SELECT json_array(SELECT 1 FROM a JOIN b ON true RETURNING text);
+SELECT * FROM (SELECT * FROM a JOIN b ON true) s JOIN (SELECT 1) t ON true;
+SELECT * FROM a JOIN b ON true; SELECT * FROM c CROSS JOIN d;
+SELECT * FROM abort JOIN abort abort ON abort, coalesce NATURAL JOIN time zone;
+SELECT * FROM a JOIN b ON true AND true;

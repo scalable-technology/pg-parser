@@ -3348,11 +3348,11 @@ mod tests {
         // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
         // built the `'(' a_expr ')'` form these pinned first).
         unsupported_at(
-            "SELECT a OPERATOR(=) ANY (SELECT 1 FROM t JOIN u ON true)",
+            "SELECT a OPERATOR(=) ANY (SELECT 1 FROM t WINDOW w AS ())",
             42,
         );
         unsupported_at(
-            "SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t JOIN u ON true)",
+            "SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t WINDOW w AS ())",
             53,
         );
     }
@@ -3599,10 +3599,10 @@ mod tests {
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a not in (SELECT b FROM t JOIN u ON true)", 33),
-            ("SELECT a NOT IN ((SELECT b FROM t JOIN u ON true))", 34),
-            ("SELECT NOT a NOT IN (SELECT b FROM t JOIN u ON true)", 37),
-            ("SELECT a AND b NOT IN (SELECT c FROM t JOIN u ON true)", 39),
+            ("SELECT a not in (SELECT b FROM t WINDOW w AS ())", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))", 34),
+            ("SELECT NOT a NOT IN (SELECT b FROM t WINDOW w AS ())", 37),
+            ("SELECT a AND b NOT IN (SELECT c FROM t WINDOW w AS ())", 39),
             ("SELECT a AND b IN (VALUES (c))", 19),
             ("SELECT NOT a IN (TABLE b)", 17),
             ("SELECT a and window w as ()", 9),
@@ -4580,18 +4580,18 @@ mod tests {
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a LIKE ANY (SELECT b FROM t JOIN u ON true)", 35),
-            ("SELECT a NOT LIKE ALL (SELECT b FROM t JOIN u ON true)", 39),
-            ("SELECT a ILIKE SOME (SELECT b FROM t JOIN u ON true)", 37),
+            ("SELECT a LIKE ANY (SELECT b FROM t WINDOW w AS ())", 35),
+            ("SELECT a NOT LIKE ALL (SELECT b FROM t WINDOW w AS ())", 39),
+            ("SELECT a ILIKE SOME (SELECT b FROM t WINDOW w AS ())", 37),
             (
-                "SELECT a NOT ILIKE ANY (SELECT b FROM t JOIN u ON true)",
+                "SELECT a NOT ILIKE ANY (SELECT b FROM t WINDOW w AS ())",
                 40,
             ),
-            ("SELECT a < b LIKE ANY (SELECT c FROM t JOIN u ON true)", 39),
-            ("SELECT a NOT IN (SELECT b FROM t JOIN u ON true)", 33),
-            ("SELECT a NOT IN ((SELECT b FROM t JOIN u ON true))", 34),
+            ("SELECT a < b LIKE ANY (SELECT c FROM t WINDOW w AS ())", 39),
+            ("SELECT a NOT IN (SELECT b FROM t WINDOW w AS ())", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))", 34),
             (
-                "SELECT a LIKE b AND c NOT IN (SELECT d FROM t JOIN u ON true)",
+                "SELECT a LIKE b AND c NOT IN (SELECT d FROM t WINDOW w AS ())",
                 46,
             ),
             ("SELECT a like window w as ()", 9),
@@ -5489,7 +5489,7 @@ mod tests {
     fn unbuilt_between_neighbors_stay_unsupported() {
         for (sql, offset) in [
             (
-                "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t JOIN u ON true)",
+                "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t WINDOW w AS ())",
                 48,
             ),
             ("SELECT a between window w as ()", 9),
@@ -5989,9 +5989,9 @@ mod tests {
             ("SELECT a IN (TABLE t)", 13),
             ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
             ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
-            ("SELECT a IN (SELECT 1 FROM t JOIN u ON true)", 29),
+            ("SELECT a IN (SELECT 1 FROM t WINDOW w AS ())", 29),
             ("SELECT a = ANY ((SELECT 1 UNION SELECT 2))", 26),
-            ("SELECT a IN (1, (SELECT 1 FROM t JOIN u ON true))", 33),
+            ("SELECT a IN (1, (SELECT 1 FROM t WINDOW w AS ()))", 33),
         ] {
             unsupported_at(sql, offset);
         }
@@ -6524,14 +6524,14 @@ mod tests {
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b in (SELECT c FROM t JOIN u ON true)", 33),
-            ("SELECT a < b not in (SELECT c FROM t JOIN u ON true)", 37),
+            ("SELECT a < b in (SELECT c FROM t WINDOW w AS ())", 33),
+            ("SELECT a < b not in (SELECT c FROM t WINDOW w AS ())", 37),
             ("SELECT a < b in (VALUES (c))", 17),
             ("SELECT a < b operator", 13),
-            ("SELECT a = ANY (SELECT b FROM t JOIN u ON true)", 32),
+            ("SELECT a = ANY (SELECT b FROM t WINDOW w AS ())", 32),
             ("SELECT a || some (TABLE b)", 18),
-            ("SELECT a < b not in ((SELECT c FROM t JOIN u ON true))", 38),
-            ("SELECT - 1 in (SELECT b FROM t JOIN u ON true)", 31),
+            ("SELECT a < b not in ((SELECT c FROM t WINDOW w AS ()))", 38),
+            ("SELECT - 1 in (SELECT b FROM t WINDOW w AS ())", 31),
             // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
             // call in its operand is not (M3; M2e-7 built the `array[1]`
             // these had, M2e-9 the XML call after them).

@@ -668,32 +668,32 @@ mod tests {
             // sqlfunc.rs: built (M2e-6), its rows are in parser/sqlfunc.rs's
             // tests; a join after one is M3's (M3a-3).
             (
-                "SELECT extract(year from a) FROM t JOIN u ON true",
-                unsupported("join", "JOIN", 35),
+                "SELECT extract(year from a) FROM t WINDOW w AS ()",
+                unsupported("token after a target", "WINDOW", 35),
             ),
             (
-                "SELECT 1 + trim(a) FROM t JOIN u ON true",
-                unsupported("join", "JOIN", 26),
+                "SELECT 1 + trim(a) FROM t WINDOW w AS ()",
+                unsupported("token after a target", "WINDOW", 26),
             ),
             // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
             // sublink.rs (M2e-8 built subqueries over the seed SELECT: their
             // rows are in parser/sublink.rs's tests; a join is M3's, M3a-3)
             (
-                "SELECT exists (select 1 from t join u on true)",
-                unsupported("join", "join", 31),
+                "SELECT exists (select 1 from t window w as ())",
+                unsupported("token after a target", "window", 31),
             ),
             (
-                "SELECT array(select 1 from t join u on true)",
-                unsupported("join", "join", 29),
+                "SELECT array(select 1 from t window w as ())",
+                unsupported("token after a target", "window", 29),
             ),
             (
-                "SELECT (select 1 from t join u on true)",
-                unsupported("join", "join", 24),
+                "SELECT (select 1 from t window w as ())",
+                unsupported("token after a target", "window", 24),
             ),
             (
-                "SELECT ((select 1 from t join u on true))",
-                unsupported("join", "join", 25),
+                "SELECT ((select 1 from t window w as ()))",
+                unsupported("token after a target", "window", 25),
             ),
             ("SELECT (table t)", unsupported("subquery", "table", 8)),
             (
