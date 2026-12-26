@@ -1,0 +1,1 @@
+COMMENT ON TYPE a.b%TYPE IS 'x'

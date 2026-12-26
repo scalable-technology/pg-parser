@@ -1,0 +1,1 @@
+CALL f(1) FILTER (WHERE true)
