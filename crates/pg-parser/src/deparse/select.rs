@@ -1,5 +1,5 @@
 //! Raw PG17 SELECT syntax. Child rendering is always deferred to the heap work stack.
-use super::{ident::operator, node_ref, unsupported, Render};
+use super::{expr::windowless, ident::operator, node_ref, unsupported, Render};
 use crate::error::Result;
 use crate::protobuf as p;
 use crate::NodeRef;
@@ -44,14 +44,6 @@ fn relation_name<'a>(r: &mut Render<'a>, v: &'a p::RangeVar) -> Result<()> {
     r.ident(&v.relname)
 }
 
-fn clause<'a>(r: &mut Render<'a>, prefix: &'static str, nodes: &'a [p::Node]) -> Result<()> {
-    if !nodes.is_empty() {
-        r.text(prefix);
-        r.nodes(nodes, ", ")?;
-    }
-    Ok(())
-}
-
 fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
     use p::{LimitOption as L, SetOperation as S};
     let op = S::try_from(s.op).map_err(|_| unsupported("SELECT set operation"))?;
@@ -65,30 +57,6 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
         || (!s.distinct_clause.is_empty() && s.target_list.is_empty())
     {
         return Err(unsupported("inconsistent SELECT flags"));
-    }
-    for target in &s.target_list {
-        if !matches!(node_ref(target)?, NodeRef::ResTarget(_)) {
-            return Err(unsupported("SELECT target kind"));
-        }
-    }
-    for from in &s.from_clause {
-        if !matches!(
-            node_ref(from)?,
-            NodeRef::RangeVar(_)
-                | NodeRef::JoinExpr(_)
-                | NodeRef::RangeSubselect(_)
-                | NodeRef::RangeFunction(_)
-                | NodeRef::RangeTableFunc(_)
-                | NodeRef::RangeTableSample(_)
-                | NodeRef::JsonTable(_)
-        ) {
-            return Err(unsupported("SELECT FROM kind"));
-        }
-    }
-    for sort in &s.sort_clause {
-        if !matches!(node_ref(sort)?, NodeRef::SortBy(_)) {
-            return Err(unsupported("SELECT ORDER BY kind"));
-        }
     }
     for lock in &s.locking_clause {
         let NodeRef::LockingClause(lock) = node_ref(lock)? else {
@@ -167,7 +135,7 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
                     r.text(", ");
                 }
                 r.text("(");
-                r.nodes(&row.items, ", ")?;
+                r.values(&row.items, ", ")?;
                 r.text(")");
             }
         } else {
@@ -177,13 +145,13 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
                     r.text(" DISTINCT");
                 } else {
                     r.text(" DISTINCT ON (");
-                    r.nodes(&s.distinct_clause, ", ")?;
+                    r.values(&s.distinct_clause, ", ")?;
                     r.text(")");
                 }
             }
             if !s.target_list.is_empty() {
                 r.text(" ");
-                r.nodes(&s.target_list, ", ")?;
+                r.targets(&s.target_list)?;
             }
             if let Some(into) = &s.into_clause {
                 r.text(" INTO ");
@@ -213,7 +181,10 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
                 });
                 relation_name(r, rel)?;
             }
-            clause(r, " FROM ", &s.from_clause)?;
+            if !s.from_clause.is_empty() {
+                r.text(" FROM ");
+                r.table_items(&s.from_clause)?;
+            }
             if let Some(w) = &s.where_clause {
                 r.text(" WHERE ");
                 r.value(w)?;
@@ -224,7 +195,7 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
                 } else {
                     " GROUP BY "
                 });
-                r.nodes(&s.group_clause, ", ")?;
+                r.groups(&s.group_clause)?;
             }
             if let Some(h) = &s.having_clause {
                 r.text(" HAVING ");
@@ -249,7 +220,10 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
             }
         }
     }
-    clause(r, " ORDER BY ", &s.sort_clause)?;
+    if !s.sort_clause.is_empty() {
+        r.text(" ORDER BY ");
+        r.sorts(&s.sort_clause)?;
+    }
     if let Some(offset) = &s.limit_offset {
         r.text(" OFFSET (");
         r.value(offset)?;
@@ -288,7 +262,7 @@ fn join<'a>(r: &mut Render<'a>, j: &'a p::JoinExpr) -> Result<()> {
         return Err(unsupported("outer join without condition"));
     }
     r.text("(");
-    r.node(required(&j.larg, "join left")?)?;
+    r.table_item(required(&j.larg, "join left")?)?;
     if j.is_natural {
         r.text(" NATURAL");
     }
@@ -300,7 +274,7 @@ fn join<'a>(r: &mut Render<'a>, j: &'a p::JoinExpr) -> Result<()> {
         J::JoinRight => " RIGHT JOIN ",
         _ => return Err(unsupported("raw join type")),
     });
-    r.node(required(&j.rarg, "join right")?)?;
+    r.table_item(required(&j.rarg, "join right")?)?;
     if !j.using_clause.is_empty() {
         r.text(" USING (");
         identifiers(r, &j.using_clause)?;
@@ -315,7 +289,7 @@ fn join<'a>(r: &mut Render<'a>, j: &'a p::JoinExpr) -> Result<()> {
     }
     if let Some(q) = &j.quals {
         r.text(" ON ");
-        r.node(q)?;
+        r.value(q)?;
     }
     r.text(")");
     alias(r, &j.alias)
@@ -339,7 +313,7 @@ fn bound<'a>(r: &mut Render<'a>, bits: i32, offset: &'a Option<Box<p::Node>>) ->
         0x200 if offset.is_none() => r.text("CURRENT ROW"),
         0x800 | 0x2000 => {
             r.text("(");
-            r.node(required(offset, "window offset")?)?;
+            r.value(required(offset, "window offset")?)?;
             r.text(")");
             r.text(if bits == 0x800 {
                 " PRECEDING"
@@ -353,11 +327,6 @@ fn bound<'a>(r: &mut Render<'a>, bits: i32, offset: &'a Option<Box<p::Node>>) ->
 }
 
 fn window<'a>(r: &mut Render<'a>, w: &'a p::WindowDef) -> Result<()> {
-    for sort in &w.order_clause {
-        if !matches!(node_ref(sort)?, NodeRef::SortBy(_)) {
-            return Err(unsupported("window ORDER BY kind"));
-        }
-    }
     let f = w.frame_options;
     if f & !0x3ffff != 0 {
         return Err(unsupported("unknown window frame flags"));
@@ -388,12 +357,12 @@ fn window<'a>(r: &mut Render<'a>, w: &'a p::WindowDef) -> Result<()> {
     }
     if !w.partition_clause.is_empty() {
         r.text("PARTITION BY ");
-        r.nodes(&w.partition_clause, ", ")?;
+        r.values(&w.partition_clause, ", ")?;
         r.text(" ");
     }
     if !w.order_clause.is_empty() {
         r.text("ORDER BY ");
-        r.nodes(&w.order_clause, ", ")?;
+        r.sorts(&w.order_clause)?;
         r.text(" ");
     }
     if f & NONDEFAULT != 0 {
@@ -491,7 +460,10 @@ fn range_function<'a>(r: &mut Render<'a>, f: &'a p::RangeFunction) -> Result<()>
         let [expr, defs] = pair.items.as_slice() else {
             return Err(unsupported("range function pair length"));
         };
-        r.node(expr)?;
+        if !windowless(node_ref(expr)?) {
+            return Err(unsupported("expected windowless function in FROM"));
+        }
+        r.value(expr)?;
         if defs.node.is_some() {
             let NodeRef::List(defs) = node_ref(defs)? else {
                 return Err(unsupported("range function column list"));
@@ -603,7 +575,7 @@ fn json_columns(columns: &[p::Node]) -> Result<()> {
     Ok(())
 }
 
-fn json_path<'a>(r: &mut Render<'a>, path: &'a p::JsonTablePathSpec, nested: bool) -> Result<()> {
+fn json_path<'a>(r: &mut Render<'a>, path: &'a p::JsonTablePathSpec) -> Result<()> {
     let value = required(&path.string, "JSON_TABLE path string")?;
     let NodeRef::AConst(p::AConst {
         isnull: false,
@@ -615,18 +587,8 @@ fn json_path<'a>(r: &mut Render<'a>, path: &'a p::JsonTablePathSpec, nested: boo
     };
     r.node(value)?;
     if !path.name.is_empty() {
-        // The root stores the position of AS. NESTED PATH stores the
-        // identifier's position instead.
-        if nested {
-            r.text(" AS ");
-            r.position(path.name_location)?;
-        } else {
-            r.position(path.name_location)?;
-            r.text("AS ");
-        }
+        r.text(" AS ");
         r.ident(&path.name)?;
-    } else if path.name_location != -1 {
-        return Err(unsupported("unnamed JSON_TABLE path location"));
     }
     Ok(())
 }
@@ -653,7 +615,6 @@ fn json_column<'a>(r: &mut Render<'a>, c: &'a p::JsonTableColumn) -> Result<()> 
             c.pathspec
                 .as_deref()
                 .ok_or_else(|| unsupported("nested JSON_TABLE path"))?,
-            true,
         )?;
         r.text(" COLUMNS (");
         r.nodes(&c.columns, ", ")?;
@@ -814,11 +775,11 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             r.text(" TABLESAMPLE ");
             r.names(&s.method)?;
             r.text("(");
-            r.nodes(&s.args, ", ")?;
+            r.values(&s.args, ", ")?;
             r.text(")");
             if let Some(repeat) = &s.repeatable {
                 r.text(" REPEATABLE (");
-                r.node(repeat)?;
+                r.value(repeat)?;
                 r.text(")");
             }
         }
@@ -869,7 +830,11 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                     _ => return Err(unsupported("grouping set shape")),
                 },
             );
-            r.nodes(&g.content, ", ")?;
+            if g.kind == G::GroupingSetSets as i32 {
+                r.groups(&g.content)?;
+            } else {
+                r.values(&g.content, ", ")?;
+            }
             r.text(")");
         }
         NodeRef::WindowDef(w) => {
@@ -1017,9 +982,9 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             r.text(" SET ");
             r.ident(&c.cycle_mark_column)?;
             r.text(" TO ");
-            r.node(required(&c.cycle_mark_value, "CTE cycle mark")?)?;
+            r.cycle_constant(required(&c.cycle_mark_value, "CTE cycle mark")?)?;
             r.text(" DEFAULT ");
-            r.node(required(&c.cycle_mark_default, "CTE cycle default")?)?;
+            r.cycle_constant(required(&c.cycle_mark_default, "CTE cycle default")?)?;
             r.text(" USING ");
             r.ident(&c.cycle_path_column)?;
         }
@@ -1051,7 +1016,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                     if ns.name.is_empty() {
                         r.text("DEFAULT ");
                     }
-                    r.node(required(&ns.val, "XML namespace value")?)?;
+                    r.value(required(&ns.val, "XML namespace value")?)?;
                     if !ns.name.is_empty() {
                         r.text(" AS ");
                         r.ident(&ns.name)?;
@@ -1153,7 +1118,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             r.text(")");
             alias(r, &t.alias)?;
         }
-        NodeRef::JsonTablePathSpec(path) => json_path(r, path, false)?,
+        NodeRef::JsonTablePathSpec(path) => json_path(r, path)?,
         NodeRef::JsonTableColumn(c) => json_column(r, c)?,
         _ => return Ok(false),
     }

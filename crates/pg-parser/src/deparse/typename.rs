@@ -90,7 +90,7 @@ fn interval(r: &mut Render<'_>, mods: &[Node]) -> bool {
 fn modifiers<'a>(r: &mut Render<'a>, mods: &'a [Node]) -> Result<()> {
     if !mods.is_empty() {
         r.text("(");
-        r.nodes(mods, ", ")?;
+        r.values(mods, ", ")?;
         r.text(")");
     }
     Ok(())

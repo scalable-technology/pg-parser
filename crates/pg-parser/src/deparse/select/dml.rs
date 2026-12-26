@@ -29,10 +29,18 @@ fn relation<'a>(r: &mut Render<'a>, value: Option<&'a p::RangeVar>) -> Result<()
     Ok(())
 }
 
-fn clause<'a>(r: &mut Render<'a>, label: &'static str, nodes: &'a [p::Node]) -> Result<()> {
+fn returning<'a>(r: &mut Render<'a>, nodes: &'a [p::Node]) -> Result<()> {
+    if !nodes.is_empty() {
+        r.text(" RETURNING ");
+        r.targets(nodes)?;
+    }
+    Ok(())
+}
+
+fn from_clause<'a>(r: &mut Render<'a>, label: &'static str, nodes: &'a [p::Node]) -> Result<()> {
     if !nodes.is_empty() {
         r.text(label);
-        r.nodes(nodes, ", ")?;
+        r.table_items(nodes)?;
     }
     Ok(())
 }
@@ -44,9 +52,19 @@ fn condition<'a>(
 ) -> Result<()> {
     if let Some(value) = value {
         r.text(label);
-        r.node(value)?;
+        r.value(value)?;
     }
     Ok(())
+}
+
+fn where_or_current<'a>(r: &mut Render<'a>, value: Option<&'a p::Node>) -> Result<()> {
+    if let Some(value) = value {
+        if let NodeRef::CurrentOfExpr(current) = node_ref(value)? {
+            r.text(" WHERE ");
+            return cursor(r, current);
+        }
+    }
+    condition(r, " WHERE ", value)
 }
 
 fn cursor<'a>(r: &mut Render<'a>, cursor: &'a p::CurrentOfExpr) -> Result<()> {
@@ -77,13 +95,13 @@ fn column<'a>(r: &mut Render<'a>, target: &'a p::ResTarget) -> Result<()> {
             {
                 r.text("[");
                 if let Some(lower) = &index.lidx {
-                    r.node(lower)?;
+                    r.value(lower)?;
                 }
                 if index.is_slice {
                     r.text(":");
                 }
                 if let Some(upper) = &index.uidx {
-                    r.node(upper)?;
+                    r.value(upper)?;
                 }
                 r.text("]");
             }
@@ -154,7 +172,7 @@ fn assignments<'a>(r: &mut Render<'a>, mut targets: &'a [p::Node]) -> Result<()>
         } else {
             column(r, name)?;
             r.text(" = ");
-            r.node(value)?;
+            r.value(value)?;
             targets = rest;
         }
         if !targets.is_empty() {
@@ -185,7 +203,7 @@ fn index_expr<'a>(r: &mut Render<'a>, index: &'a p::IndexElem) -> Result<()> {
         (false, None) => r.ident(&index.name)?,
         (true, Some(expr)) => {
             r.text("(");
-            r.node(expr)?;
+            r.value(expr)?;
             r.text(")");
         }
         _ => return Err(unsupported("invalid conflict index expression")),
@@ -312,7 +330,7 @@ fn when<'a>(r: &mut Render<'a>, when: &'a p::MergeWhenClause) -> Result<()> {
             columns(r, &when.target_list)?;
             overriding(r, when.r#override)?;
             r.text(" VALUES (");
-            r.nodes(&when.values, ", ")?;
+            r.values(&when.values, ", ")?;
             r.text(")");
         }
         Ok(Cmd::CmdInsert) if targets_source && no_override && when.target_list.is_empty() => {
@@ -367,7 +385,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             if let Some(clause) = &statement.on_conflict_clause {
                 conflict(r, clause)?;
             }
-            clause(r, " RETURNING ", &statement.returning_list)?;
+            returning(r, &statement.returning_list)?;
         }
         NodeRef::UpdateStmt(statement) => {
             with_clause(r, statement.with_clause.as_ref());
@@ -375,29 +393,29 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             relation(r, statement.relation.as_ref())?;
             r.text(" SET ");
             assignments(r, &statement.target_list)?;
-            clause(r, " FROM ", &statement.from_clause)?;
-            condition(r, " WHERE ", statement.where_clause.as_deref())?;
-            clause(r, " RETURNING ", &statement.returning_list)?;
+            from_clause(r, " FROM ", &statement.from_clause)?;
+            where_or_current(r, statement.where_clause.as_deref())?;
+            returning(r, &statement.returning_list)?;
         }
         NodeRef::DeleteStmt(statement) => {
             with_clause(r, statement.with_clause.as_ref());
             r.text("DELETE FROM ");
             relation(r, statement.relation.as_ref())?;
-            clause(r, " USING ", &statement.using_clause)?;
-            condition(r, " WHERE ", statement.where_clause.as_deref())?;
-            clause(r, " RETURNING ", &statement.returning_list)?;
+            from_clause(r, " USING ", &statement.using_clause)?;
+            where_or_current(r, statement.where_clause.as_deref())?;
+            returning(r, &statement.returning_list)?;
         }
         NodeRef::MergeStmt(statement) => {
             with_clause(r, statement.with_clause.as_ref());
             r.text("MERGE INTO ");
             relation(r, statement.relation.as_ref())?;
             r.text(" USING ");
-            r.node(required(
+            r.table_item(required(
                 statement.source_relation.as_deref(),
                 "missing MERGE source",
             )?)?;
             r.text(" ON ");
-            r.node(required(
+            r.value(required(
                 statement.join_condition.as_deref(),
                 "missing MERGE condition",
             )?)?;
@@ -410,7 +428,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                 };
                 when(r, action)?;
             }
-            clause(r, " RETURNING ", &statement.returning_list)?;
+            returning(r, &statement.returning_list)?;
         }
         NodeRef::CurrentOfExpr(value) => cursor(r, value)?,
         _ => return Ok(false),

@@ -632,8 +632,8 @@ pub fn diff_deparse(sql: &str) -> Result<(), String> {
 /// Convert an oracle tree to pure Rust, deparse it, then reparse with PG17.
 ///
 /// The original oracle tree is the independent expected result. The round
-/// trip must preserve every field except `location`, `stmt_location` and
-/// `stmt_len`, which describe positions in the original SQL text.
+/// trip must preserve every field except `location`, `stmt_location`,
+/// `stmt_len`, and `name_location`, which describe original source positions.
 /// Runs on a 256 MiB stack, like [`diff_parse`].
 pub fn diff_deparse_tree(oracle: &pg_query::protobuf::ParseResult) -> Result<(), String> {
     on_parse_stack(|| diff_deparse_tree_with(oracle, pg_parser::deparse), Err)
@@ -653,7 +653,7 @@ fn diff_deparse_tree_with(
 
 /// Compare reparsed SQL against its original oracle tree through JSON.
 ///
-/// Only the three source position fields are removed. The expected tree is
+/// Only the four source position fields are removed. The expected tree is
 /// never derived from a converted or deparsed tree. Serialization and drop
 /// recurse, so deep trees need a large stack (as in [`diff_deparse_tree`]).
 pub fn compare_deparse_trees(
@@ -678,7 +678,7 @@ fn strip_deparse_locations(value: &mut serde_json::Value) {
     while let Some(value) = work.pop() {
         match value {
             serde_json::Value::Object(map) => {
-                for field in ["location", "stmt_location", "stmt_len"] {
+                for field in ["location", "stmt_location", "stmt_len", "name_location"] {
                     map.remove(field);
                 }
                 work.extend(map.values_mut());
@@ -771,10 +771,10 @@ mod tests {
     }
 
     #[test]
-    fn deparse_strips_only_the_three_source_position_fields() {
+    fn deparse_strips_only_the_four_source_position_fields() {
         let mut value = serde_json::json!({
             "location": 1, "stmt_location": 2, "stmt_len": 3,
-            "nested": [{"location": 4, "value": 5}],
+            "nested": [{"location": 4, "name_location": 2_000_000, "value": 5}],
             "end_location": 6, "version": 170004, "name": "location"
         });
         strip_deparse_locations(&mut value);

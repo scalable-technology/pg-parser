@@ -1,7 +1,7 @@
 use super::{unsupported, Render};
 use crate::error::Result;
 use crate::keywords::lookup_keyword;
-use crate::protobuf::{a_const::Val, AConst, ScanToken, Token};
+use crate::protobuf::{a_const::Val, AConst, Token};
 use crate::values::ident::NAMEDATALEN;
 
 pub(super) fn quote_identifier(name: &str) -> Result<String> {
@@ -53,54 +53,6 @@ pub(super) fn quote_literal(value: &str) -> Result<String> {
     }
     quoted.push('\'');
     Ok(quoted)
-}
-
-/// Remove optional gaps when a later token must retain a byte position.
-/// Accept the compaction only if the whole fragment has exactly the same
-/// tokens and spellings. Pair checks alone miss longer lexical prefixes.
-pub(super) fn compact_fragment(sql: &str) -> Option<String> {
-    let original = crate::scan(sql).ok()?.tokens;
-    let mut compact = String::with_capacity(sql.len());
-    let mut previous = None;
-    for token in &original {
-        let text = token_text(sql, token)?;
-        if let Some((left, end)) = previous {
-            if end != token.start && !adjacent_tokens(left, text) {
-                compact.push(' ');
-            }
-        }
-        compact.push_str(text);
-        previous = Some((text, token.end));
-    }
-    if sql.ends_with(' ') {
-        compact.push(' ');
-    }
-    let tokens = crate::scan(&compact).ok()?.tokens;
-    let unchanged = tokens.len() == original.len()
-        && tokens.iter().zip(original).all(|(actual, expected)| {
-            actual.token == expected.token
-                && actual.keyword_kind == expected.keyword_kind
-                && token_text(&compact, actual) == token_text(sql, &expected)
-        });
-    unchanged.then_some(compact)
-}
-
-fn token_text<'a>(source: &'a str, token: &ScanToken) -> Option<&'a str> {
-    let start = usize::try_from(token.start).ok()?;
-    let end = usize::try_from(token.end).ok()?;
-    source.get(start..end)
-}
-
-fn adjacent_tokens(left: &str, right: &str) -> bool {
-    let pair = format!("{left}{right}");
-    let Ok(tokens) = crate::scan(&pair) else {
-        return false;
-    };
-    matches!(
-        tokens.tokens.as_slice(),
-        [first, second] if token_text(&pair, first) == Some(left)
-            && token_text(&pair, second) == Some(right)
-    )
 }
 
 pub(super) fn float_spelling(value: &str) -> Result<&str> {

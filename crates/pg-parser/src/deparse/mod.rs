@@ -8,43 +8,13 @@ mod select;
 mod typename;
 
 use crate::error::{Error, Result};
-use crate::protobuf::{AExprKind, CoercionForm, Node, ParseResult};
+use crate::protobuf::{self as p, AExprKind, CoercionForm, Node, ParseResult};
 use crate::{NodeEnum, NodeRef};
 
 // Deparse counts AST edges, including typed helper nodes such as TypeName.
 // This is independent of how the parser measures nested SQL syntax. The heap
 // work stack lets us accept deep trees supplied by the PG17 oracle as well.
 const MAX_DEPTH: usize = 1024;
-const MAX_POSITION_PADDING: usize = 1024 * 1024;
-
-#[derive(Default)]
-struct Positions {
-    anchored_prefix: usize,
-    padding: usize,
-}
-
-impl Positions {
-    fn preserve(&mut self, sql: &mut String, offset: usize, may_compact: bool) -> Result<()> {
-        if sql.len() > offset && may_compact {
-            let suffix = sql
-                .get(self.anchored_prefix..)
-                .and_then(ident::compact_fragment)
-                .ok_or_else(|| unsupported("cannot compact JSON_TABLE prefix"))?;
-            sql.truncate(self.anchored_prefix);
-            sql.push_str(&suffix);
-        }
-        let padding = offset
-            .checked_sub(sql.len())
-            .ok_or_else(|| unsupported("cannot preserve JSON_TABLE path name location"))?;
-        if padding > MAX_POSITION_PADDING - self.padding {
-            return Err(unsupported("JSON_TABLE path location padding limit"));
-        }
-        self.padding += padding;
-        self.anchored_prefix = offset;
-        sql.extend(std::iter::repeat_n(' ', padding));
-        Ok(())
-    }
-}
 
 /// Render a sequence of raw SELECT statements as PostgreSQL SQL.
 ///
@@ -54,7 +24,6 @@ impl Positions {
 /// node shapes, and [Error::RecursionLimit] when a path exceeds 1024 raw AST edges.
 pub fn deparse(protobuf: &ParseResult) -> Result<String> {
     let mut sql = String::new();
-    let mut positions = Positions::default();
     for statement in &protobuf.stmts {
         let node = statement
             .stmt
@@ -67,7 +36,7 @@ pub fn deparse(protobuf: &ParseResult) -> Result<String> {
         if !sql.is_empty() {
             sql.push_str("; ");
         }
-        render(root, MAX_DEPTH, &mut sql, &mut positions)?;
+        render(root, MAX_DEPTH, &mut sql)?;
     }
     Ok(sql)
 }
@@ -106,12 +75,7 @@ impl NodeEnum {
             return Err(unsupported("write statement outside a SELECT CTE"));
         }
         let mut sql = String::new();
-        render(
-            self.to_ref(),
-            MAX_DEPTH,
-            &mut sql,
-            &mut Positions::default(),
-        )?;
+        render(self.to_ref(), MAX_DEPTH, &mut sql)?;
         Ok(sql)
     }
 }
@@ -120,7 +84,6 @@ enum Part<'a> {
     Text(&'static str),
     Owned(String),
     Node(NodeRef<'a>),
-    Position(usize),
     StartRepeatedSource,
     EndFirstSource,
     CheckRepeatedSource,
@@ -134,12 +97,7 @@ struct Render<'a> {
     parts: Vec<Part<'a>>,
 }
 
-fn render(
-    root: NodeRef<'_>,
-    max_depth: usize,
-    sql: &mut String,
-    positions: &mut Positions,
-) -> Result<()> {
+fn render(root: NodeRef<'_>, max_depth: usize, sql: &mut String) -> Result<()> {
     let mut work = vec![(Part::Node(root), 0)];
     let mut out = Render { parts: Vec::new() };
     let mut repeated_sources = Vec::new();
@@ -147,9 +105,6 @@ fn render(
         match part {
             Part::Text(text) => sql.push_str(text),
             Part::Owned(text) => sql.push_str(&text),
-            Part::Position(position) => {
-                positions.preserve(sql, position, repeated_sources.is_empty())?;
-            }
             Part::StartRepeatedSource => repeated_sources.push((sql.len(), sql.len())),
             Part::EndFirstSource => {
                 let (_, end) = repeated_sources
@@ -204,12 +159,6 @@ impl<'a> Render<'a> {
         self.parts.push(Part::Owned(text));
     }
 
-    fn position(&mut self, position: i32) -> Result<()> {
-        let position = usize::try_from(position).map_err(|_| unsupported("negative position"))?;
-        self.parts.push(Part::Position(position));
-        Ok(())
-    }
-
     fn reference(&mut self, node: NodeRef<'a>) {
         self.parts.push(Part::Node(node));
     }
@@ -224,31 +173,115 @@ impl<'a> Render<'a> {
     /// their text. Defer the checks to the heap stack just like any other child.
     fn repeated_source(&mut self, source: &'a Node, duplicates: &[&'a Node]) -> Result<()> {
         if duplicates.is_empty() {
-            return self.node(source);
+            return self.value(source);
         }
         self.parts.push(Part::StartRepeatedSource);
-        self.node(source)?;
+        self.value(source)?;
         self.parts.push(Part::EndFirstSource);
         for duplicate in duplicates {
-            self.node(duplicate)?;
+            self.value(duplicate)?;
             self.parts.push(Part::CheckRepeatedSource);
         }
         self.parts.push(Part::EndRepeatedSource);
         Ok(())
     }
 
-    fn nodes(&mut self, nodes: &'a [Node], separator: &'static str) -> Result<()> {
+    fn list(
+        &mut self,
+        nodes: &'a [Node],
+        separator: &'static str,
+        mut emit: impl FnMut(&mut Self, &'a Node) -> Result<()>,
+    ) -> Result<()> {
         for (index, node) in nodes.iter().enumerate() {
             if index != 0 {
                 self.text(separator);
             }
-            self.node(node)?;
+            emit(self, node)?;
         }
         Ok(())
     }
 
+    fn nodes(&mut self, nodes: &'a [Node], separator: &'static str) -> Result<()> {
+        self.list(nodes, separator, Self::node)
+    }
+
     fn value(&mut self, node: &'a Node) -> Result<()> {
         self.reference(expression_node(node)?);
+        Ok(())
+    }
+
+    fn values(&mut self, nodes: &'a [Node], separator: &'static str) -> Result<()> {
+        self.list(nodes, separator, Self::value)
+    }
+
+    fn sorts(&mut self, nodes: &'a [Node]) -> Result<()> {
+        self.list(nodes, ", ", |r, node| {
+            let NodeRef::SortBy(sort) = node_ref(node)? else {
+                return Err(unsupported("expected ORDER BY item"));
+            };
+            r.reference(sort.to_ref());
+            Ok(())
+        })
+    }
+
+    fn table_item(&mut self, node: &'a Node) -> Result<()> {
+        let item = node_ref(node)?;
+        if !matches!(
+            item,
+            NodeRef::RangeVar(_)
+                | NodeRef::JoinExpr(_)
+                | NodeRef::RangeSubselect(_)
+                | NodeRef::RangeFunction(_)
+                | NodeRef::RangeTableFunc(_)
+                | NodeRef::RangeTableSample(_)
+                | NodeRef::JsonTable(_)
+        ) {
+            return Err(unsupported("expected FROM item"));
+        }
+        self.reference(item);
+        Ok(())
+    }
+
+    fn table_items(&mut self, nodes: &'a [Node]) -> Result<()> {
+        self.list(nodes, ", ", Self::table_item)
+    }
+
+    fn targets(&mut self, nodes: &'a [Node]) -> Result<()> {
+        self.list(nodes, ", ", |r, node| {
+            let NodeRef::ResTarget(target) = node_ref(node)? else {
+                return Err(unsupported("expected result target"));
+            };
+            r.reference(target.to_ref());
+            Ok(())
+        })
+    }
+
+    fn groups(&mut self, nodes: &'a [Node]) -> Result<()> {
+        self.list(nodes, ", ", |r, node| {
+            if let NodeRef::GroupingSet(group) = node_ref(node)? {
+                r.reference(group.to_ref());
+                Ok(())
+            } else {
+                r.value(node)
+            }
+        })
+    }
+
+    fn cycle_constant(&mut self, node: &'a Node) -> Result<()> {
+        let NodeRef::AConst(value) = node_ref(node)? else {
+            return Err(unsupported("expected CYCLE constant"));
+        };
+        // CYCLE takes AexprConst, which has no leading sign production.
+        match &value.val {
+            Some(p::a_const::Val::Ival(v)) if v.ival < 0 => {
+                return Err(unsupported("signed CYCLE constant"));
+            }
+            Some(p::a_const::Val::Fval(v)) if v.fval.starts_with(['-', '+']) => {
+                return Err(unsupported("signed CYCLE constant"));
+            }
+            _ => {}
+        }
+        self.reference(value.to_ref());
         Ok(())
     }
 

@@ -46,15 +46,53 @@ fn indices<'a>(r: &mut Render<'a>, n: &'a p::AIndices) -> Result<()> {
     r.text("[");
     if n.is_slice {
         if let Some(a) = &n.lidx {
-            r.node(a)?;
+            r.value(a)?;
         }
         r.text(":");
     }
     if let Some(a) = &n.uidx {
-        r.node(a)?;
+        r.value(a)?;
     }
     r.text("]");
     Ok(())
+}
+
+// gram.y: func_expr_windowless, used by function items in FROM.
+pub(super) fn windowless(node: NodeRef<'_>) -> bool {
+    match node {
+        NodeRef::FuncCall(call) => {
+            call.agg_filter.is_none()
+                && call.over.is_none()
+                && !call.agg_within_group
+                && (call.funcformat == p::CoercionForm::CoerceExplicitCall as i32
+                    || (call.funcformat == p::CoercionForm::CoerceSqlSyntax as i32
+                        && sql_function_name(call).is_ok_and(|name| !infix_sql_function(name))))
+        }
+        NodeRef::AExpr(expr) => expr.kind == p::AExprKind::AexprNullif as i32,
+        NodeRef::XmlExpr(expr) => expr.op != p::XmlExprOp::IsDocument as i32,
+        NodeRef::JsonObjectAgg(agg) => agg
+            .constructor
+            .as_ref()
+            .is_some_and(|c| c.agg_filter.is_none() && c.over.is_none()),
+        NodeRef::JsonArrayAgg(agg) => agg
+            .constructor
+            .as_ref()
+            .is_some_and(|c| c.agg_filter.is_none() && c.over.is_none()),
+        NodeRef::TypeCast(_)
+        | NodeRef::SqlvalueFunction(_)
+        | NodeRef::CoalesceExpr(_)
+        | NodeRef::MinMaxExpr(_)
+        | NodeRef::XmlSerialize(_)
+        | NodeRef::JsonObjectConstructor(_)
+        | NodeRef::JsonArrayConstructor(_)
+        | NodeRef::JsonArrayQueryConstructor(_)
+        | NodeRef::JsonParseExpr(_)
+        | NodeRef::JsonScalarExpr(_)
+        | NodeRef::JsonSerializeExpr(_)
+        | NodeRef::MergeSupportFunc(_)
+        | NodeRef::JsonFuncExpr(_) => true,
+        _ => false,
+    }
 }
 
 pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> {
@@ -104,7 +142,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
         NodeRef::AIndirection(n) => {
             require(!n.indirection.is_empty(), "empty indirection")?;
             r.text("(");
-            r.node(needed(n.arg.as_deref())?)?;
+            r.value(needed(n.arg.as_deref())?)?;
             r.text(")");
             for (i, field) in n.indirection.iter().enumerate() {
                 match node_ref(field)? {
@@ -128,7 +166,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                         return Err(unsupported("NOT arity"));
                     };
                     r.text("NOT (");
-                    r.node(arg)?;
+                    r.value(arg)?;
                     r.text(")");
                 }
                 p::BoolExprType::AndExpr | p::BoolExprType::OrExpr => {
@@ -177,7 +215,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             )?;
             r.text("CASE ");
             if let Some(a) = &n.arg {
-                r.node(a)?;
+                r.value(a)?;
                 r.text(" ");
             }
             for a in &n.args {
@@ -189,7 +227,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             }
             if let Some(a) = &n.defresult {
                 r.text("ELSE ");
-                r.node(a)?;
+                r.value(a)?;
                 r.text(" ");
             }
             r.text("END");
@@ -204,7 +242,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                 "COALESCE shape",
             )?;
             r.text("COALESCE(");
-            r.nodes(&n.args, ", ")?;
+            r.values(&n.args, ", ")?;
             r.text(")");
         }
         NodeRef::MinMaxExpr(n) => {
@@ -221,7 +259,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                 Ok(p::MinMaxOp::IsLeast) => "LEAST(",
                 _ => return Err(unsupported("min/max operator")),
             });
-            r.nodes(&n.args, ", ")?;
+            r.values(&n.args, ", ")?;
             r.text(")");
         }
         NodeRef::GroupingFunc(n) => {
@@ -230,7 +268,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                 "GROUPING shape",
             )?;
             r.text("GROUPING(");
-            r.nodes(&n.args, ", ")?;
+            r.values(&n.args, ", ")?;
             r.text(")");
         }
         NodeRef::MergeSupportFunc(n) => {
@@ -250,12 +288,12 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
                 Ok(p::CoercionForm::CoerceImplicitCast) if n.args.len() >= 2 => r.text("("),
                 _ => return Err(unsupported("row format")),
             }
-            r.nodes(&n.args, ", ")?;
+            r.values(&n.args, ", ")?;
             r.text(")");
         }
         NodeRef::AArrayExpr(n) => {
             r.text("ARRAY[");
-            r.nodes(&n.elements, ", ")?;
+            r.values(&n.elements, ", ")?;
             r.text("]");
         }
         NodeRef::SubLink(n) => sublink(r, n)?,
@@ -264,7 +302,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
         NodeRef::XmlSerialize(n) => {
             r.text("XMLSERIALIZE(");
             xmloption(r, n.xmloption)?;
-            r.node(needed(n.expr.as_deref())?)?;
+            r.value(needed(n.expr.as_deref())?)?;
             r.text(" AS ");
             r.reference(
                 n.type_name
@@ -374,7 +412,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
         NodeRef::JsonScalarExpr(n) => {
             require(n.output.is_none(), "JSON scalar output")?;
             r.text("JSON_SCALAR(");
-            r.node(needed(n.expr.as_deref())?)?;
+            r.value(needed(n.expr.as_deref())?)?;
             r.text(")");
         }
         NodeRef::JsonSerializeExpr(n) => {
@@ -423,7 +461,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             )?;
             if !c.agg_order.is_empty() {
                 r.text(" ORDER BY ");
-                r.nodes(&c.agg_order, ", ")?;
+                r.sorts(&c.agg_order)?;
             }
             nulls(r, n.absent_on_null);
             output(r, c.output.as_ref())?;
@@ -479,7 +517,7 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
         r.text(" ");
         // Parentheses prevent adjacent minus tokens from becoming a comment.
         r.text("(");
-        r.node(right)?;
+        r.value(right)?;
         r.text(")");
         return Ok(());
     }
@@ -498,7 +536,7 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
             } else {
                 " ALL ("
             });
-            r.node(right)?;
+            r.value(right)?;
             r.text(")");
         }
         AexprDistinct | AexprNotDistinct => {
@@ -514,9 +552,9 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
         AexprNullif => {
             require(name == "=", "NULLIF operator")?;
             r.text("NULLIF(");
-            r.node(left)?;
+            r.value(left)?;
             r.text(", ");
-            r.node(right)?;
+            r.value(right)?;
             r.text(")");
         }
         AexprIn => {
@@ -525,7 +563,7 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
             require(!args.is_empty(), "empty IN")?;
             r.expr(left)?;
             r.text(if name == "=" { " IN (" } else { " NOT IN (" });
-            r.nodes(args, ", ")?;
+            r.values(args, ", ")?;
             r.text(")");
         }
         AexprBetween | AexprNotBetween | AexprBetweenSym | AexprNotBetweenSym => {
@@ -544,7 +582,7 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
             r.text(keyword);
             r.text(" ");
             r.text("(");
-            r.node(lower)?;
+            r.value(lower)?;
             r.text(")");
             r.text(" AND ");
             r.expr(upper)?;
@@ -605,10 +643,7 @@ fn plain_call(n: &p::FuncCall) -> bool {
 }
 fn function<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
     if n.funcformat == p::CoercionForm::CoerceSqlSyntax as i32 {
-        r.text("(");
-        sqlfunction(r, n)?;
-        r.text(")");
-        return Ok(());
+        return sqlfunction(r, n);
     }
     require(
         n.funcformat == p::CoercionForm::CoerceExplicitCall as i32,
@@ -656,17 +691,17 @@ fn function<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
         if let NodeRef::NamedArgExpr(arg) = node_ref(a)? {
             namedarg(r, arg)?;
         } else {
-            r.node(a)?;
+            r.value(a)?;
         }
     }
     if !n.agg_order.is_empty() && !n.agg_within_group {
         r.text(" ORDER BY ");
-        r.nodes(&n.agg_order, ", ")?;
+        r.sorts(&n.agg_order)?;
     }
     r.text(")");
     if n.agg_within_group {
         r.text(" WITHIN GROUP (ORDER BY ");
-        r.nodes(&n.agg_order, ", ")?;
+        r.sorts(&n.agg_order)?;
         r.text(")");
     }
     aggregate_tail(r, n.agg_filter.as_deref(), n.over.as_deref())
@@ -678,7 +713,7 @@ fn aggregate_tail<'a>(
 ) -> Result<()> {
     if let Some(a) = filter {
         r.text(" FILTER (WHERE ");
-        r.node(a)?;
+        r.value(a)?;
         r.text(")");
     }
     if let Some(w) = over {
@@ -687,6 +722,19 @@ fn aggregate_tail<'a>(
     }
     Ok(())
 }
+
+fn sql_function_name(call: &p::FuncCall) -> Result<&str> {
+    let [schema, name] = call.funcname.as_slice() else {
+        return Err(unsupported("SQL function name"));
+    };
+    require(string(schema)? == "pg_catalog", "SQL function schema")?;
+    string(name)
+}
+
+fn infix_sql_function(name: &str) -> bool {
+    matches!(name, "timezone" | "is_normalized" | "overlaps")
+}
+
 fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
     require(
         n.agg_order.is_empty()
@@ -698,16 +746,18 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
             && !n.func_variadic,
         "SQL function flags",
     )?;
-    let [schema, name] = n.funcname.as_slice() else {
-        return Err(unsupported("SQL function name"));
-    };
-    require(string(schema)? == "pg_catalog", "SQL function schema")?;
-    let name = string(name)?;
+    let name = sql_function_name(n)?;
+    // FROM accepts the self-delimited forms directly as windowless functions.
+    // The infix forms need grouping when emitted as expressions.
+    let infix = infix_sql_function(name);
+    if infix {
+        r.text("(");
+    }
     match (name, n.args.as_slice()) {
         ("system_user", []) => r.text("SYSTEM_USER"),
         ("pg_collation_for", [arg]) => {
             r.text("COLLATION FOR (");
-            r.node(arg)?;
+            r.value(arg)?;
             r.text(")");
         }
         ("timezone", [arg]) => {
@@ -722,12 +772,12 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
         ("extract", [field, input]) => {
             r.text("EXTRACT(");
             if matches!(node_ref(field)?, NodeRef::ParamRef(_)) {
-                r.node(field)?;
+                r.value(field)?;
             } else {
                 r.literal(const_string(field)?)?;
             }
             r.text(" FROM ");
-            r.node(input)?;
+            r.value(input)?;
             r.text(")");
         }
         ("is_normalized", [input, form @ ..]) if form.len() <= 1 => {
@@ -741,7 +791,7 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
         }
         ("normalize", [input, form @ ..]) if form.len() <= 1 => {
             r.text("NORMALIZE(");
-            r.node(input)?;
+            r.value(input)?;
             if let [form] = form {
                 r.text(", ");
                 r.text(normal_form(form)?);
@@ -750,14 +800,14 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
         }
         ("overlay", [input, replacement, start, length @ ..]) if length.len() <= 1 => {
             r.text("OVERLAY(");
-            r.node(input)?;
+            r.value(input)?;
             r.text(" PLACING ");
-            r.node(replacement)?;
+            r.value(replacement)?;
             r.text(" FROM ");
-            r.node(start)?;
+            r.value(start)?;
             if let [length] = length {
                 r.text(" FOR ");
-                r.node(length)?;
+                r.value(length)?;
             }
             r.text(")");
         }
@@ -770,12 +820,12 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
         }
         ("substring", [input, start, length @ ..]) if length.len() <= 1 => {
             r.text("SUBSTRING(");
-            r.node(input)?;
+            r.value(input)?;
             r.text(" FROM ");
-            r.node(start)?;
+            r.value(start)?;
             if let [length] = length {
                 r.text(" FOR ");
-                r.node(length)?;
+                r.value(length)?;
             }
             r.text(")");
         }
@@ -785,28 +835,31 @@ fn sqlfunction<'a>(r: &mut Render<'a>, n: &'a p::FuncCall) -> Result<()> {
                 "rtrim" => "TRIM(TRAILING FROM ",
                 _ => "TRIM(BOTH FROM ",
             });
-            r.nodes(args, ", ")?;
+            r.values(args, ", ")?;
             r.text(")");
         }
         ("xmlexists", [path, input]) => {
             r.text("XMLEXISTS((");
-            r.node(path)?;
+            r.value(path)?;
             r.text(") PASSING ");
-            r.node(input)?;
+            r.value(input)?;
             r.text(")");
         }
         ("overlaps", [left_start, left_end, right_start, right_end]) => {
             r.text("(");
-            r.node(left_start)?;
+            r.value(left_start)?;
             r.text(", ");
-            r.node(left_end)?;
+            r.value(left_end)?;
             r.text(") OVERLAPS (");
-            r.node(right_start)?;
+            r.value(right_start)?;
             r.text(", ");
-            r.node(right_end)?;
+            r.value(right_end)?;
             r.text(")");
         }
         _ => return Err(unsupported("SQL syntax function")),
+    }
+    if infix {
+        r.text(")");
     }
     Ok(())
 }
@@ -937,7 +990,7 @@ fn xml<'a>(r: &mut Render<'a>, n: &'a p::XmlExpr) -> Result<()> {
         IsXmlconcat => {
             require(!n.args.is_empty(), "XMLCONCAT arity")?;
             r.text("XMLCONCAT(");
-            r.nodes(&n.args, ", ")?;
+            r.values(&n.args, ", ")?;
             r.text(")");
         }
         IsXmlelement | IsXmlforest => {
@@ -970,7 +1023,7 @@ fn xml<'a>(r: &mut Render<'a>, n: &'a p::XmlExpr) -> Result<()> {
                 }
                 if !n.args.is_empty() {
                     r.text(", ");
-                    r.nodes(&n.args, ", ")?;
+                    r.values(&n.args, ", ")?;
                 }
             }
             r.text(")");
@@ -981,7 +1034,7 @@ fn xml<'a>(r: &mut Render<'a>, n: &'a p::XmlExpr) -> Result<()> {
             };
             r.text("XMLPARSE(");
             xmloption(r, n.xmloption)?;
-            r.node(input)?;
+            r.value(input)?;
             let preserve = match node_ref(preserve)? {
                 NodeRef::AConst(p::AConst {
                     isnull: false,
@@ -1002,7 +1055,7 @@ fn xml<'a>(r: &mut Render<'a>, n: &'a p::XmlExpr) -> Result<()> {
             r.ident(&n.name)?;
             if let Some(a) = n.args.first() {
                 r.text(", ");
-                r.node(a)?;
+                r.value(a)?;
             }
             r.text(")");
         }
@@ -1011,12 +1064,12 @@ fn xml<'a>(r: &mut Render<'a>, n: &'a p::XmlExpr) -> Result<()> {
                 return Err(unsupported("XMLROOT arity"));
             };
             r.text("XMLROOT(");
-            r.node(input)?;
+            r.value(input)?;
             r.text(", VERSION ");
             if matches!(node_ref(version)?,NodeRef::AConst(a) if a.isnull&&a.val.is_none()) {
                 r.text("NO VALUE");
             } else {
-                r.node(version)?;
+                r.value(version)?;
             }
             let flag = match node_ref(standalone)? {
                 NodeRef::AConst(p::AConst {
@@ -1100,7 +1153,7 @@ fn behavior<'a>(r: &mut Render<'a>, n: &'a p::JsonBehavior) -> Result<()> {
     require(!n.coerce, "analyzed JSON behavior")?;
     if n.btype == p::JsonBehaviorType::JsonBehaviorDefault as i32 {
         r.text("DEFAULT ");
-        r.node(needed(n.expr.as_deref())?)?;
+        r.value(needed(n.expr.as_deref())?)?;
         return Ok(());
     }
     require(n.expr.is_none(), "JSON behavior expression")?;
@@ -1133,7 +1186,7 @@ fn jsonfunc<'a>(r: &mut Render<'a>, n: &'a p::JsonFuncExpr) -> Result<()> {
             .ok_or_else(|| unsupported("JSON context item"))?,
     )?;
     r.text(", ");
-    r.node(needed(n.pathspec.as_deref())?)?;
+    r.value(needed(n.pathspec.as_deref())?)?;
     if !n.passing.is_empty() {
         r.text(" PASSING ");
         for (i, a) in n.passing.iter().enumerate() {
@@ -1196,16 +1249,16 @@ fn namedarg<'a>(r: &mut Render<'a>, n: &'a p::NamedArgExpr) -> Result<()> {
     )?;
     r.ident(&n.name)?;
     r.text(" => ");
-    r.node(needed(n.arg.as_deref())?)?;
+    r.value(needed(n.arg.as_deref())?)?;
 
     Ok(())
 }
 fn casewhen<'a>(r: &mut Render<'a>, n: &'a p::CaseWhen) -> Result<()> {
     require(n.xpr.is_none(), "analyzed CASE arm")?;
     r.text("WHEN ");
-    r.node(needed(n.expr.as_deref())?)?;
+    r.value(needed(n.expr.as_deref())?)?;
     r.text(" THEN ");
-    r.node(needed(n.result.as_deref())?)?;
+    r.value(needed(n.result.as_deref())?)?;
 
     Ok(())
 }

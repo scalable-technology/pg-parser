@@ -255,11 +255,81 @@ fn wrong_select_child_kinds_fail_closed() {
 }
 
 #[test]
-fn json_table_preserves_named_path_positions() {
+fn from_accepts_sql_syntax_functions() {
     for sql in [
-        "SELECT*FROM JSON_TABLE('{}','$'AS root COLUMNS(x int, NESTED '$' AS child COLUMNS(y int)))j",
-        "  SELECT * FROM JSON_TABLE('{}', '$'    AS root COLUMNS (NESTED PATH '$' AS     child COLUMNS (x int))) AS j",
+        "SELECT * FROM SUBSTRING('hello' FROM 2 FOR 3)",
+        "SELECT * FROM TRIM(BOTH 'x' FROM 'xax')",
+        "SELECT * FROM OVERLAY('abc' PLACING 'x' FROM 2)",
+        "SELECT * FROM EXTRACT(year FROM timestamp '2020-01-01')",
+        "SELECT * FROM NORMALIZE('a', NFC)",
+        "SELECT * FROM POSITION('a' IN 'ba')",
+        "SELECT * FROM COLLATION FOR ('a')",
+        "SELECT * FROM SYSTEM_USER",
+        "SELECT * FROM XMLEXISTS('//a' PASSING '<a/>')",
+        "SELECT * FROM ROWS FROM (SUBSTRING('hello' FROM 2 FOR 3))",
     ] {
         deparse_roundtrip(sql);
     }
+}
+
+#[test]
+fn json_table_keeps_path_names_at_new_offsets() {
+    for sql in [
+        "SELECT*FROM JSON_TABLE('{}','$'AS root COLUMNS(x int, NESTED '$' AS child COLUMNS(y int)))j",
+        "  SELECT * FROM JSON_TABLE('{}', '$'    AS root COLUMNS (NESTED PATH '$' AS     child COLUMNS (x int))) AS j",
+        "SELECT 1::int, * FROM JSON_TABLE('{}', '$' AS root COLUMNS (x int)) j",
+        "SELECT -a, * FROM JSON_TABLE('{}', '$' AS root COLUMNS (x int)) j",
+        "WITH w AS (UPDATE t SET (a, b) = (SELECT x, y FROM JSON_TABLE('{}', '$' AS root COLUMNS (x int, y int)) j)) SELECT * FROM w",
+    ] { deparse_roundtrip(sql); }
+}
+
+#[test]
+fn json_table_subtree_drops_large_path_offset_without_padding() {
+    use pg_query::{protobuf as oracle, NodeEnum};
+
+    let original = pg_query::parse(
+        "CREATE VIEW v AS SELECT * FROM JSON_TABLE('{}', '$' AS root COLUMNS (x int)) j",
+    )
+    .expect("view fixture");
+    let mut tree = original.protobuf;
+    let statement = tree.stmts.first_mut().expect("view statement");
+    let Some(NodeEnum::ViewStmt(view)) = statement
+        .stmt
+        .as_deref_mut()
+        .and_then(|node| node.node.as_mut())
+    else {
+        panic!("view node");
+    };
+    let mut query = view.query.take().expect("view query");
+    let Some(NodeEnum::SelectStmt(select)) = query.node.as_mut() else {
+        panic!("select node");
+    };
+    let Some(NodeEnum::JsonTable(table)) = select
+        .from_clause
+        .first_mut()
+        .and_then(|node| node.node.as_mut())
+    else {
+        panic!("JSON_TABLE node");
+    };
+    table.pathspec.as_mut().expect("named path").name_location = 2_000_000;
+    let expected = oracle::ParseResult {
+        version: tree.version,
+        stmts: vec![oracle::RawStmt {
+            stmt: Some(query),
+            ..Default::default()
+        }],
+    };
+
+    let native: p::ParseResult = from_oracle(&expected);
+    let rendered = native.deparse().expect("render extracted SELECT");
+    assert!(rendered.len() < 128, "the subtree must not be padded");
+    assert!(rendered.contains("'$' AS root"), "{rendered}");
+    let reparsed = pg_query::parse(&rendered).expect("reparse extracted SELECT");
+    compare_deparse_trees(&reparsed.protobuf, &expected).expect("only source positions differ");
+
+    let renamed = pg_query::parse(&rendered.replace("AS root", "AS other"))
+        .expect("changing the path name retains valid SQL");
+    let error =
+        compare_deparse_trees(&renamed.protobuf, &expected).expect_err("the path name is semantic");
+    assert!(error.contains(".pathspec.name"), "{error}");
 }
