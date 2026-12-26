@@ -1,0 +1,1 @@
+COMMENT ON SCHEMA a.b IS 'x'

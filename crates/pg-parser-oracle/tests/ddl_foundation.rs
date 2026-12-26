@@ -150,15 +150,7 @@ fn set_reset_discard_negatives_are_syntax_errors() {
 fn unbuilt_statements_are_unsupported_at_the_first_token() {
     for sql in [
         // utility
-        "SHOW a",
-        "BEGIN",
-        "COMMIT",
-        "TRUNCATE a",
-        "COMMENT ON TABLE a IS 'x'",
-        "LISTEN a",
-        "CALL f()",
-        "ALTER SYSTEM SET a = 1",
-        "PREPARE TRANSACTION 'x'",
+        // (built in M4a-1: tests/ddl_utility.rs)
         // security
         "GRANT SELECT ON a TO b",
         "REVOKE a FROM b",
@@ -208,29 +200,24 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
     }
 }
 
-/// The special SET forms are the utility slice's: Unsupported at their
-/// first keyword (after `SET [LOCAL|SESSION]`), never Ok or Syntax.
+/// The special SET forms (built in M4a-1, parser/ddl/utility.rs): the
+/// oracle's trees.
 #[test]
-fn special_set_forms_are_unsupported() {
-    for (sql, offset) in [
-        ("SET TIME ZONE 'UTC'", 4),
-        ("SET LOCAL TIME ZONE DEFAULT", 10),
-        ("SET SCHEMA 'a'", 4),
-        ("SET NAMES 'utf8'", 4),
-        ("SET ROLE a", 4),
-        ("SET SESSION AUTHORIZATION a", 4),
-        ("SET SESSION SESSION AUTHORIZATION DEFAULT", 12),
-        ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", 4),
-        ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", 4),
-        ("SET XML OPTION DOCUMENT", 4),
-        ("SET TRANSACTION SNAPSHOT 'x'", 4),
-        ("SET LOCAL ROLE $1", 10),
+fn special_set_forms_match_the_oracle() {
+    for sql in [
+        "SET TIME ZONE 'UTC'",
+        "SET LOCAL TIME ZONE DEFAULT",
+        "SET SCHEMA 'a'",
+        "SET NAMES 'utf8'",
+        "SET ROLE a",
+        "SET SESSION AUTHORIZATION a",
+        "SET SESSION SESSION AUTHORIZATION DEFAULT",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET XML OPTION DOCUMENT",
+        "SET TRANSACTION SNAPSHOT 'x'",
+        "SET LOCAL ROLE $1",
     ] {
-        assert!(pg_query::parse(sql).is_ok(), "{sql:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(&pure, Err(pg_parser::Error::Unsupported { offset: o, .. }) if *o == offset),
-            "{sql:?}: must be Unsupported at byte {offset}: {pure:?}"
-        );
+        assert_equal_tree(sql, 1);
     }
 }

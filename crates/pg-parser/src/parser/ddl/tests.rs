@@ -1018,8 +1018,7 @@ fn deep_expressions_in_ddl_fail_closed_on_a_small_stack() {
 
 /// `SetResetClause` (`ALTER ROLE a SET b TO 1`, `ALTER ROLE a RESET ALL`:
 /// the oracle's AlterRoleSetStmt `setstmt`) and `FunctionSetResetClause`
-/// (`CREATE FUNCTION ... SET a FROM CURRENT`); a special form waits for the
-/// utility slice (Unsupported at its keyword).
+/// (`CREATE FUNCTION ... SET a FROM CURRENT`), and a special form.
 #[test]
 fn set_reset_clauses_match_the_oracle_dump() {
     use crate::protobuf::{a_const, AConst, VariableSetKind, VariableSetStmt};
@@ -1054,12 +1053,19 @@ fn set_reset_clauses_match_the_oracle_dump() {
             .parse_function_set_reset_clause()),
         set(VariableSetKind::VarReset, "timezone", vec![])
     );
-    let (result, _) = run("ALTER ROLE a SET TIME ZONE 'UTC'", 3, |p| {
-        p.parse_set_reset_clause()
-    });
-    assert!(
-        matches!(result, Err(Error::Unsupported { offset: 17, .. })),
-        "{result:?}"
+    // A special form (M4a-1, parser/ddl/utility.rs): the oracle's
+    // `timezone` with the string at 27.
+    let utc = Node {
+        node: Some(node::Node::AConst(AConst {
+            isnull: false,
+            location: 27,
+            val: Some(a_const::Val::Sval(PgString { sval: "UTC".into() })),
+        })),
+    };
+    assert_eq!(
+        whole("ALTER ROLE a SET TIME ZONE 'UTC'", 3, |p| p
+            .parse_set_reset_clause()),
+        set(VariableSetKind::VarSetValue, "timezone", vec![utc])
     );
     syntax_at("x SET 1", 1, 6, |p| p.parse_set_reset_clause());
     syntax_at("x a", 1, 2, |p| p.parse_set_reset_clause());

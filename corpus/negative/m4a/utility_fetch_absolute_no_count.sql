@@ -1,0 +1,1 @@
+FETCH ABSOLUTE c
