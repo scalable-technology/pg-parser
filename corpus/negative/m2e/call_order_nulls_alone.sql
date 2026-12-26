@@ -1,0 +1,2 @@
+-- M2e-3: NULLS without FIRST or LAST is NULLS_P.
+SELECT f(a ORDER BY a NULLS);

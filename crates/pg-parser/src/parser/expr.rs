@@ -159,7 +159,8 @@ const NEVER_STARTS: [PgToken; 37] = [
 
 /// The SQL value functions of `func_expr_common_subexpr`: a whole
 /// `func_expr` alone (`CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME` and
-/// `LOCALTIMESTAMP` also with `'(' Iconst ')'`). Not built yet (M2e).
+/// `LOCALTIMESTAMP` also with `'(' Iconst ')'`). parser/special.rs reads
+/// each (M2e-5).
 const SQL_VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::CurrentCatalog,
     PgToken::CurrentDate,
@@ -175,11 +176,120 @@ const SQL_VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::User,
 ];
 
+/// The M2e module that reads a c_expr start ([`c_expr_start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CExpr {
+    /// parser/special.rs: CASE, COALESCE, NULLIF, GREATEST, LEAST,
+    /// GROUPING, MERGE_ACTION, COLLATION FOR, the SQL value functions.
+    Special,
+    /// parser/sqlfunc.rs: EXTRACT, NORMALIZE, OVERLAY, POSITION, SUBSTRING,
+    /// TREAT, TRIM.
+    SqlFunc,
+    /// parser/array_row.rs: `ARRAY [`, `ROW (`.
+    ArrayRow,
+    /// parser/sublink.rs: `(SELECT`, `EXISTS (`, `ARRAY (`, `UNIQUE`.
+    Sublink,
+    /// parser/xml.rs: the XML functions.
+    Xml,
+    /// parser/json.rs: the SQL/JSON constructors, functions and aggregates.
+    Json,
+}
+
+/// Which module reads the c_expr that `tokens` (from the cursor on) start,
+/// if an M2e module owns it (M2e-0). Each start is the keyword (and the
+/// token after it) that only its gram.y rule has there:
+///
+/// - `CASE` and the SQL value functions ([`SQL_VALUE_FUNCTIONS`]) with any
+///   token after them, and `COLLATION FOR`: reserved or type_func_name
+///   keywords, no `ColId`;
+/// - `ARRAY`: `ARRAY (` is a subquery, any other `ARRAY` an `array_expr`
+///   (or the syntax error [`Parser::expression_start_error`] proves);
+/// - `UNIQUE` with any token after it: reserved, and gram.y has it in an
+///   expression only in `UNIQUE opt_unique_null_treatment
+///   select_with_parens` (parser/sublink.rs reads it and gives the
+///   action's error, or the syntax error at the token after it);
+/// - the col_name keywords of a c_expr or `func_expr_common_subexpr` form
+///   (`ROW`, `EXISTS`, `GROUPING`, `COALESCE`, `EXTRACT`, `XMLELEMENT`,
+///   `JSON_OBJECT`, ...) only before `(`: without it each is a column
+///   reference (`SELECT row`, `SELECT coalesce`);
+/// - `(` before `SELECT`, `TABLE`, `WITH` (not `WITH_LA`, which only
+///   `WITH TIME ZONE` and `WITH ORDINALITY` make), or `VALUES (`: a
+///   `select_with_parens`. `VALUES` with no `(` after it is a column
+///   reference (the oracle: `SELECT (values.a)`).
+///
+/// A typed literal is read before this is asked
+/// ([`Parser::parse_operand`]), so `CURRENT_SCHEMA 'x'` and
+/// `COLLATION (1)` (a `func_name`) never get here.
+fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
+    let mut rest = tokens.iter();
+    let token = rest.next()?;
+    let next = rest.next();
+    let paren = next.is_some_and(|t| t.kind == TokenKind::LParen);
+    if token.kind == TokenKind::LParen {
+        let TokenKind::Keyword { token: id, .. } = next?.kind else {
+            return None;
+        };
+        let after = rest.next();
+        let subquery = matches!(id, PgToken::Select | PgToken::Table | PgToken::With)
+            || (id == PgToken::Values && after.is_some_and(|t| t.kind == TokenKind::LParen));
+        return subquery.then_some(CExpr::Sublink);
+    }
+    let TokenKind::Keyword { token: id, .. } = token.kind else {
+        return None;
+    };
+    if id == PgToken::Case || SQL_VALUE_FUNCTIONS.contains(&id) {
+        return Some(CExpr::Special);
+    }
+    match id {
+        PgToken::Collation if next.is_some_and(|t| is_keyword(t, PgToken::For)) => {
+            Some(CExpr::Special)
+        }
+        PgToken::Array if paren => Some(CExpr::Sublink),
+        PgToken::Array => Some(CExpr::ArrayRow),
+        PgToken::Unique => Some(CExpr::Sublink),
+        _ if !paren => None,
+        PgToken::Coalesce
+        | PgToken::Nullif
+        | PgToken::Greatest
+        | PgToken::Least
+        | PgToken::Grouping
+        | PgToken::MergeAction => Some(CExpr::Special),
+        PgToken::Extract
+        | PgToken::Normalize
+        | PgToken::Overlay
+        | PgToken::Position
+        | PgToken::Substring
+        | PgToken::Treat
+        | PgToken::Trim => Some(CExpr::SqlFunc),
+        PgToken::Row => Some(CExpr::ArrayRow),
+        PgToken::Exists => Some(CExpr::Sublink),
+        PgToken::Xmlconcat
+        | PgToken::Xmlelement
+        | PgToken::Xmlexists
+        | PgToken::Xmlforest
+        | PgToken::Xmlparse
+        | PgToken::Xmlpi
+        | PgToken::Xmlroot
+        | PgToken::Xmlserialize => Some(CExpr::Xml),
+        PgToken::Json
+        | PgToken::JsonArray
+        | PgToken::JsonArrayagg
+        | PgToken::JsonExists
+        | PgToken::JsonObject
+        | PgToken::JsonObjectagg
+        | PgToken::JsonQuery
+        | PgToken::JsonScalar
+        | PgToken::JsonSerialize
+        | PgToken::JsonValue => Some(CExpr::Json),
+        _ => None,
+    }
+}
+
 /// Tokens that start no `a_expr` and are no `WHEN`: the end of input, `;`,
 /// `,`, `)`, `]`, `.` and `::`. FIRST(`a_expr`) holds names, keywords,
 /// constants, `PARAM`, `(` and prefix operators only; each of these tokens
 /// closes or continues something, and none opens an expression.
-fn starts_no_expression(token: Option<&Token>) -> bool {
+pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
     token.is_none_or(|t| {
         matches!(
             t.kind,
@@ -215,12 +325,18 @@ impl Parser<'_> {
     pub(super) fn parse_operand(&mut self) -> Result<Box<Node>> {
         let operand = match self.peek() {
             // The inner parse_expr sets the height.
-            Some(open) if open.kind == TokenKind::LParen => self.parse_paren_expr(open),
+            // `(SELECT` and the other subqueries are [`Parser::parse_c_expr`]'s.
+            Some(open) if open.kind == TokenKind::LParen && !self.at_c_expr() => {
+                self.parse_paren_expr(open)
+            }
             // `CAST '(' a_expr AS Typename ')'` and the casts after it.
             Some(cast) if is_keyword(cast, PgToken::Cast) => return self.parse_cast_expr(),
             // `text 'x'`, `a.b(1) $1`, `INTERVAL '1' DAY`, `N'x'`, ..., and
             // the casts after it (parser/typename.rs).
             _ if self.at_typed_literal() => return self.parse_typed_literal(),
+            // CASE, ARRAY, ROW, EXISTS, `(SELECT`, COALESCE, EXTRACT, ...:
+            // each in its own module (M2e-0).
+            _ if self.at_c_expr() => return self.parse_c_expr(),
             token => {
                 self.height = 0;
                 self.parse_atom(token)
@@ -232,6 +348,33 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether a c_expr start that an M2e module owns is at the cursor
+    /// ([`c_expr_start`]). A `bool`, not the module: this is asked in
+    /// [`Parser::parse_operand`], whose frame is on the recursion.
+    #[inline(never)]
+    fn at_c_expr(&self) -> bool {
+        c_expr_start(self.tokens.get(self.pos..).unwrap_or(&[])).is_some()
+    }
+
+    /// The c_expr at the cursor ([`Parser::at_c_expr`]), read by the module
+    /// that owns its start. The module is found again here, not passed
+    /// down, as [`Parser::parse_typed_literal`] finds its kind.
+    #[inline(never)]
+    fn parse_c_expr(&mut self) -> Result<Box<Node>> {
+        match c_expr_start(self.tokens.get(self.pos..).unwrap_or(&[])) {
+            Some(CExpr::Special) => self.parse_special_expr(),
+            Some(CExpr::SqlFunc) => self.parse_sql_syntax_func(),
+            Some(CExpr::ArrayRow) => self.parse_array_or_row(),
+            Some(CExpr::Sublink) => self.parse_sublink(),
+            Some(CExpr::Xml) => self.parse_xml_expr(),
+            Some(CExpr::Json) => self.parse_json_expr(),
+            None => Err(internal(
+                self.peek().map_or(self.sql.len(), |t| t.span.start),
+                "no c_expr start at the cursor",
+            )),
+        }
+    }
+
     /// An expression that is not parenthesized, at `token` (the cursor).
     ///
     /// A name is `columnref: ColId` ([`is_col_id`]: IDENT, an unreserved or
@@ -239,8 +382,8 @@ impl Parser<'_> {
     /// `SetToDefault`. Any other token is
     /// [`Parser::expression_start_error`]'s: a syntax error where gram.y
     /// proves one (M2c-12), else Unsupported, since it may start another
-    /// construct (a SQL value function, `NOT`, a clause after an empty
-    /// target list as in `SELECT FROM t`).
+    /// construct (`NOT`, a clause after an empty target list as in
+    /// `SELECT FROM t`).
     ///
     /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
     /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
@@ -375,32 +518,25 @@ impl Parser<'_> {
     ///   `func_name '(' '*' ')'`, whose `*` the typed literal reads before
     ///   its first argument. The oracle: `SELECT (*)`, `SELECT a[*]`,
     ///   `SELECT CAST(* AS int)`, `SELECT 1::t(*)`, `SELECT f(1, *)`.
-    /// - A `type_func_name_keyword` (`left`, `is`, `join`, ...; not
-    ///   `CURRENT_SCHEMA`, a SQL value function too): no `ColId`, so it can
-    ///   only begin `func_name` (`type_function_name`), which only
-    ///   `func_application` (`'('`) and `AexprConst` (`Sconst`, `'('`, and
-    ///   patch 01's `PARAM`) start with, and `param_name` (`=>`, `:=`) in a
-    ///   function argument. Any other token after it is a syntax error at
-    ///   that token (`SELECT left`, `SELECT left.a`, `SELECT (is 1)`).
-    ///   `COLLATION` also takes `FOR` (`COLLATION FOR '(' a_expr ')'`).
+    /// - A `type_func_name_keyword` (`left`, `is`, `join`, ...): no
+    ///   `ColId`, so it can only begin `func_name` (`type_function_name`),
+    ///   which only `func_application` (`'('`) and `AexprConst` (`Sconst`,
+    ///   `'('`, and patch 01's `PARAM`) start with, and `param_name` (`=>`,
+    ///   `:=`) in a function argument. Any other token after it is a syntax
+    ///   error at that token (`SELECT left`, `SELECT left.a`,
+    ///   `SELECT (is 1)`). (`COLLATION FOR` and `CURRENT_SCHEMA`, a SQL
+    ///   value function too, never get here: parser/special.rs reads them,
+    ///   M2e-5.)
     /// - `ARRAY`: `ARRAY select_with_parens | ARRAY array_expr` (`'['`), so
     ///   anything but `(` or `[` after it (`SELECT array`, `array 'x'`).
-    /// - `UNIQUE`: `UNIQUE opt_unique_null_treatment select_with_parens`,
-    ///   so anything but `(` or `NULLS` after it (`SELECT unique 'x'`).
-    /// - `CASE` and `NOT` (not `NOT_LA`): `CASE` takes `WHEN` or an
-    ///   `a_expr`, `NOT` an `a_expr`, so a token in
-    ///   [`starts_no_expression`] after either (`SELECT case`,
-    ///   `SELECT not.a`, `SELECT (not)`). And `CASE` then one constant,
-    ///   `$n` or name (a whole `case_arg` so far, which `WHEN`, an operator
-    ///   or more of its own may continue) then the end, `;`, `,` or `)`: a
-    ///   `case_expr` ends only at `END`, and none of these continues the
-    ///   `case_arg` (`SELECT case 'x'`, `SELECT (case a)`), a syntax error
-    ///   at that token.
-    /// - A SQL value function ([`SQL_VALUE_FUNCTIONS`]): a whole `func_expr`
-    ///   (or `'(' Iconst ')'` first), and `func_expr` takes no indirection,
-    ///   so `.` and `[` after it, and a constant or `$n` after it, as after
-    ///   any whole expression ([`ends_expression`]): `SELECT current_date.a`,
-    ///   `SELECT user[1]`, `SELECT localtime 'x'`.
+    /// - `NOT` (not `NOT_LA`): it takes an `a_expr`, so a token in
+    ///   [`starts_no_expression`] after it (`SELECT not.a`, `SELECT (not)`).
+    ///   (`CASE` never gets here: parser/special.rs reads it, M2e-4, with
+    ///   the M2c-12 rules for `SELECT case`, `SELECT case 'x'` and
+    ///   `SELECT (case a)`.)
+    ///   (A SQL value function never gets here either: parser/special.rs
+    ///   reads it, M2e-5, and `SELECT current_date.a`, `SELECT user[1]`
+    ///   and `SELECT localtime 'x'` stay syntax errors.)
     ///
     /// Anything else is Unsupported at `token`.
     #[cold]
@@ -417,49 +553,25 @@ impl Parser<'_> {
             return self.syntax(Some(token));
         }
         let follows = |ok: &dyn Fn(&Token) -> bool| next.is_some_and(ok);
-        let next_is_bad = if SQL_VALUE_FUNCTIONS.contains(&id) {
-            next.is_some_and(|t| {
-                matches!(t.kind, TokenKind::Dot | TokenKind::LBracket)
-                    || matches!(class(t), Class::Number | Class::BitString)
-                    // `current_schema 'x'` is a typed literal (it is a
-                    // `type_function_name`), read before `parse_atom`.
-                    || (id != PgToken::CurrentSchema
-                        && matches!(class(t), Class::String | Class::Param))
-            })
-        } else if is_type_func_name_keyword(&token.kind) {
+        let next_is_bad = if is_type_func_name_keyword(&token.kind) {
             !follows(&|t| {
                 matches!(class(t), Class::String | Class::Param)
                     || matches!(
                         t.kind,
                         TokenKind::LParen | TokenKind::EqualsGt | TokenKind::ColonEq
                     )
-                    || (id == PgToken::Collation && is_keyword(t, PgToken::For))
             })
         } else {
             match id {
                 PgToken::Array => {
                     !follows(&|t| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket))
                 }
-                PgToken::Unique => {
-                    !follows(&|t| t.kind == TokenKind::LParen || is_keyword(t, PgToken::NullsP))
-                }
-                PgToken::Case | PgToken::Not => starts_no_expression(next),
+                PgToken::Not => starts_no_expression(next),
                 _ => false,
             }
         };
         if next_is_bad {
             return self.syntax(next);
-        }
-        if id == PgToken::Case && next.is_some_and(|t| class(t) != Class::Other) {
-            let after = self.tokens.get(self.pos + 2);
-            if after.is_none_or(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Semicolon | TokenKind::Comma | TokenKind::RParen
-                )
-            }) {
-                return self.syntax(after);
-            }
         }
         self.unsupported(token, "expression")
     }
@@ -479,7 +591,8 @@ impl Parser<'_> {
         let inner = self.parse_expr();
         self.leave();
         match inner {
-            Ok(inner) => self.close_paren(inner),
+            // `)`, or `,` and an implicit row (parser/array_row.rs, M2e-7).
+            Ok(inner) => self.close_paren_or_row(open, inner),
             Err(e) => Err(e),
         }
     }
@@ -491,16 +604,18 @@ impl Parser<'_> {
     /// `SELECT ('a' 'b')`, `SELECT ((a) 'x')`), `;` (`SELECT (1;`), the
     /// end of input (`SELECT (1`) and `]` (`SELECT (a]`): a `]` closes only
     /// a `[` opened after this `(`, and the inner expression closed all of
-    /// its own. Anything else may be valid (`,` makes a
-    /// row, an operator, ...), so it is Unsupported. (`.` and `[` never get
+    /// its own. (`,` makes an implicit row, which
+    /// [`Parser::close_paren_or_row`] reads.) Anything else may be valid (an
+    /// operator, ...), so it is Unsupported. (`.` and `[` never get
     /// here: the inner expression's indirection list took them, or rejected
     /// them after a constant, a cast or a typed literal.)
     #[inline(never)]
-    fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
+    pub(super) fn close_paren(&mut self, inner: Box<Node>) -> Result<Box<Node>> {
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
-                Ok(inner)
+                // `((SELECT 1))` is one `select_with_parens` (M2e-8).
+                Ok(self.paren_around(inner))
             }
             Some(t)
                 if matches!(t.kind, TokenKind::Semicolon | TokenKind::RBracket)
@@ -510,6 +625,127 @@ impl Parser<'_> {
             }
             Some(t) => Err(self.unsupported(t, "token inside parentheses")),
             None => Err(self.syntax(None)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::Error;
+    use crate::parser::{parse, parse_with_options, ParserOptions};
+
+    fn unsupported(context: &str, text: &str, offset: usize) -> Error {
+        Error::Unsupported {
+            feature: format!("{context} starting with '{text}' (not in the seed grammar yet)"),
+            offset,
+        }
+    }
+
+    fn syntax(text: &str, offset: usize) -> Error {
+        Error::Syntax {
+            message: format!("syntax error at or near \"{text}\""),
+            offset,
+        }
+    }
+
+    /// Each M2e module's entry (M2e-0) gives exactly the error the parser
+    /// gave before the module existed: the same variant, offset and
+    /// message, for one or more starts each module owns, in several of the
+    /// contexts the start can be in. Written and run green on main
+    /// (3883cf4) before the entries existed.
+    #[test]
+    fn c_expr_entries_keep_the_errors_of_before_m2e() {
+        let end = |sql: &str| Error::Syntax {
+            message: "syntax error at end of input".into(),
+            offset: sql.len(),
+        };
+        let cases: Vec<(&str, Error)> = vec![
+            // special.rs (CASE is built, M2e-4, and the other forms, M2e-5:
+            // their rows are in parser/special.rs's tests)
+            ("SELECT case", end("SELECT case")),
+            ("SELECT (case a)", syntax(")", 14)),
+            ("SELECT current_date.a", syntax(".", 19)),
+            // sqlfunc.rs: built (M2e-6), its rows are in parser/sqlfunc.rs's
+            // tests; a FROM clause after one is M3's.
+            (
+                "SELECT extract(year from a) FROM t",
+                unsupported("token after a target", "FROM", 28),
+            ),
+            (
+                "SELECT 1 + trim(a) FROM t",
+                unsupported("token after a target", "FROM", 19),
+            ),
+            // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
+            ("SELECT array 'x'", syntax("'x'", 13)),
+            // sublink.rs (M2e-8 built subqueries over the seed SELECT: their
+            // rows are in parser/sublink.rs's tests; a FROM is M3's)
+            (
+                "SELECT exists (select 1 from t)",
+                unsupported("token after a target", "from", 24),
+            ),
+            (
+                "SELECT array(select 1 from t)",
+                unsupported("token after a target", "from", 22),
+            ),
+            (
+                "SELECT (select 1 from t)",
+                unsupported("token after a target", "from", 17),
+            ),
+            (
+                "SELECT ((select 1 from t))",
+                unsupported("token after a target", "from", 18),
+            ),
+            ("SELECT (table t)", unsupported("subquery", "table", 8)),
+            (
+                "SELECT (with a as (select 1) select 1)",
+                unsupported("subquery", "with", 8),
+            ),
+            ("SELECT (values (1))", unsupported("subquery", "values", 8)),
+            // xml.rs: built (M2e-9); its rows are in parser/xml.rs's tests.
+            // json.rs: M2e-10 built the constructors and aggregates, which
+            // were here (their rows are in parser/json.rs's tests); OVER after
+            // an aggregate is M3's.
+            (
+                "SELECT json_arrayagg(a) OVER ()",
+                unsupported("call clause", "OVER", 24),
+            ),
+            // func.rs
+            // M2e-2 built plain calls and M2e-3 their decorations (named
+            // arguments, VARIADIC, DISTINCT, ORDER BY, WITHIN GROUP,
+            // FILTER); OVER is M3's.
+            (
+                "SELECT f(a) OVER ()",
+                unsupported("call clause", "OVER", 12),
+            ),
+            ("SELECT f(b) OVER w", unsupported("call clause", "OVER", 12)),
+            (
+                "SELECT a.f(b) OVER ()",
+                unsupported("call clause", "OVER", 14),
+            ),
+            // sort.rs: built (M2e-3). A cast's modifiers take no ORDER BY:
+            // the oracle's syntax error at it, no longer Unsupported.
+            ("SELECT 1::t(a ORDER BY b)", syntax("ORDER", 14)),
+        ];
+        for (sql, error) in cases {
+            assert_eq!(parse(sql), Err(error), "{sql}");
+        }
+        // A level opened for a subquery's `(` is still bounded.
+        assert_eq!(
+            parse_with_options("SELECT ((select 1))", ParserOptions { max_depth: 1 }),
+            Err(Error::RecursionLimit {
+                limit: 1,
+                offset: 8
+            })
+        );
+        // What is no c_expr start keeps its tree.
+        for sql in [
+            "SELECT (values.a)",
+            "SELECT row",
+            "SELECT coalesce",
+            "SELECT current_schema 'x'",
+            "SELECT f(1) 'x'",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 }

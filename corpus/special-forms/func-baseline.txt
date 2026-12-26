@@ -1,0 +1,127 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/func.rs
+# (lane M2e-2, M2e-3: parser/func.rs, parser/sort.rs), swept by tests/special_forms.rs.
+# M2e-2 built the plain calls; M2e-3 their decorations (named arguments,
+# VARIADIC, DISTINCT, ORDER BY with ASC/DESC/USING/NULLS, WITHIN GROUP,
+# FILTER). What is left: call-filter-over, whose OVER is M3's; kw, the 16
+# clause keywords (FROM, WHERE, ..., OVER b, OPERATOR b) after a call, lower
+# and upper case, completed (M3); operand, the reserved keywords that start
+# another construct (`f(from)`) and a `(` after a keyword that is no
+# function name (`f(between(k))`), 112 a slot, both rejected by the oracle,
+# and in a slot before ORDER BY the keyword `case` (an ORDER after it is
+# Unsupported, where the oracle's syntax error is at the ORDER).
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:call-empty unsupported=0
+alone:call-arg unsupported=0
+alone:call-qualified unsupported=0
+alone:call-star unsupported=0
+alone:call-named unsupported=0
+alone:call-named-colon unsupported=0
+alone:call-named-unicode unsupported=0
+alone:call-named-uescape unsupported=0
+alone:call-named-positional unsupported=0
+alone:call-variadic unsupported=0
+alone:call-variadic-last unsupported=0
+alone:call-variadic-order unsupported=0
+alone:call-distinct unsupported=0
+alone:call-order-by unsupported=0
+alone:call-distinct-order unsupported=0
+alone:call-order-list unsupported=0
+alone:call-order-using unsupported=0
+alone:call-order-using-operator unsupported=0
+alone:call-filter unsupported=0
+alone:call-filter-args unsupported=0
+alone:call-filter-over unsupported=2
+alone:call-within-group unsupported=0
+alone:call-within-filter unsupported=0
+alone:total unsupported=2
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:call-empty unsupported=0
+op:call-arg unsupported=0
+op:call-qualified unsupported=0
+op:call-star unsupported=0
+op:call-named unsupported=0
+op:call-named-colon unsupported=0
+op:call-named-unicode unsupported=0
+op:call-named-uescape unsupported=0
+op:call-named-positional unsupported=0
+op:call-variadic unsupported=0
+op:call-variadic-last unsupported=0
+op:call-variadic-order unsupported=0
+op:call-distinct unsupported=0
+op:call-order-by unsupported=0
+op:call-distinct-order unsupported=0
+op:call-order-list unsupported=0
+op:call-order-using unsupported=0
+op:call-order-using-operator unsupported=0
+op:call-filter unsupported=0
+op:call-filter-args unsupported=0
+op:call-filter-over unsupported=235
+op:call-within-group unsupported=0
+op:call-within-filter unsupported=0
+op:total unsupported=235
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:call-empty unsupported=0
+operand:call-arg unsupported=112
+operand:call-qualified unsupported=112
+operand:call-star unsupported=0
+operand:call-named unsupported=112
+operand:call-named-colon unsupported=224
+operand:call-named-unicode unsupported=112
+operand:call-named-uescape unsupported=224
+operand:call-named-positional unsupported=224
+operand:call-variadic unsupported=112
+operand:call-variadic-last unsupported=224
+operand:call-variadic-order unsupported=226
+operand:call-distinct unsupported=112
+operand:call-order-by unsupported=112
+operand:call-distinct-order unsupported=224
+operand:call-order-list unsupported=338
+operand:call-order-using unsupported=226
+operand:call-order-using-operator unsupported=226
+operand:call-filter unsupported=112
+operand:call-filter-args unsupported=338
+operand:call-filter-over unsupported=1666
+operand:call-within-group unsupported=112
+operand:call-within-filter unsupported=336
+operand:total unsupported=5484
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:call-empty unsupported=32
+kw:call-arg unsupported=32
+kw:call-qualified unsupported=32
+kw:call-star unsupported=32
+kw:call-named unsupported=32
+kw:call-named-colon unsupported=32
+kw:call-named-unicode unsupported=32
+kw:call-named-uescape unsupported=32
+kw:call-named-positional unsupported=32
+kw:call-variadic unsupported=32
+kw:call-variadic-last unsupported=32
+kw:call-variadic-order unsupported=32
+kw:call-distinct unsupported=32
+kw:call-order-by unsupported=32
+kw:call-distinct-order unsupported=32
+kw:call-order-list unsupported=32
+kw:call-order-using unsupported=32
+kw:call-order-using-operator unsupported=32
+kw:call-filter unsupported=32
+kw:call-filter-args unsupported=32
+kw:call-filter-over unsupported=1964
+kw:call-within-group unsupported=32
+kw:call-within-filter unsupported=32
+kw:total unsupported=2668

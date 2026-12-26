@@ -1,0 +1,124 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/special.rs
+# (lane M2e-4, M2e-5: parser/special.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:case-searched unsupported=0
+alone:case-simple unsupported=0
+alone:coalesce unsupported=0
+alone:nullif unsupported=0
+alone:greatest unsupported=0
+alone:least unsupported=0
+alone:grouping unsupported=0
+alone:collation-for unsupported=0
+alone:merge-action unsupported=0
+alone:current-date unsupported=0
+alone:current-time unsupported=0
+alone:current-time-precision unsupported=0
+alone:current-timestamp unsupported=0
+alone:current-timestamp-precision unsupported=0
+alone:localtime unsupported=0
+alone:localtime-precision unsupported=0
+alone:localtimestamp-precision unsupported=0
+alone:current-role unsupported=0
+alone:current-user unsupported=0
+alone:session-user unsupported=0
+alone:system-user unsupported=0
+alone:user unsupported=0
+alone:current-catalog unsupported=0
+alone:current-schema unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+# (op:collation-for's one: `SELECT NOT between . collation for (k)`, the column
+# `between.collation` then a FOR clause, which is not built.)
+op:case-searched unsupported=0
+op:case-simple unsupported=0
+op:coalesce unsupported=0
+op:nullif unsupported=0
+op:greatest unsupported=0
+op:least unsupported=0
+op:grouping unsupported=0
+op:collation-for unsupported=1
+op:merge-action unsupported=0
+op:current-date unsupported=0
+op:current-time unsupported=0
+op:current-time-precision unsupported=0
+op:current-timestamp unsupported=0
+op:current-timestamp-precision unsupported=0
+op:localtime unsupported=0
+op:localtime-precision unsupported=0
+op:localtimestamp-precision unsupported=0
+op:current-role unsupported=0
+op:current-user unsupported=0
+op:session-user unsupported=0
+op:system-user unsupported=0
+op:user unsupported=0
+op:current-catalog unsupported=0
+op:current-schema unsupported=0
+op:total unsupported=1
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:case-searched unsupported=128
+operand:case-simple unsupported=384
+operand:coalesce unsupported=128
+operand:nullif unsupported=256
+operand:greatest unsupported=256
+operand:least unsupported=384
+operand:grouping unsupported=256
+operand:collation-for unsupported=128
+operand:merge-action unsupported=0
+operand:current-date unsupported=0
+operand:current-time unsupported=0
+operand:current-time-precision unsupported=0
+operand:current-timestamp unsupported=0
+operand:current-timestamp-precision unsupported=0
+operand:localtime unsupported=0
+operand:localtime-precision unsupported=0
+operand:localtimestamp-precision unsupported=0
+operand:current-role unsupported=0
+operand:current-user unsupported=0
+operand:session-user unsupported=0
+operand:system-user unsupported=0
+operand:user unsupported=0
+operand:current-catalog unsupported=0
+operand:current-schema unsupported=0
+operand:total unsupported=1920
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:case-searched unsupported=30
+kw:case-simple unsupported=30
+kw:coalesce unsupported=30
+kw:nullif unsupported=30
+kw:greatest unsupported=30
+kw:least unsupported=30
+kw:grouping unsupported=30
+kw:collation-for unsupported=30
+kw:merge-action unsupported=30
+kw:current-date unsupported=30
+kw:current-time unsupported=30
+kw:current-time-precision unsupported=30
+kw:current-timestamp unsupported=30
+kw:current-timestamp-precision unsupported=30
+kw:localtime unsupported=30
+kw:localtime-precision unsupported=30
+kw:localtimestamp-precision unsupported=30
+kw:current-role unsupported=30
+kw:current-user unsupported=30
+kw:session-user unsupported=30
+kw:system-user unsupported=30
+kw:user unsupported=30
+kw:current-catalog unsupported=30
+kw:current-schema unsupported=30
+kw:total unsupported=720

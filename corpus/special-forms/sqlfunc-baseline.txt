@@ -1,0 +1,122 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/sqlfunc.rs
+# (lane M2e-6: parser/sqlfunc.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:extract unsupported=0
+alone:extract-ident unsupported=0
+alone:extract-sconst unsupported=0
+alone:extract-param unsupported=0
+alone:substring-from-for unsupported=0
+alone:substring-for-from unsupported=0
+alone:substring-from unsupported=0
+alone:substring-for unsupported=0
+alone:substring-similar unsupported=0
+alone:substring-call unsupported=0
+alone:trim-both unsupported=0
+alone:trim-leading unsupported=0
+alone:trim-trailing-list unsupported=0
+alone:trim-from unsupported=0
+alone:trim-list unsupported=0
+alone:position unsupported=0
+alone:position-in unsupported=0
+alone:overlay unsupported=0
+alone:overlay-for unsupported=0
+alone:overlay-call unsupported=0
+alone:normalize unsupported=0
+alone:normalize-bare unsupported=0
+alone:treat unsupported=0
+alone:treat-typmods unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:extract unsupported=1
+op:extract-ident unsupported=1
+op:extract-sconst unsupported=1
+op:extract-param unsupported=1
+op:substring-from-for unsupported=1
+op:substring-for-from unsupported=1
+op:substring-from unsupported=1
+op:substring-for unsupported=1
+op:substring-similar unsupported=0
+op:substring-call unsupported=0
+op:trim-both unsupported=0
+op:trim-leading unsupported=0
+op:trim-trailing-list unsupported=0
+op:trim-from unsupported=1
+op:trim-list unsupported=0
+op:position unsupported=0
+op:position-in unsupported=0
+op:overlay unsupported=1
+op:overlay-for unsupported=1
+op:overlay-call unsupported=0
+op:normalize unsupported=0
+op:normalize-bare unsupported=0
+op:treat unsupported=1
+op:treat-typmods unsupported=1
+op:total unsupported=13
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:extract unsupported=112
+operand:extract-ident unsupported=112
+operand:extract-sconst unsupported=112
+operand:extract-param unsupported=112
+operand:substring-from-for unsupported=114
+operand:substring-for-from unsupported=340
+operand:substring-from unsupported=226
+operand:substring-for unsupported=226
+operand:substring-similar unsupported=336
+operand:substring-call unsupported=224
+operand:trim-both unsupported=112
+operand:trim-leading unsupported=335
+operand:trim-trailing-list unsupported=220
+operand:trim-from unsupported=224
+operand:trim-list unsupported=220
+operand:position unsupported=109
+operand:position-in unsupported=109
+operand:overlay unsupported=112
+operand:overlay-for unsupported=452
+operand:overlay-call unsupported=224
+operand:normalize unsupported=112
+operand:normalize-bare unsupported=112
+operand:treat unsupported=112
+operand:treat-typmods unsupported=224
+operand:total unsupported=4591
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:extract unsupported=30
+kw:extract-ident unsupported=30
+kw:extract-sconst unsupported=30
+kw:extract-param unsupported=30
+kw:substring-from-for unsupported=30
+kw:substring-for-from unsupported=30
+kw:substring-from unsupported=30
+kw:substring-for unsupported=30
+kw:substring-similar unsupported=30
+kw:substring-call unsupported=30
+kw:trim-both unsupported=30
+kw:trim-leading unsupported=30
+kw:trim-trailing-list unsupported=30
+kw:trim-from unsupported=30
+kw:trim-list unsupported=30
+kw:position unsupported=30
+kw:position-in unsupported=30
+kw:overlay unsupported=30
+kw:overlay-for unsupported=30
+kw:overlay-call unsupported=30
+kw:normalize unsupported=30
+kw:normalize-bare unsupported=30
+kw:treat unsupported=30
+kw:treat-typmods unsupported=30
+kw:total unsupported=720

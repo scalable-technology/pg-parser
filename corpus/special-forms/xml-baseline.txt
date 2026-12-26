@@ -1,0 +1,106 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/xml.rs
+# (lane M2e-9: parser/xml.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:xmlconcat unsupported=0
+alone:xmlelement unsupported=0
+alone:xmlelement-bare unsupported=0
+alone:xmlelement-attributes unsupported=0
+alone:xmlelement-full unsupported=0
+alone:xmlforest unsupported=0
+alone:xmlparse unsupported=0
+alone:xmlparse-preserve unsupported=0
+alone:xmlparse-strip unsupported=0
+alone:xmlpi unsupported=0
+alone:xmlpi-bare unsupported=0
+alone:xmlroot unsupported=0
+alone:xmlroot-no-value unsupported=0
+alone:xmlroot-standalone-no unsupported=0
+alone:xmlroot-standalone-no-value unsupported=0
+alone:xmlserialize unsupported=0
+alone:xmlserialize-indent unsupported=0
+alone:xmlserialize-typmods unsupported=0
+alone:xmlexists unsupported=0
+alone:xmlexists-by-ref unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:xmlconcat unsupported=0
+op:xmlelement unsupported=0
+op:xmlelement-bare unsupported=0
+op:xmlelement-attributes unsupported=0
+op:xmlelement-full unsupported=0
+op:xmlforest unsupported=1
+op:xmlparse unsupported=0
+op:xmlparse-preserve unsupported=0
+op:xmlparse-strip unsupported=0
+op:xmlpi unsupported=0
+op:xmlpi-bare unsupported=1
+op:xmlroot unsupported=0
+op:xmlroot-no-value unsupported=1
+op:xmlroot-standalone-no unsupported=0
+op:xmlroot-standalone-no-value unsupported=1
+op:xmlserialize unsupported=0
+op:xmlserialize-indent unsupported=0
+op:xmlserialize-typmods unsupported=0
+op:xmlexists unsupported=1
+op:xmlexists-by-ref unsupported=1
+op:total unsupported=6
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:xmlconcat unsupported=250
+operand:xmlelement unsupported=125
+operand:xmlelement-bare unsupported=0
+operand:xmlelement-attributes unsupported=250
+operand:xmlelement-full unsupported=375
+operand:xmlforest unsupported=250
+operand:xmlparse unsupported=125
+operand:xmlparse-preserve unsupported=126
+operand:xmlparse-strip unsupported=126
+operand:xmlpi unsupported=125
+operand:xmlpi-bare unsupported=0
+operand:xmlroot unsupported=250
+operand:xmlroot-no-value unsupported=125
+operand:xmlroot-standalone-no unsupported=250
+operand:xmlroot-standalone-no-value unsupported=125
+operand:xmlserialize unsupported=125
+operand:xmlserialize-indent unsupported=125
+operand:xmlserialize-typmods unsupported=375
+operand:xmlexists unsupported=244
+operand:xmlexists-by-ref unsupported=122
+operand:total unsupported=3493
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:xmlconcat unsupported=30
+kw:xmlelement unsupported=30
+kw:xmlelement-bare unsupported=30
+kw:xmlelement-attributes unsupported=30
+kw:xmlelement-full unsupported=30
+kw:xmlforest unsupported=30
+kw:xmlparse unsupported=30
+kw:xmlparse-preserve unsupported=30
+kw:xmlparse-strip unsupported=30
+kw:xmlpi unsupported=30
+kw:xmlpi-bare unsupported=30
+kw:xmlroot unsupported=30
+kw:xmlroot-no-value unsupported=30
+kw:xmlroot-standalone-no unsupported=30
+kw:xmlroot-standalone-no-value unsupported=30
+kw:xmlserialize unsupported=30
+kw:xmlserialize-indent unsupported=30
+kw:xmlserialize-typmods unsupported=30
+kw:xmlexists unsupported=30
+kw:xmlexists-by-ref unsupported=30
+kw:total unsupported=600

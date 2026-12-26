@@ -1,0 +1,90 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/sublink.rs
+# (lane M2e-8: parser/sublink.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:scalar-subquery unsupported=0
+alone:subquery-subscript unsupported=0
+alone:exists unsupported=0
+alone:array-subquery unsupported=0
+alone:in-subquery unsupported=0
+alone:not-in-subquery unsupported=0
+alone:any-subquery unsupported=0
+alone:all-subquery unsupported=0
+alone:subquery-parens unsupported=0
+alone:exists-parens unsupported=0
+alone:in-subquery-target unsupported=0
+alone:any-subquery-parens unsupported=0
+alone:like-any-subquery unsupported=0
+alone:subquery-two-targets unsupported=0
+alone:subquery-empty unsupported=0
+alone:subquery-star unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:scalar-subquery unsupported=0
+op:subquery-subscript unsupported=0
+op:exists unsupported=1
+op:array-subquery unsupported=1
+op:in-subquery unsupported=0
+op:not-in-subquery unsupported=0
+op:any-subquery unsupported=0
+op:all-subquery unsupported=48
+op:subquery-parens unsupported=0
+op:exists-parens unsupported=0
+op:in-subquery-target unsupported=0
+op:any-subquery-parens unsupported=0
+op:like-any-subquery unsupported=0
+op:subquery-two-targets unsupported=0
+op:subquery-empty unsupported=0
+op:subquery-star unsupported=0
+op:total unsupported=50
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:scalar-subquery unsupported=97
+operand:subquery-subscript unsupported=97
+operand:exists unsupported=97
+operand:array-subquery unsupported=97
+operand:in-subquery unsupported=112
+operand:not-in-subquery unsupported=112
+operand:any-subquery unsupported=114
+operand:all-subquery unsupported=114
+operand:subquery-parens unsupported=97
+operand:exists-parens unsupported=97
+operand:in-subquery-target unsupported=209
+operand:any-subquery-parens unsupported=211
+operand:like-any-subquery unsupported=112
+operand:subquery-two-targets unsupported=160
+operand:subquery-empty unsupported=0
+operand:subquery-star unsupported=0
+operand:total unsupported=1726
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:scalar-subquery unsupported=30
+kw:subquery-subscript unsupported=30
+kw:exists unsupported=30
+kw:array-subquery unsupported=30
+kw:in-subquery unsupported=30
+kw:not-in-subquery unsupported=30
+kw:any-subquery unsupported=30
+kw:all-subquery unsupported=30
+kw:subquery-parens unsupported=30
+kw:exists-parens unsupported=30
+kw:in-subquery-target unsupported=30
+kw:any-subquery-parens unsupported=30
+kw:like-any-subquery unsupported=30
+kw:subquery-two-targets unsupported=30
+kw:subquery-empty unsupported=30
+kw:subquery-star unsupported=30
+kw:total unsupported=480

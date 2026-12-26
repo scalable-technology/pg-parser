@@ -25,6 +25,9 @@ pipelines:
           cargo fmt --all -- --check
           cargo test -p pg-parser --all-targets
           cargo test -p pg-parser --no-default-features --all-targets
+          # --all-targets skips doctests; run them on their own, both feature sets.
+          cargo test -p pg-parser --doc
+          cargo test -p pg-parser --no-default-features --doc
           cargo clippy -p pg-parser --all-targets -- -D warnings
           cargo clippy -p pg-parser-codegen --all-targets -- -D warnings
           cargo check -p pg-parser --target wasm32-unknown-unknown

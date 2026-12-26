@@ -1,0 +1,66 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/array_row.rs
+# (lane M2e-7: parser/array_row.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:array unsupported=0
+alone:array-nested unsupported=0
+alone:array-empty unsupported=0
+alone:row unsupported=0
+alone:row-empty unsupported=0
+alone:row-implicit unsupported=0
+alone:overlaps unsupported=0
+alone:array-of-arrays unsupported=0
+alone:row-one unsupported=0
+alone:overlaps-explicit unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:array unsupported=0
+op:array-nested unsupported=1
+op:array-empty unsupported=0
+op:row unsupported=0
+op:row-empty unsupported=0
+op:row-implicit unsupported=0
+op:overlaps unsupported=0
+op:array-of-arrays unsupported=1
+op:row-one unsupported=0
+op:overlaps-explicit unsupported=0
+op:total unsupported=2
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:array unsupported=128
+operand:array-nested unsupported=128
+operand:array-empty unsupported=0
+operand:row unsupported=128
+operand:row-empty unsupported=0
+operand:row-implicit unsupported=124
+operand:overlaps unsupported=124
+operand:array-of-arrays unsupported=128
+operand:row-one unsupported=128
+operand:overlaps-explicit unsupported=256
+operand:total unsupported=1144
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:array unsupported=30
+kw:array-nested unsupported=30
+kw:array-empty unsupported=30
+kw:row unsupported=30
+kw:row-empty unsupported=30
+kw:row-implicit unsupported=30
+kw:overlaps unsupported=30
+kw:array-of-arrays unsupported=30
+kw:row-one unsupported=30
+kw:overlaps-explicit unsupported=30
+kw:total unsupported=300

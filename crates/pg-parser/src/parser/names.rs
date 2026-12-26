@@ -106,11 +106,15 @@ impl Parser<'_> {
     }
 
     /// The value [`base_tokens`](super::base_tokens) decoded for the `U&`
-    /// token `token` at the cursor.
+    /// token `token`, wherever it is: a `param_name` is read after its
+    /// argument, with the cursor past it (`f(U&"q" => a)`). The tokens
+    /// are in source order and none is empty, so its start finds its index.
     pub(super) fn unicode_value(&self, token: &Token) -> Result<String> {
-        self.unicode
-            .binary_search_by_key(&self.pos, |(at, _)| *at)
+        let start = token.span.start;
+        self.tokens
+            .binary_search_by_key(&start, |t| t.span.start)
             .ok()
+            .and_then(|at| self.unicode.binary_search_by_key(&at, |(i, _)| *i).ok())
             .and_then(|i| self.unicode.get(i))
             .map(|(_, value)| value.clone())
             .ok_or_else(|| internal(token.span.start, "a U& token with no decoded value"))

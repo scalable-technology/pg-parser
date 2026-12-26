@@ -70,6 +70,8 @@
 //! that is not the sum of the lines also fails. The cost of a ratchet: until
 //! a slice lowers the file, a later regression back up to the old count is
 //! not caught. Run with `--nocapture` to see the notice and the table.
+//! The gate and the baseline parser are `tests/common/sweep.rs`, shared
+//! with `operator_pairs.rs` and `special_forms.rs` (M2e-0b).
 //!
 //! # What the oracle trees showed (pg_query 6.1.1)
 //!
@@ -137,15 +139,18 @@
 //! Statement-start keywords (`select`, `insert`, `with`, ...) are reserved
 //! or unreserved like any other; the oracle decides.
 
+mod common;
+
+use common::sweep::{
+    self, failure_detail, kwlist_keywords, on_big_stack, Counts, Group, KEYWORD_COUNT,
+};
 use pg_parser::keywords::KEYWORDS;
 use pg_parser::protobuf::KeywordKind;
 use pg_parser_oracle::{classify, Outcome};
 use pg_query::protobuf::node::Node as N;
 
-const KWLIST: &str = include_str!("../../../third_party/libpg_query/kwlist.h");
 const BASELINE: &str = include_str!("../../../corpus/keyword-contexts-baseline.txt");
 const BASELINE_PATH: &str = "corpus/keyword-contexts-baseline.txt";
-const KEYWORD_COUNT: usize = 491;
 
 /// What the oracle's tree must show for a case to reach its template's
 /// context.
@@ -418,68 +423,6 @@ fn expected_other() -> Vec<String> {
     expected
 }
 
-/// `(name, kind)` of every `PG_KEYWORD(...)` line of kwlist.h, in order.
-fn kwlist_keywords() -> Vec<(String, String)> {
-    KWLIST
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("PG_KEYWORD("))
-        .map(|rest| {
-            let fields: Vec<&str> = rest
-                .split_once(')')
-                .unwrap_or_else(|| panic!("no `)` in kwlist entry {rest:?}"))
-                .0
-                .split(',')
-                .map(str::trim)
-                .collect();
-            let name = fields[0]
-                .strip_prefix('"')
-                .and_then(|n| n.strip_suffix('"'))
-                .unwrap_or_else(|| panic!("unquoted kwlist name {rest:?}"));
-            (name.to_owned(), fields[2].to_owned())
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Counts {
-    equal: usize,
-    both_reject: usize,
-    unsupported: usize,
-    /// Of `unsupported`, how many the oracle accepts.
-    unsupported_oracle_ok: usize,
-    mismatch: usize,
-    fail_open: usize,
-    depth: usize,
-    oracle_error: usize,
-}
-
-impl Counts {
-    fn add(&mut self, oracle_ok: bool, outcome: &Outcome) {
-        match outcome {
-            Outcome::Equal if oracle_ok => self.equal += 1,
-            Outcome::Equal => self.both_reject += 1,
-            Outcome::Unsupported => {
-                self.unsupported += 1;
-                if oracle_ok {
-                    self.unsupported_oracle_ok += 1;
-                }
-            }
-            Outcome::Mismatch(_) => self.mismatch += 1,
-            Outcome::FailOpen(_) => self.fail_open += 1,
-            Outcome::Depth => self.depth += 1,
-            Outcome::OracleError(_) => self.oracle_error += 1,
-        }
-    }
-
-    fn failures(&self) -> usize {
-        self.mismatch + self.fail_open + self.depth + self.oracle_error
-    }
-
-    fn total(&self) -> usize {
-        self.equal + self.both_reject + self.unsupported + self.failures()
-    }
-}
-
 /// Every count, per template id and per keyword category x template id.
 struct Tally {
     by_cell: Vec<Counts>,
@@ -505,13 +448,7 @@ impl Tally {
             .position(|&c| c == kind)
             .unwrap_or_else(|| panic!("{sql:?}: keyword kind {kind:?}"));
         self.by_category[cell][cat].add(oracle_ok, o);
-        let detail = match o {
-            Outcome::Mismatch(d) => Some(format!("mismatch: {d}")),
-            Outcome::FailOpen(d) => Some(format!("fail-open: {d}")),
-            Outcome::Depth => Some("depth: RecursionLimit on a shallow case".to_owned()),
-            Outcome::OracleError(d) => Some(format!("oracle-error: {d}")),
-            Outcome::Equal | Outcome::Unsupported => None,
-        };
+        let detail = failure_detail(o);
         if let Some(d) = detail {
             self.failures
                 .push(format!("{} {sql:?}: {d}", cell_id_of(cell)));
@@ -525,88 +462,33 @@ fn cell_id_of(cell: usize) -> String {
 }
 
 /// The baseline file: `<id> unsupported=<n>` per template id, then
-/// `total unsupported=<n>`. Blank lines and `#` comments are skipped. Every
-/// id must appear once, no other id may appear, and `total` must be the sum.
+/// `total unsupported=<n>`. The format and what fails: the shared parser,
+/// [`sweep::parse_baseline`] (`tests/common/sweep.rs`).
 fn parse_baseline(text: &str) -> Result<Vec<usize>, String> {
-    let ids: Vec<String> = cells().iter().map(|&(t, sp)| cell_id(t, sp)).collect();
-    let mut counts: Vec<Option<usize>> = vec![None; ids.len()];
-    let mut total = None;
-    for (no, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let bad = || {
-            format!(
-                "{BASELINE_PATH}:{}: expected `<id> unsupported=<n>`, got {raw:?}",
-                no + 1
-            )
-        };
-        let (id, value) = line.split_once(' ').ok_or_else(bad)?;
-        let n: usize = value
-            .trim()
-            .strip_prefix("unsupported=")
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(bad)?;
-        let slot = if id == "total" {
-            &mut total
-        } else {
-            let i = ids
-                .iter()
-                .position(|known| known == id)
-                .ok_or_else(|| format!("{BASELINE_PATH}:{}: unknown template id {id:?}", no + 1))?;
-            &mut counts[i]
-        };
-        if slot.replace(n).is_some() {
-            return Err(format!("{BASELINE_PATH}:{}: {id} appears twice", no + 1));
-        }
-    }
-    let counts: Vec<usize> = counts
-        .into_iter()
-        .zip(&ids)
-        .map(|(n, id)| n.ok_or_else(|| format!("{BASELINE_PATH}: no line for {id}")))
-        .collect::<Result<_, _>>()?;
-    let total = total.ok_or_else(|| format!("{BASELINE_PATH}: no `total` line"))?;
-    let sum: usize = counts.iter().sum();
-    if total != sum {
-        return Err(format!(
-            "{BASELINE_PATH}: total={total} but the lines sum to {sum}"
-        ));
-    }
-    Ok(counts)
+    let group = Group {
+        keys: cell_ids(),
+        total: "total".to_owned(),
+    };
+    let mut pinned = sweep::parse_baseline(BASELINE_PATH, text, &[group])?;
+    Ok(pinned.remove(0))
 }
 
-/// Apply the gate: `Err` lists every failure; `Ok` lists the notices (a
-/// count that fell below its baseline line).
+/// Every template id, in [`cells`] order.
+fn cell_ids() -> Vec<String> {
+    cells().iter().map(|&(t, sp)| cell_id(t, sp)).collect()
+}
+
+/// Apply the gate ([`sweep::gate`]): `Err` lists every failure; `Ok` lists
+/// the notices (a count that fell below its baseline line).
 fn gate(tally: &Tally, baseline: &[usize]) -> Result<Vec<String>, Vec<String>> {
-    let mut failures = Vec::new();
-    let mut notices = Vec::new();
-    for (cell, (counts, &pinned)) in tally.by_cell.iter().zip(baseline).enumerate() {
-        let id = cell_id_of(cell);
-        if counts.failures() > 0 {
-            failures.push(format!(
-                "{id}: mismatch={} fail-open={} depth={} oracle-error={} (must be 0)",
-                counts.mismatch, counts.fail_open, counts.depth, counts.oracle_error
-            ));
-        }
-        if counts.unsupported > pinned {
-            failures.push(format!(
-                "{id}: unsupported={} rose above baseline={pinned} in {BASELINE_PATH}",
-                counts.unsupported
-            ));
-        } else if counts.unsupported < pinned {
-            notices.push(format!(
-                "NOTICE {id}: unsupported={} is below baseline={pinned}: lower {BASELINE_PATH} to `{id} unsupported={}` (and its total) in this slice",
-                counts.unsupported, counts.unsupported
-            ));
-        }
-    }
-    failures.extend(tally.failures.iter().take(50).cloned());
-    if failures.is_empty() {
-        Ok(notices)
-    } else {
-        Err(failures)
-    }
+    sweep::gate(
+        BASELINE_PATH,
+        "total",
+        &cell_ids(),
+        &tally.by_cell,
+        baseline,
+        &tally.failures,
+    )
 }
 
 /// Where the oracle's tree puts the keyword, for a case it accepts.
@@ -824,14 +706,7 @@ fn keyword_table_matches_kwlist() {
 #[test]
 fn every_keyword_in_every_context() {
     let baseline = parse_baseline(BASELINE).unwrap_or_else(|e| panic!("{e}"));
-    let (tally, reaches, other) = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(s, run_sweep)
-            .expect("start the sweep thread")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    });
+    let (tally, reaches, other) = on_big_stack(run_sweep);
     print_tables(&tally, &reaches);
 
     let cases: usize = tally.by_cell.iter().map(Counts::total).sum();

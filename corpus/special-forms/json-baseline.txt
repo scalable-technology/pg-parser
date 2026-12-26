@@ -1,0 +1,122 @@
+# Unsupported cases per form of crates/pg-parser-oracle/tests/special_forms/json.rs
+# (lane M2e-10 to M2e-12: parser/json.rs), swept by tests/special_forms.rs.
+# Why each count above 0 is Unsupported: every such case matches a row of
+# REASONS in tests/special_forms.rs, which fails on a case no row explains
+# (M2e-13; its module doc has the table). The oracle accepts a case only
+# with an M3 construct in it (a window's OVER, a SELECT clause, a subquery
+# that is no seed SELECT); every other case is one the oracle rejects and
+# pg-parser fails closed on.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: SELECT <form> and SELECT (<form>) = 2 cases per line.
+alone:json-object unsupported=0
+alone:json-array unsupported=0
+alone:json-scalar unsupported=0
+alone:json-parse unsupported=0
+alone:json-serialize unsupported=0
+alone:json-value unsupported=0
+alone:json-query unsupported=0
+alone:json-exists unsupported=0
+alone:json-arrayagg unsupported=0
+alone:json-object-value unsupported=0
+alone:json-object-clauses unsupported=0
+alone:json-object-legacy unsupported=0
+alone:json-object-empty unsupported=0
+alone:json-array-clauses unsupported=0
+alone:json-array-query unsupported=0
+alone:json-array-query-clauses unsupported=0
+alone:json-array-empty unsupported=0
+alone:json-objectagg unsupported=0
+alone:json-objectagg-clauses unsupported=0
+alone:json-arrayagg-clauses unsupported=0
+alone:json-parse-unique unsupported=0
+alone:json-serialize-returning unsupported=0
+alone:json-value-behaviors unsupported=0
+alone:is-json unsupported=0
+alone:total unsupported=0
+
+# Family op: the form as an operand in each of the 229 operand slots of the M2d
+# operator forms, and in 6 explicit BETWEEN lower-bound contexts = 235 cases per line.
+op:json-object unsupported=1
+op:json-array unsupported=0
+op:json-scalar unsupported=0
+op:json-parse unsupported=0
+op:json-serialize unsupported=0
+op:json-value unsupported=1
+op:json-query unsupported=1
+op:json-exists unsupported=1
+op:json-arrayagg unsupported=0
+op:json-object-value unsupported=1
+op:json-object-clauses unsupported=1
+op:json-object-legacy unsupported=0
+op:json-object-empty unsupported=0
+op:json-array-clauses unsupported=1
+op:json-array-query unsupported=1
+op:json-array-query-clauses unsupported=1
+op:json-array-empty unsupported=0
+op:json-objectagg unsupported=1
+op:json-objectagg-clauses unsupported=1
+op:json-arrayagg-clauses unsupported=1
+op:json-parse-unique unsupported=1
+op:json-serialize-returning unsupported=1
+op:json-value-behaviors unsupported=1
+op:is-json unsupported=0
+op:total unsupported=15
+
+# Family operand: each of the 2018 operand kinds in each {} slot of the form =
+# slots x 2018 cases per line.
+operand:json-object unsupported=112
+operand:json-array unsupported=108
+operand:json-scalar unsupported=112
+operand:json-parse unsupported=112
+operand:json-serialize unsupported=112
+operand:json-value unsupported=448
+operand:json-query unsupported=448
+operand:json-exists unsupported=448
+operand:json-arrayagg unsupported=112
+operand:json-object-value unsupported=224
+operand:json-object-clauses unsupported=112
+operand:json-object-legacy unsupported=224
+operand:json-object-empty unsupported=112
+operand:json-array-clauses unsupported=220
+operand:json-array-query unsupported=97
+operand:json-array-query-clauses unsupported=97
+operand:json-array-empty unsupported=0
+operand:json-objectagg unsupported=228
+operand:json-objectagg-clauses unsupported=336
+operand:json-arrayagg-clauses unsupported=338
+operand:json-parse-unique unsupported=112
+operand:json-serialize-returning unsupported=112
+operand:json-value-behaviors unsupported=448
+operand:is-json unsupported=112
+operand:total unsupported=4784
+
+# Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
+# bare and completed = 1964 cases per line.
+kw:json-object unsupported=30
+kw:json-array unsupported=30
+kw:json-scalar unsupported=30
+kw:json-parse unsupported=30
+kw:json-serialize unsupported=30
+kw:json-value unsupported=30
+kw:json-query unsupported=30
+kw:json-exists unsupported=30
+kw:json-arrayagg unsupported=32
+kw:json-object-value unsupported=30
+kw:json-object-clauses unsupported=30
+kw:json-object-legacy unsupported=30
+kw:json-object-empty unsupported=30
+kw:json-array-clauses unsupported=30
+kw:json-array-query unsupported=30
+kw:json-array-query-clauses unsupported=30
+kw:json-array-empty unsupported=30
+kw:json-objectagg unsupported=32
+kw:json-objectagg-clauses unsupported=32
+kw:json-arrayagg-clauses unsupported=32
+kw:json-parse-unique unsupported=30
+kw:json-serialize-returning unsupported=30
+kw:json-value-behaviors unsupported=30
+kw:is-json unsupported=30
+kw:total unsupported=728

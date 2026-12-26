@@ -70,7 +70,15 @@ crates/pg-parser/src/
 │   ├── indirection.rs     # [M2c] columnref / PARAM / '(' a_expr ')' indirection (`.name`, `.*`, `[i]`, `[a:b]`)
 │   ├── typename.rs        # [M2c] TypeName (GenericType, Numeric, Bit, Character, datetime, INTERVAL, JSON, SETOF, array bounds), the postfix `::` cast and `CAST(expr AS type)`
 │   ├── operators.rs       # [M2d] gram.y's precedence table as data; the explicit-stack a_expr operator loop, doNegate, the operator height bound
-│   ├── expr.rs            # [M2] Pratt expression parser (a_expr, b_expr, c_expr, func_expr, JSON exprs)
+│   ├── expr.rs            # [M2] Pratt expression parser (a_expr, b_expr, c_expr, func_expr, JSON exprs); routes each c_expr start below to its module (M2e-0)
+│   ├── func.rs            # [M2e-2/M2e-3] func_application (gram.y 15485), func_arg_expr (16542), func_expr's WITHIN GROUP / FILTER / OVER (15574, 16189, 16194, 16224)
+│   ├── sort.rs            # [M2e-3] opt_sort_clause, sort_clause, sortby_list, sortby (gram.y 13081 to 13095)
+│   ├── special.rs         # [M2e-4/M2e-5] case_expr (gram.y 16726); COALESCE, NULLIF, GREATEST, LEAST, GROUPING, COLLATION FOR, MERGE_ACTION, SQL value functions (15475, 15640 to 15710, 15837 to 15858, 16035)
+│   ├── sqlfunc.rs         # [M2e-6] EXTRACT, NORMALIZE, OVERLAY, POSITION, SUBSTRING, TREAT, TRIM (gram.y 15716 to 15830)
+│   ├── array_row.rs       # [M2e-7] ARRAY array_expr (gram.y 15445, 16576), explicit_row / implicit_row (16455, 16459), row OVERLAPS row (14990)
+│   ├── sublink.rs         # [M2e-8] select_with_parens in c_expr, EXISTS, ARRAY (SELECT) (gram.y 15384 to 15433), IN in_expr and sub_type over a subquery (15101, 15145)
+│   ├── xml.rs             # [M2e-9] XMLCONCAT, XMLELEMENT, XMLEXISTS, XMLFOREST, XMLPARSE, XMLPI, XMLROOT, XMLSERIALIZE (gram.y 15867 to 15923)
+│   ├── json.rs            # [M2e-10/11/12] JSON_OBJECT, JSON_ARRAY, json_aggregate_func, JSON(), JSON_SCALAR, JSON_SERIALIZE, JSON_QUERY/EXISTS/VALUE (gram.y 15934 to 16081, 17030), IS JSON (15221)
 │   ├── select.rs          # [M3] SELECT / VALUES / TABLE / set ops / WITH [RECURSIVE] / FROM / JOIN / LATERAL / GROUPING SETS / WINDOW / ORDER / LIMIT / FETCH / FOR UPDATE
 │   ├── dml.rs             # [M3] INSERT / ON CONFLICT / OVERRIDING / UPDATE / DELETE / MERGE / RETURNING
 │   ├── ddl_table.rs       # [M4] CREATE/ALTER/DROP TABLE, IDENTITY, GENERATED, PARTITION, CTAS
