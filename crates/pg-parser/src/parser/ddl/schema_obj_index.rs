@@ -31,6 +31,14 @@ use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{node, IndexElem, IndexStmt, Node, SortByDir, SortByNulls, Token as PgToken};
 
+/// The `col_name_keyword`s that start a `json_aggregate_func` (gram.y
+/// 17030) before a `(`, the third branch of `func_expr_windowless` (gram.y
+/// 15630). Without the `filter_clause` and `over_clause` that `func_expr`
+/// adds after it, so the call is read on the tokens up to its own `)` like
+/// the others ([`Parser::parse_windowless_call`]). Before anything else
+/// each is a `ColId`.
+const JSON_AGGREGATE: [PgToken; 2] = [PgToken::JsonArrayagg, PgToken::JsonObjectagg];
+
 /// The `col_name_keyword`s that start a `func_expr_common_subexpr` before
 /// a `(` (gram.y 15640 to 16035). Before anything else each is a `ColId`.
 const COMMON_SUBEXPR_COL_NAME: [PgToken; 28] = [
@@ -179,6 +187,8 @@ impl Parser<'_> {
     /// - a `func_expr_common_subexpr` keyword: a col_name one before `(`
     ///   (`coalesce(`, `extract(`), `COLLATION FOR (`, a SQL value
     ///   function (`current_date`, `current_time(2)`) or `CAST (`;
+    /// - a `json_aggregate_func`: `JSON_ARRAYAGG (` or `JSON_OBJECTAGG (`,
+    ///   with no `FILTER` or `OVER` ([`JSON_AGGREGATE`]);
     /// - any other `ColId`: a column name (`a`, `coalesce`, `nulls`).
     ///
     /// Any other keyword is Unsupported; any other token (a number, a
@@ -204,7 +214,10 @@ impl Parser<'_> {
                 .is_some_and(|t| t.kind == TokenKind::LParen)
         }) {
             elem.expr = Some(self.parse_windowless_call(end)?);
-        } else if id.is_some_and(|id| COMMON_SUBEXPR_COL_NAME.contains(&id)) && next_open {
+        } else if id
+            .is_some_and(|id| COMMON_SUBEXPR_COL_NAME.contains(&id) || JSON_AGGREGATE.contains(&id))
+            && next_open
+        {
             elem.expr = Some(self.parse_windowless_call(self.pos + 1)?);
         } else if id == Some(PgToken::Collation)
             && keyword_id(next) == Some(PgToken::For)

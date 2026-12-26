@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 171, "schema_obj corpus statements");
+    assert_eq!(total, 176, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
