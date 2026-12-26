@@ -1,0 +1,1 @@
+CREATE POLICY p ON t TO USING (a)

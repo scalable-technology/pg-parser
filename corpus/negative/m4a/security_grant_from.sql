@@ -1,0 +1,1 @@
+GRANT SELECT ON t FROM a

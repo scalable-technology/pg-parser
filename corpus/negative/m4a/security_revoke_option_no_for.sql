@@ -1,0 +1,1 @@
+REVOKE admin OPTION a FROM b

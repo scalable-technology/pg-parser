@@ -1,0 +1,1 @@
+ALTER ROLE a WITH SET a TO 1
