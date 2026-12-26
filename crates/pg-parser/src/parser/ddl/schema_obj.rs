@@ -12,7 +12,8 @@
 //! - `CREATE SCHEMA` with no schema elements, `ALTER SCHEMA ... RENAME TO
 //!   | OWNER TO`;
 //! - `CREATE [TEMP|UNLOGGED] SEQUENCE`, `ALTER SEQUENCE ... SeqOptList |
-//!   RENAME TO | SET SCHEMA` (parser/ddl/seqopt.rs);
+//!   RENAME TO | SET SCHEMA` (parser/ddl/seqopt.rs) and `ALTER SEQUENCE
+//!   ... alter_table_cmds` (the table slice's command reader);
 //! - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE [TO v] | SET SCHEMA`;
 //! - `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION`, `DROP SUBSCRIPTION`;
 //! - `CREATE COLLATION`, `CREATE [DEFAULT] CONVERSION`, `CREATE TEXT
@@ -24,10 +25,8 @@
 //!   schema_obj_index.rs; `DROP`: schema_obj_drop.rs.
 //!
 //! **Not built (Unsupported, never Ok).** Schema elements (`CREATE SCHEMA
-//! a CREATE TABLE ...`), `ALTER SEQUENCE ... alter_table_cmds` (`OWNER
-//! TO`, `SET LOGGED`, ...: an `AlterTableStmt`, the table slice's), and
-//! every other statement of the family: Unsupported at the token where it
-//! leaves what is built.
+//! a CREATE TABLE ...`) and every other statement of the family:
+//! Unsupported at the token where it leaves what is built.
 
 #[path = "schema_obj_drop.rs"]
 mod drop;
@@ -434,13 +433,17 @@ impl Parser<'_> {
     /// `SEQUENCE`) and then:
     /// - `SeqOptList`: `AlterSeqStmt` (gram.y 4857);
     /// - `RENAME TO name`: `RenameStmt` with the `RangeVar` (gram.y 9502);
-    /// - `SET SCHEMA name`: `AlterObjectSchemaStmt` (gram.y 10135).
+    /// - `SET SCHEMA name`: `AlterObjectSchemaStmt` (gram.y 10135);
+    /// - else `alter_table_cmds` (gram.y 2097: `OWNER TO`, `SET LOGGED`,
+    ///   `SET (...)`, `NO FORCE`, ...): an `AlterTableStmt` of
+    ///   `OBJECT_SEQUENCE`, read by the table slice
+    ///   ([`Parser::parse_alter_table_cmds_stmt`]), which rejects a token
+    ///   that starts no command.
     ///
-    /// `alter_table_cmds` (`OWNER TO`, `SET LOGGED`, `SET (...)`, `NO
-    /// FORCE`, ...: an `AlterTableStmt`) is the table slice's:
-    /// Unsupported. `NO` starts both a `SeqOptElem` and `NO FORCE` / `NO
-    /// INHERIT`, so it is the option only before `CYCLE`, `MAXVALUE` or
-    /// `MINVALUE`.
+    /// `NO` starts both a `SeqOptElem` and `NO FORCE` / `NO INHERIT`, so
+    /// it is the option only before `CYCLE`, `MAXVALUE` or `MINVALUE`.
+    /// No `SeqOptElem` starts like an `alter_table_cmd` otherwise
+    /// (`OWNED` and `OWNER`, `RESTART` and `RESET` are distinct tokens).
     fn parse_alter_seq(&mut self) -> Result<Node> {
         let missing_ok = self.parse_opt_if_exists();
         let sequence = self.parse_qualified_name()?;
@@ -487,7 +490,10 @@ impl Parser<'_> {
             // No `alter_table_cmd` starts with `RENAME`: only `RENAME TO`.
             return Err(self.syntax(self.peek_nth(1)));
         } else {
-            return Err(self.unsupported_here("ALTER SEQUENCE form"));
+            let stmt =
+                self.parse_alter_table_cmds_stmt(sequence, ObjectType::ObjectSequence, missing_ok)?;
+            self.finish_stmt()?;
+            return Ok(stmt);
         };
         self.finish_stmt()?;
         Ok(stmt_node(stmt))

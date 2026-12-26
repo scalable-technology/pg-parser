@@ -365,6 +365,16 @@ mod tests {
                 format!("CREATE INDEX ON t (coalesce({}))", nested("(", "a", ")", n)),
                 format!("CREATE INDEX ON t (a) WHERE {}", nested("- ", "a", "", n)),
                 format!("CREATE SEQUENCE s AS numeric({})", nested("(", "1", ")", n)),
+                // `ALTER SEQUENCE ... alter_table_cmds`, through the table
+                // slice's command reader.
+                format!(
+                    "ALTER SEQUENCE s ALTER a SET DEFAULT {}",
+                    nested("(", "a + 1", ")", n)
+                ),
+                format!(
+                    "ALTER SEQUENCE s ADD a int DEFAULT {}",
+                    nested("(", "1", ")", n)
+                ),
             ] {
                 let result = on_small_stack(move || parse(&sql).map(|r| r.protobuf.stmts.len()));
                 assert!(

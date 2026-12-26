@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 156, "schema_obj corpus statements");
+    assert_eq!(total, 164, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
@@ -136,6 +136,25 @@ fn schema_obj_trees_match_the_oracle() {
             "CREATE SEQUENCE s MINVALUE -2147483648 MAXVALUE 2147483647",
             1,
         ),
+        // `ALTER SEQUENCE ... alter_table_cmds`: an `AlterTableStmt` of
+        // `OBJECT_SEQUENCE`, from the table slice's command reader.
+        (
+            "ALTER SEQUENCE s OWNER TO r; ALTER SEQUENCE t SET LOGGED",
+            2,
+        ),
+        ("ALTER SEQUENCE IF EXISTS s NO FORCE ROW LEVEL SECURITY", 1),
+        (
+            "ALTER SEQUENCE s DROP COLUMN a CASCADE, VALIDATE CONSTRAINT c",
+            1,
+        ),
+        (
+            "ALTER SEQUENCE s DISABLE TRIGGER ALL, ENABLE REPLICA RULE r",
+            1,
+        ),
+        (
+            "ALTER SEQUENCE s ALTER a TYPE int USING a + 1, SET WITHOUT CLUSTER",
+            1,
+        ),
     ] {
         assert_equal_tree(sql, stmts);
     }
@@ -148,9 +167,6 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
     for (sql, offset) in [
         ("CREATE SCHEMA a CREATE TABLE t (a int)", 16),
         ("CREATE SCHEMA a GRANT SELECT ON t TO r", 16),
-        ("ALTER SEQUENCE s OWNER TO r", 17),
-        ("ALTER SEQUENCE s SET LOGGED", 17),
-        ("ALTER SEQUENCE s NO FORCE ROW LEVEL SECURITY", 17),
         ("CREATE DOMAIN d int UNIQUE", 20),
         // The shared b_expr reader rejects these ends (reported): Unsupported.
         ("CREATE DOMAIN d int DEFAULT 1", 20),

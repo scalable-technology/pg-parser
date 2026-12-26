@@ -186,6 +186,23 @@ impl Parser<'_> {
         Ok(stmt)
     }
 
+    /// `alter_table_cmds` at the cursor, after `ALTER <object> [IF
+    /// EXISTS] name`: the `AlterTableStmt` of `relation` with `objtype`
+    /// (`OBJECT_TABLE`, ...; `ALTER SEQUENCE` passes `OBJECT_SEQUENCE`,
+    /// parser/ddl/schema_obj.rs). gram.y lets every `alter_table_cmd`
+    /// through for each object (the oracle: `ALTER SEQUENCE s ADD COLUMN
+    /// a int`); the executor rejects some later. What may follow the
+    /// last command is the caller's.
+    pub(in crate::parser) fn parse_alter_table_cmds_stmt(
+        &mut self,
+        relation: RangeVar,
+        objtype: ObjectType,
+        missing_ok: bool,
+    ) -> Result<Node> {
+        let cmds = self.table_alter_table_cmds()?;
+        Ok(alter_table_stmt(relation, cmds, objtype, missing_ok))
+    }
+
     /// The `RenameStmt` forms after `ALTER <object> [IF EXISTS] name` (the
     /// cursor at `RENAME`): `RENAME TO name` (`renameType` the object),
     /// `RENAME [COLUMN] name TO name` (`OBJECT_COLUMN`, `relationType` the
