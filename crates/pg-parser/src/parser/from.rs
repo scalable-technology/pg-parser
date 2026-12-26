@@ -12,12 +12,16 @@
 //! Lane: M3a-2 (relations, aliases, TABLESAMPLE, subqueries, LATERAL),
 //! M3a-3 (joins) and M3a-4 (function tables).
 //!
-//! **Built (M3a-2).** `FROM from_list` after a SELECT's target list (or
-//! right after `SELECT`: `SELECT FROM t`), in every context a SELECT is
-//! read in so far: a top-level statement and every subquery of M2e
-//! (parser/sublink.rs, parser/json.rs). parser/select.rs ends the target
-//! list at a `FROM` with a token after it ([`Parser::at_from_clause`]) and
-//! calls [`Parser::read_from_clause`]. Each `table_ref` is one of:
+//! **Built (M3a-2).** `FROM from_list`, a clause of parser/select.rs's
+//! `simple_select` ([`Parser::read_simple_select`]): after the target list
+//! (an empty one too: `SELECT FROM t`, `SELECT ALL FROM t`) and `INTO`,
+//! before `WHERE`, `GROUP BY` and `HAVING`, in every context a SELECT is
+//! read in: a top-level statement, every subquery of M2e
+//! (parser/sublink.rs, parser/json.rs) and a FROM item's. select.rs's loop
+//! takes this module's steps ([`Parser::new_from_list`],
+//! [`Parser::next_from_part`]) and reads what they ask for: a subquery
+//! item's `select_with_parens` ([`Step::Subquery`]) or a TABLESAMPLE
+//! expression ([`Step::Expr`]). Each `table_ref` is one of:
 //!
 //! - `relation_expr opt_alias_clause [tablesample_clause]`: a `RangeVar`
 //!   (`qualified_name`: `t`, `s.t`, `c.s.t`; `inh` true but after `ONLY`;
@@ -38,22 +42,37 @@
 //! (M3a-4): a name followed by `(`, `ROWS FROM`, the SQL value functions
 //! (`CURRENT_DATE`, `USER`, ...), `CAST`, `LATERAL` before any of them.
 //! `XMLTABLE (` and `JSON_TABLE (` route to their stubs
-//! ([`Parser::unbuilt_xmltable`], [`Parser::unbuilt_json_table`]). A clause
-//! after the list (`WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, a set
-//! operation, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`, `FOR`): M3a-1 and
-//! M3c. `t.*` and `t[1]` (gram.y's `check_qualified_name` rejects them
-//! once the name is reduced, at a later token).
+//! ([`Parser::unbuilt_xmltable`], [`Parser::unbuilt_json_table`]). `t.*`
+//! and `t[1]` (gram.y's `check_qualified_name` rejects them once the name
+//! is reduced, at a later token). The clauses after the list that M3c
+//! builds (`WINDOW`, a set operation, `ORDER BY`, `LIMIT`, `OFFSET`,
+//! `FETCH`, `FOR`) are parser/select.rs's `clause_keyword_error`'s.
 //!
 //! **What may follow a `table_ref`** (the oracle, every kwlist.h keyword
 //! after `FROM r`, `FROM r x`, `FROM (SELECT 1)` and `FROM (SELECT 1) x`):
 //! `,` and the end of the SELECT (the end of input or `;` in a statement,
-//! the subquery's `)` in one, [`Parser::closes_subquery`]); a join keyword
-//! (`CROSS`, `FULL`, `INNER`, `JOIN`, `LEFT`, `NATURAL`, `RIGHT`) or a
-//! clause keyword, each a syntax error at the token after it when that
+//! the subquery's `)` in one, [`Parser::closes_subquery`]); a clause
+//! keyword, which ends the list (parser/select.rs reads WHERE, GROUP BY
+//! and HAVING, and names the error of the rest: `FROM r INTO x` and
+//! `FROM r FROM u` at the keyword, M3a-1's order rule; `FROM r where` at
+//! the end); a join keyword (`CROSS`, `FULL`, `INNER`, `JOIN`, `LEFT`,
+//! `NATURAL`, `RIGHT`), a syntax error at the token after it when that
 //! ends the SELECT; every other token is a syntax error at it (`FROM r x
-//! abort`, `FROM r INTO x`, `FROM r FROM`, `FROM r x .`, `FROM r x +`,
-//! `FROM (SELECT 1) s TABLESAMPLE`). Before its alias a relation or a
-//! subquery takes every `ColId` as its alias.
+//! abort`, `FROM r x and`, `FROM r x .`, `FROM r x +`, `FROM (SELECT 1) s
+//! TABLESAMPLE`). Before its alias a relation or a subquery takes every
+//! `ColId` as its alias.
+//!
+//! **The label rules at the FROM boundary (decision D-f)**, re-proved with
+//! the oracle at top level, in a subquery and in `JSON_ARRAY(SELECT ...)`
+//! (`tests::rules_at_the_from_boundary_are_syntax_errors`,
+//! `tests::from_is_a_clause_of_the_simple_select`): a `BARE_LABEL`
+//! operator keyword right before `FROM` is the target's label
+//! (`SELECT 1 and FROM t`, parser/select.rs's `is_bare_label`); after a
+//! FROM item or its alias no keyword is a label (`FROM t x and` at `and`);
+//! after a clause's `a_expr` or a TABLESAMPLE argument a label operator is
+//! the operator, so the error is at the token after it (`WHERE b and)` at
+//! the `)`, `TABLESAMPLE system (a and, b)` at the `,`:
+//! [`Parser::after_clause_expr`]).
 //!
 //! **Depth and height.** Each `(` of a subquery opens a nesting level
 //! (parser/sublink.rs's [`Parser::parse_subquery_operand`] reads it), as do
@@ -63,61 +82,46 @@
 //! `RangeSubselect` is one higher than its `SelectStmt`; a
 //! `RangeTableSample` one higher than its tallest argument or REPEATABLE
 //! expression (at least 1, over its `RangeVar`); a `SelectStmt` one higher
-//! than its tallest `ResTarget` or FROM item ([`Targets::select_height`]).
+//! than its tallest child, a FROM item among them (parser/select.rs's
+//! `SimpleSelect::height`).
 //! A FROM item higher than `max_depth` is [`Error::RecursionLimit`].
 //!
 //! **Stack.** One level of `FROM (SELECT ... FROM (SELECT ...))` is
-//! [`Parser::parse_subquery_operand`], [`Parser::read_targets`] and
-//! [`Parser::read_from_clause`], which holds only a `Box` of the list's
-//! state ([`FromList`]); the work is in [`Parser::step_from_list`] and
-//! [`Parser::push_subselect`], never on the recursion. A TABLESAMPLE or
-//! REPEATABLE expression is one [`Parser::parse_expr`] from the same loop
-//! ([`Step::Expr`]), its clause's state boxed in the list's.
+//! [`Parser::parse_subquery_operand`], [`Parser::read_simple_select`] and
+//! parser/select.rs's `read_from_subquery`, which holds the subquery's
+//! value; the list's state is boxed in the SELECT's ([`FromList`]), and
+//! the work is in this module's steps and [`Parser::push_subselect`],
+//! never on the recursion. A TABLESAMPLE or REPEATABLE expression is one
+//! [`Parser::parse_expr`] from the same loop ([`Step::Expr`]).
 //!
-//! Measured (M3a-2, debug build, aarch64 macOS): the deepest nesting that
-//! parses and drops on a 256 KiB thread with the depth bound lifted, one
-//! child process per probe (`tests::deepest_from_nesting_on_a_small_stack`,
-//! ignored by default): 297 levels of `FROM (SELECT * FROM (...) s) s`, of
-//! `LATERAL (...)` and of `FROM ((...)) s` (882 bytes a level; the last
-//! opens two levels each); 141 of a scalar subquery around a FROM subquery
-//! (1859 bytes, two levels each); 201 of a subquery in a TABLESAMPLE
-//! argument (1304 bytes, two levels each). Each is under the 1000 bytes a
-//! `max_depth` level may cost (decision D-c), so each `(` opens one level.
-//! The tree bound stops each first: 127, 51 and 85 levels at `max_depth`
-//! 256 ([`Error::RecursionLimit`] one level more). parser/sublink.rs's
-//! scalar subquery level grew from 956 to 970 bytes (274 to 270 levels):
-//! [`Parser::read_targets`] calls [`Parser::read_from_clause`].
+//! Measured (M3a-2 on M3a-1, debug build, aarch64 macOS): the deepest
+//! nesting that parses and drops on a 256 KiB thread with the depth bound
+//! lifted, one child process per probe
+//! (`tests::deepest_from_nesting_on_a_small_stack`, ignored by default):
+//! 301 levels of `FROM (SELECT * FROM (...) s) s`, of `LATERAL (...)` and
+//! of `FROM ((...)) s` (870 bytes a level; the last opens two levels
+//! each); 141 of a scalar subquery around a FROM subquery and of a scalar
+//! subquery in the WHERE of a FROM subquery (1859 bytes, two levels each);
+//! 249 of a subquery in a TABLESAMPLE argument (1052 bytes, two levels
+//! each). Each is under the 1000 bytes a `max_depth` level may cost
+//! (decision D-c), so each `(` opens one level. The tree bound stops each
+//! first: 127, 51, 63 and 85 levels at `max_depth` 256
+//! ([`Error::RecursionLimit`] one level more). parser/sublink.rs's scalar
+//! subquery level grew from 956 to 970 bytes (274 to 270 levels): the loop
+//! of [`Parser::read_simple_select`] has a second arm.
 
-use super::expr::{self, ends_expression, Class};
+use super::expr::{self, Class};
 use super::indirection::is_star;
 use super::names::{is_col_id, is_col_label, is_type_function_name};
+use super::select::is_select_clause;
 use super::sublink::starts_select;
-use super::{is_keyword, offset_i32, Parser, Targets};
+use super::{is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, Alias, Node, RangeSubselect, RangeTableSample, RangeVar, String as PgString,
     Token as PgToken,
 };
-
-/// The keywords that start a clause after a FROM list: `where_clause`,
-/// `group_clause`, `having_clause`, `window_clause`, a set operation,
-/// `sort_clause`, `select_limit` and `for_locking_clause`. Each takes at
-/// least one more token.
-const AFTER_FROM_CLAUSES: [PgToken; 12] = [
-    PgToken::Where,
-    PgToken::GroupP,
-    PgToken::Having,
-    PgToken::Window,
-    PgToken::Union,
-    PgToken::Intersect,
-    PgToken::Except,
-    PgToken::Order,
-    PgToken::Limit,
-    PgToken::Offset,
-    PgToken::Fetch,
-    PgToken::For,
-];
 
 /// The keywords that start a join after a `table_ref` (`joined_table`,
 /// `join_type`). Each takes at least one more token.
@@ -150,12 +154,12 @@ const VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::User,
 ];
 
-/// The FROM list [`Parser::read_from_clause`] is reading. On the heap: in
-/// a subquery the frame that holds it is on the recursion.
+/// The FROM list parser/select.rs's loop is reading (its `SimpleSelect`
+/// holds it). On the heap: in a subquery that state is on the recursion.
 pub(super) struct FromList {
     items: Vec<Node>,
-    /// The height of the tallest item so far.
-    tallest: usize,
+    /// The height of the tallest item so far, if it has one.
+    tallest: Option<usize>,
     /// The subquery item whose `select_with_parens` the caller reads next.
     sub: Option<SubItem>,
     /// The TABLESAMPLE clause whose expressions the caller reads.
@@ -166,9 +170,22 @@ pub(super) struct FromList {
     error: Option<Error>,
 }
 
-/// What [`Parser::read_from_clause`]'s loop reads next, at the cursor.
+impl FromList {
+    /// The list ended: the cursor is at the token after it (the end of the
+    /// SELECT or a clause keyword, parser/select.rs's `next_clause`).
+    pub(super) fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Its items and the height of the tallest, taken out.
+    pub(super) fn take_items(&mut self) -> (Vec<Node>, Option<usize>) {
+        (std::mem::take(&mut self.items), self.tallest.take())
+    }
+}
+
+/// What parser/select.rs's loop reads next for a FROM list, at the cursor.
 #[derive(Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     /// A subquery item's `select_with_parens` ([`FromList::sub`]).
     Subquery,
     /// A TABLESAMPLE or REPEATABLE expression ([`FromList::sample`]).
@@ -186,7 +203,7 @@ struct SubItem {
 }
 
 /// A TABLESAMPLE clause being read, on the heap: its expressions are read
-/// from [`Parser::read_from_clause`]'s loop.
+/// from parser/select.rs's loop.
 struct Sample {
     /// In REPEATABLE's parentheses.
     repeating: bool,
@@ -209,54 +226,14 @@ fn is_keyword_in(token: &Token, list: &[PgToken]) -> bool {
 }
 
 impl Parser<'_> {
-    /// Whether the cursor is at a `FROM` that starts a `from_clause`: one
-    /// with a token after it that does not end the SELECT (`SELECT 1
-    /// from`, `SELECT 1 from;` and `SELECT (SELECT 1 from)` are the
-    /// oracle's syntax errors after the `FROM`, parser/select.rs's).
-    pub(super) fn at_from_clause(&self) -> bool {
-        self.peek().is_some_and(|t| is_keyword(t, PgToken::From))
-            && self.tokens.get(self.pos + 1).is_some_and(|next| {
-                next.kind != TokenKind::Semicolon && !self.closes_subquery(next)
-            })
-    }
-
-    /// The `from_clause` at the cursor (its `FROM`, [`Parser::at_from_clause`])
-    /// into `targets` ([`Targets::from_clause`]), or its error into
-    /// [`Targets::error`]. On success the cursor is at the token that ends
-    /// the SELECT.
-    ///
-    /// **Stack.** On the recursion (a FROM subquery in a FROM subquery, a
-    /// subquery in a TABLESAMPLE argument): this frame holds only the
-    /// `Box`; a subquery item is one [`Parser::parse_subquery_operand`], a
-    /// TABLESAMPLE or REPEATABLE expression one [`Parser::parse_expr`],
-    /// both from this loop. (M3a-2 measured 4599 bytes a TABLESAMPLE level
-    /// with the expressions read from a frame of their own below
-    /// [`Parser::step_from_list`], 751 for a FROM subquery level.)
+    /// The state of a FROM list, its `FROM` at the cursor
+    /// (parser/select.rs's `next_clause`, which ends a target list at it).
     #[inline(never)]
-    pub(super) fn read_from_clause(&mut self, targets: &mut Targets) {
-        let mut from = self.start_from();
-        while let Some(step) = self.step_from_list(&mut from) {
-            match step {
-                Step::Subquery => {
-                    let select = self.parse_subquery_operand();
-                    self.push_subselect(&mut from, select);
-                }
-                Step::Expr => {
-                    let expr = self.parse_expr();
-                    self.push_sample_expr(&mut from, expr);
-                }
-            }
-        }
-        end_from(targets, &mut from);
-    }
-
-    /// The state of [`Parser::read_from_clause`], past the `FROM`.
-    #[inline(never)]
-    fn start_from(&mut self) -> Box<FromList> {
+    pub(super) fn new_from_list(&mut self) -> Box<FromList> {
         self.bump();
         Box::new(FromList {
             items: Vec::new(),
-            tallest: 0,
+            tallest: None,
             sub: None,
             sample: None,
             done: false,
@@ -264,24 +241,21 @@ impl Parser<'_> {
         })
     }
 
-    /// Read on to the next part the caller reads ([`Step`]), reading
-    /// everything else on the way; `None` once the list ended or an error
-    /// waits.
+    /// One step of the FROM list `from`, which parser/select.rs's
+    /// `select_step` takes while the list is read: the part its loop reads
+    /// next ([`Step`]), or `None` after reading a whole item (or the
+    /// token after the list, [`FromList::is_done`]). An error from a part
+    /// the loop read waits in the list and comes back here.
     #[inline(never)]
-    fn step_from_list(&mut self, from: &mut FromList) -> Option<Step> {
-        while !from.done && from.error.is_none() {
-            let next = if from.sample.is_some() {
-                self.sample_step(from)
-            } else {
-                self.table_ref(from)
-            };
-            match next {
-                Ok(Some(step)) => return Some(step),
-                Ok(None) => {}
-                Err(e) => from.error = Some(e),
-            }
+    pub(super) fn next_from_part(&mut self, from: &mut FromList) -> Result<Option<Step>> {
+        if let Some(e) = from.error.take() {
+            return Err(e);
         }
-        None
+        if from.sample.is_some() {
+            self.sample_step(from)
+        } else {
+            self.table_ref(from)
+        }
     }
 
     /// The `table_ref` at the cursor: a subquery item's start, a
@@ -377,11 +351,11 @@ impl Parser<'_> {
         }
     }
 
-    /// The subquery item whose `select_with_parens` [`Parser::read_from_clause`]
+    /// The subquery item whose `select_with_parens` parser/select.rs's loop
     /// just read (its `SelectStmt`, [`Parser::height`] its height), or its
     /// error.
     #[inline(never)]
-    fn push_subselect(&mut self, from: &mut FromList, select: Result<Box<Node>>) {
+    pub(super) fn push_subselect(&mut self, from: &mut FromList, select: Result<Box<Node>>) {
         let Some(sub) = from.sub.take() else {
             from.error = Some(super::internal(
                 self.sql.len(),
@@ -465,10 +439,17 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether `token` ends the SELECT the FROM list is in: the end of
-    /// input or `;` in a statement, the subquery's `)` in one
+    /// Whether `token` ends the FROM list: a clause keyword, which
+    /// parser/select.rs's `next_clause` reads or rejects (the oracle, each
+    /// keyword after `FROM r` and `FROM r x`: the clause keywords are each a
+    /// syntax error at the end when nothing follows, `INTO` and `FROM` at
+    /// the keyword, M3a-1's order rules); or the end of the SELECT: the end
+    /// of input or `;` in a statement, the subquery's `)` in one
     /// ([`Parser::closes_subquery`]).
     fn ends_from_list(&self, token: Option<&Token>) -> bool {
+        if token.is_some_and(is_select_clause) {
+            return true;
+        }
         match self.subquery {
             None => token.is_none_or(|t| t.kind == TokenKind::Semicolon),
             Some(_) => token.is_some_and(|t| self.closes_subquery(t)),
@@ -476,29 +457,24 @@ impl Parser<'_> {
     }
 
     /// A token after a whole `table_ref` that neither continues the list
-    /// nor ends the SELECT (see the module doc): a join or clause keyword
-    /// is Unsupported (M3a-3, M3a-1, M3c) unless the SELECT ends right
-    /// after it (a syntax error there); anything else is a syntax error at
-    /// it, as are the end of input in a subquery (`SELECT (SELECT 1 FROM
-    /// r`), `;` in one (`SELECT (SELECT 1 FROM r;)`) and a `)` in a
-    /// statement (`SELECT 1 FROM r)`).
+    /// nor ends it (see the module doc): a join keyword is Unsupported
+    /// (M3a-3) unless the SELECT ends right after it (a syntax error
+    /// there); anything else is a syntax error at it, as are the end of
+    /// input in a subquery (`SELECT (SELECT 1 FROM r`), `;` in one
+    /// (`SELECT (SELECT 1 FROM r;)`) and a `)` in a statement
+    /// (`SELECT 1 FROM r)`).
     #[cold]
     #[inline(never)]
     fn after_from_item_error(&self, token: Option<&Token>) -> Error {
         let Some(t) = token else {
             return self.syntax(None);
         };
-        let join = is_keyword_in(t, &JOIN_KEYWORDS);
-        if join || is_keyword_in(t, &AFTER_FROM_CLAUSES) {
+        if is_keyword_in(t, &JOIN_KEYWORDS) {
             let next = self.tokens.get(self.pos + 1);
             if next.is_none_or(|n| n.kind == TokenKind::Semicolon || self.closes_subquery(n)) {
                 return self.syntax(next);
             }
-            return if join {
-                self.unsupported(t, "join")
-            } else {
-                self.unsupported(t, "clause after a FROM list")
-            };
+            return self.unsupported(t, "join");
         }
         self.syntax(Some(t))
     }
@@ -732,28 +708,27 @@ impl Parser<'_> {
         Ok(Some(Step::Expr))
     }
 
-    /// Keep the TABLESAMPLE or REPEATABLE expression [`Parser::parse_expr`]
-    /// returned (its height is [`Parser::height`]), or its error.
-    #[inline(never)]
-    fn push_sample_expr(&self, from: &mut FromList, expr: Result<Box<Node>>) {
+    /// Keep the TABLESAMPLE or REPEATABLE expression `expr`, `height`
+    /// high, that parser/select.rs's loop read for `from`.
+    pub(super) fn place_sample(
+        &self,
+        from: &mut FromList,
+        expr: Box<Node>,
+        height: usize,
+    ) -> Result<()> {
         let Some(sample) = from.sample.as_mut() else {
-            from.error = Some(super::internal(
+            return Err(super::internal(
                 self.sql.len(),
                 "a TABLESAMPLE with no item",
             ));
-            return;
         };
-        match expr {
-            Ok(expr) => {
-                sample.tallest = sample.tallest.max(self.height);
-                if sample.repeating {
-                    sample.repeatable = Some(expr);
-                } else {
-                    sample.args.push(*expr);
-                }
-            }
-            Err(e) => from.error = Some(e),
+        sample.tallest = sample.tallest.max(height);
+        if sample.repeating {
+            sample.repeatable = Some(expr);
+        } else {
+            sample.args.push(*expr);
         }
+        Ok(())
     }
 
     /// The token after a TABLESAMPLE expression: `,` and the next argument
@@ -848,23 +823,17 @@ impl Parser<'_> {
     }
 
     /// The error for a token after a TABLESAMPLE or REPEATABLE expression
-    /// that is not `,` or `)`: what [`ends_expression`] names, `;`, `]` and
-    /// the end of input are the oracle's syntax errors (`system (1 2)`,
-    /// `system (1`); anything else may go on with an expression not built
-    /// yet, so it is Unsupported.
+    /// that is not `,` (in the arguments) or `)`: the end of input is the
+    /// oracle's syntax error (`system (1`); any other token is what follows
+    /// a clause's `a_expr` ([`Parser::after_clause_expr`]: `system (1 2)`
+    /// at `2`, `REPEATABLE (1, 2)` at the `,`, `system (a and, b)` at the
+    /// `,`, `system (1 abort)` at `abort`), Unsupported where an expression
+    /// not built yet may go on.
     #[cold]
     #[inline(never)]
     fn after_sample_expr(&self, token: Option<&Token>) -> Error {
         match token {
-            Some(t)
-                if matches!(
-                    t.kind,
-                    TokenKind::Semicolon | TokenKind::RBracket | TokenKind::Comma
-                ) || ends_expression(t) =>
-            {
-                self.syntax(Some(t))
-            }
-            Some(t) => self.unsupported(t, "token in a TABLESAMPLE clause"),
+            Some(t) => self.after_clause_expr(t),
             None => self.syntax(None),
         }
     }
@@ -909,18 +878,7 @@ fn improper_name(names: &[String], offset: usize) -> Error {
 /// Add `item`, `height` high.
 fn push_from_item(from: &mut FromList, item: Box<Node>, height: usize) {
     from.items.push(*item);
-    from.tallest = from.tallest.max(height);
-}
-
-/// Move the FROM list `from` into `targets`, or its error.
-#[inline(never)]
-fn end_from(targets: &mut Targets, from: &mut FromList) {
-    if let Some(e) = from.error.take() {
-        targets.error = Some(e);
-        return;
-    }
-    targets.from_clause = std::mem::take(&mut from.items);
-    targets.from_tallest = from.tallest;
+    from.tallest = Some(from.tallest.map_or(height, |h| h.max(height)));
 }
 
 #[cfg(test)]
@@ -1048,10 +1006,142 @@ mod tests {
         );
     }
 
+    /// The `SelectStmt` of `sql`, a one-statement SELECT that parses.
+    fn select(sql: &str) -> crate::protobuf::SelectStmt {
+        let result = parse(sql).unwrap_or_else(|e| panic!("parse({sql:?}): {e:?}"));
+        match result
+            .protobuf
+            .stmts
+            .first()
+            .and_then(|s| s.stmt.as_ref())
+            .and_then(|n| n.node.as_ref())
+        {
+            Some(crate::protobuf::node::Node::SelectStmt(select)) => (**select).clone(),
+            other => panic!("parse({sql:?}): no SelectStmt: {other:?}"),
+        }
+    }
+
+    /// FROM is a clause of parser/select.rs's `simple_select` (M3a-1's
+    /// loop): after `[INTO]`, before WHERE, GROUP BY and HAVING; it ends an
+    /// empty target list (`SELECT FROM t`, `SELECT ALL FROM t`), and a
+    /// `BARE_LABEL` operator keyword right before it is the target's label
+    /// (`SELECT 1 and FROM t`: the oracle names the target `and`). Each
+    /// tree is oracle-equal in corpus/sql/m3a/from.sql.
+    #[test]
+    fn from_is_a_clause_of_the_simple_select() {
+        for sql in [
+            "SELECT FROM t",
+            "SELECT ALL FROM t",
+            "SELECT ALL FROM t WHERE b",
+        ] {
+            let s = select(sql);
+            assert!(s.target_list.is_empty(), "{sql}");
+            assert_eq!(s.from_clause.len(), 1, "{sql}");
+        }
+        for (sql, label) in [
+            ("SELECT 1 and FROM t", "and"),
+            ("SELECT 1 is FROM t", "is"),
+            ("SELECT 1 between FROM t WHERE b", "between"),
+        ] {
+            let s = select(sql);
+            assert_eq!(s.from_clause.len(), 1, "{sql}");
+            let Some(crate::protobuf::Node {
+                node: Some(crate::protobuf::node::Node::ResTarget(target)),
+            }) = s.target_list.first()
+            else {
+                panic!("{sql}: no target");
+            };
+            assert_eq!(target.name, label, "{sql}");
+        }
+        let s = select("SELECT a INTO x FROM t, u WHERE b GROUP BY a HAVING c");
+        assert!(s.into_clause.is_some());
+        assert_eq!(s.from_clause.len(), 2);
+        assert!(s.where_clause.is_some() && s.having_clause.is_some());
+        assert_eq!(s.group_clause.len(), 1);
+        // The clauses after a FROM subquery are the subquery's, and those
+        // after its `)` the outer SELECT's.
+        let s = select("SELECT * FROM (SELECT a FROM t WHERE b) s WHERE c");
+        assert!(s.where_clause.is_some());
+        let Some(crate::protobuf::Node {
+            node: Some(crate::protobuf::node::Node::RangeSubselect(sub)),
+        }) = s.from_clause.first()
+        else {
+            panic!("no RangeSubselect");
+        };
+        let Some(crate::protobuf::node::Node::SelectStmt(inner)) =
+            sub.subquery.as_ref().and_then(|n| n.node.as_ref())
+        else {
+            panic!("no inner SelectStmt");
+        };
+        assert!(inner.where_clause.is_some() && inner.from_clause.len() == 1);
+    }
+
+    /// The rules at the FROM boundary (decision D-f), each the oracle's
+    /// syntax error at the token named (`None`: the end of input), at top
+    /// level, in a subquery and in `JSON_ARRAY(SELECT ...)`: FROM after
+    /// FROM, WHERE, GROUP BY or HAVING; INTO after FROM; a label keyword
+    /// after a FROM item or its alias (no `table_ref` takes one: `t x and`
+    /// at `and`); a clause keyword after a FROM list with nothing after
+    /// it; a label operator after a clause's or a TABLESAMPLE argument's
+    /// `a_expr` (the operator, so the error is at the token after it).
+    #[test]
+    fn rules_at_the_from_boundary_are_syntax_errors() {
+        for (sql, token) in [
+            ("SELECT a FROM t FROM u", Some("FROM u")),
+            ("SELECT a FROM t INTO x", Some("INTO")),
+            ("SELECT a FROM t WHERE b FROM u", Some("FROM u")),
+            ("SELECT a FROM t GROUP BY a FROM u", Some("FROM u")),
+            ("SELECT a FROM t HAVING b FROM u", Some("FROM u")),
+            ("SELECT a FROM t HAVING b WHERE c", Some("WHERE")),
+            ("SELECT DISTINCT FROM t", Some("FROM")),
+            ("SELECT a FROM t and", Some("and")),
+            ("SELECT a FROM t x and", Some("and")),
+            ("SELECT a FROM t AS x (y) or", Some("or")),
+            ("SELECT a FROM (SELECT 1) s is", Some("is")),
+            ("SELECT a FROM t where", None),
+            ("SELECT a FROM t x group", None),
+            ("SELECT a FROM t x WHERE b and", None),
+            ("SELECT a FROM t x WHERE b and FROM u", Some("FROM u")),
+            ("SELECT (SELECT a FROM t x and)", Some("and")),
+            ("SELECT (SELECT a FROM t where)", Some(")")),
+            ("SELECT (SELECT a FROM t WHERE b and)", Some(")")),
+            ("SELECT (SELECT a FROM t INTO x)", Some("INTO")),
+            (
+                "SELECT json_array(SELECT a FROM t x and RETURNING text)",
+                Some("and"),
+            ),
+            (
+                "SELECT json_array(SELECT a FROM t WHERE b and RETURNING text)",
+                Some("RETURNING"),
+            ),
+            ("SELECT * FROM t TABLESAMPLE system (a and, b)", Some(",")),
+            ("SELECT * FROM t TABLESAMPLE system (a and)", Some(")")),
+            (
+                "SELECT * FROM t TABLESAMPLE system (a and WHERE)",
+                Some("WHERE"),
+            ),
+            (
+                "SELECT * FROM t TABLESAMPLE system (1 abort)",
+                Some("abort"),
+            ),
+            (
+                "SELECT * FROM t TABLESAMPLE system (1) REPEATABLE (a and)",
+                Some(")"),
+            ),
+        ] {
+            let offset = at(sql, token);
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
     /// What this slice does not build is Unsupported at the token named,
     /// never Ok and never a syntax error: joins (M3a-3), function tables
-    /// (M3a-4), XMLTABLE and JSON_TABLE (M3c), a clause after the FROM list
-    /// (M3a-1, M3c), and `t.*` / `t[1]`.
+    /// (M3a-4), XMLTABLE and JSON_TABLE (M3c), a clause M3c builds after
+    /// the FROM list or after WHERE and GROUP BY, and `t.*` / `t[1]`.
     #[test]
     fn unbuilt_from_items_are_unsupported() {
         for (sql, token) in [
@@ -1085,11 +1175,11 @@ mod tests {
                 "SELECT * FROM LATERAL xmltable('/r' PASSING a COLUMNS c int)",
                 "xmltable",
             ),
-            ("SELECT a FROM t WHERE b", "WHERE"),
-            ("SELECT a FROM t, u x GROUP BY a", "GROUP"),
+            ("SELECT a FROM t WHERE b WINDOW w AS ()", "WINDOW"),
+            ("SELECT a FROM t, u x GROUP BY a ORDER BY a", "ORDER"),
             ("SELECT a FROM t UNION SELECT 1", "UNION"),
             ("SELECT a FROM t ORDER BY a", "ORDER"),
-            ("SELECT (SELECT a FROM t WHERE b)", "WHERE"),
+            ("SELECT (SELECT a FROM t WHERE b LIMIT 1)", "LIMIT"),
             ("SELECT * FROM t.*", "*"),
             ("SELECT * FROM t[1]", "["),
             ("SELECT * FROM (VALUES (1)) v", "VALUES"),
@@ -1184,13 +1274,17 @@ mod tests {
     ///   a FROM subquery and a scalar subquery a level;
     /// - `tablesample`: `SELECT * FROM t TABLESAMPLE system ((SELECT * FROM
     ///   t TABLESAMPLE system (...)))`, a TABLESAMPLE `(` and a subquery a
-    ///   level.
-    const SHAPES: [&str; 5] = [
+    ///   level;
+    /// - `from_where`: `SELECT * FROM (SELECT 1 FROM t WHERE (SELECT * FROM
+    ///   (...) s)) s`, a FROM subquery and a scalar subquery in its WHERE a
+    ///   level (M3a-1's WHERE and M3a-2's FROM in one SELECT).
+    const SHAPES: [&str; 6] = [
         "subquery",
         "lateral",
         "double",
         "scalar_from",
         "tablesample",
+        "from_where",
     ];
 
     /// `levels` nesting levels of `shape` ([`SHAPES`]).
@@ -1204,6 +1298,7 @@ mod tests {
             "double" => nest("SELECT * FROM ((", "SELECT 1", ")) s"),
             "scalar_from" => nest("SELECT (SELECT 1 FROM t, (", "SELECT 1", ") s)"),
             "tablesample" => nest("SELECT * FROM t TABLESAMPLE system ((", "SELECT 1", "))"),
+            "from_where" => nest("SELECT * FROM (SELECT 1 FROM t WHERE (", "SELECT 1", ")) s"),
             other => panic!("shape {other:?}"),
         }
     }
@@ -1217,11 +1312,14 @@ mod tests {
     /// `ResTarget` and the `SelectStmt` around that), the outermost SubLink
     /// `5n` high, 51 levels; a `tablesample` level is three (the SubLink,
     /// the `RangeTableSample` over it, its `SelectStmt`), the outermost
-    /// `RangeTableSample` `3n + 1` high, 85 levels.
+    /// `RangeTableSample` `3n + 1` high, 85 levels; a `from_where` level is
+    /// four (the `RangeSubselect`, its `SelectStmt`, the SubLink in its
+    /// WHERE, the `SelectStmt` in that), 63 levels.
     fn deepest(shape: &str) -> usize {
         match shape {
             "scalar_from" => 51,
             "tablesample" => 85,
+            "from_where" => 63,
             _ => 127,
         }
     }

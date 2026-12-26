@@ -239,6 +239,12 @@ fn from_nesting_fits_a_small_stack() {
             "))",
             2,
         ),
+        shape(
+            "from-where",
+            "SELECT * FROM (SELECT 1 FROM t WHERE (",
+            ")) s",
+            2,
+        ),
     ];
     let frame = Frame {
         outer: "{}",

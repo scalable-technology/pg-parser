@@ -3605,7 +3605,7 @@ mod tests {
             ("SELECT a AND b NOT IN (SELECT c FROM t JOIN u ON true)", 39),
             ("SELECT a AND b IN (VALUES (c))", 19),
             ("SELECT NOT a IN (TABLE b)", 17),
-            ("SELECT a and from t", 9),
+            ("SELECT a and window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -4594,7 +4594,7 @@ mod tests {
                 "SELECT a LIKE b AND c NOT IN (SELECT d FROM t JOIN u ON true)",
                 46,
             ),
-            ("SELECT a like from t", 9),
+            ("SELECT a like window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -5492,7 +5492,7 @@ mod tests {
                 "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t JOIN u ON true)",
                 48,
             ),
-            ("SELECT a between from t", 9),
+            ("SELECT a between window w as ()", 9),
             ("SELECT a BETWEEN b(f(c) OVER ()) AND c", 24),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
@@ -6019,7 +6019,7 @@ mod tests {
             // name is a call (M2e).
             ("SELECT a IN ((values) (1))", 22),
             ("SELECT a IN (1, values (1))", 23),
-            ("SELECT a in from t", 9),
+            ("SELECT a in window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }

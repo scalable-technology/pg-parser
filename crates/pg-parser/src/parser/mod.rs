@@ -102,7 +102,7 @@ mod window;
 mod xml;
 mod xmltable;
 
-use self::select::{Targets, SELECT_CLAUSES};
+use self::select::{select_stmt, SimpleSelect, SELECT_CLAUSES};
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize_with_comments, Token, TokenKind};
 use crate::lookahead;
@@ -155,6 +155,8 @@ pub struct ParserOptions {
     /// - each `[` of an `ARRAY[...]` (an inner `[` too) and the `(` of a
     ///   row, `ROW(...)` or `(a, b)` (M2e-7);
     /// - the `(` of a subquery (M2e-8);
+    /// - the `(` of `DISTINCT ON`, `ROLLUP`, `CUBE` and `GROUPING SETS`
+    ///   (M3a-1);
     /// - the `(` of an XML function (M2e-9) and of a SQL/JSON function,
     ///   and of a `RETURNING` type's modifiers (M2e-10, M2e-11).
     ///
@@ -1233,13 +1235,13 @@ mod tests {
         let after = |text: &str, offset: usize| unsupported("token after a target", text, offset);
         for (sql, error) in [
             // select.rs: VALUES, TABLE and `(` (M3a-5, M3c-1); its clauses
-            // after a target list (M3a-1, M3c-1, M3c-2).
+            // after a target list that M3a-1 did not build (M3c-1, M3c-2).
             ("VALUES (1)", statement("VALUES")),
             ("TABLE t", statement("TABLE")),
             ("(SELECT 1)", statement("(")),
             ("(", statement("(")),
-            ("SELECT a WHERE b", after("WHERE", 9)),
-            ("SELECT a INTO t", after("INTO", 9)),
+            ("SELECT a ORDER BY a", after("ORDER", 9)),
+            ("SELECT a LIMIT 1", after("LIMIT", 9)),
             ("SELECT 1 UNION SELECT 2", after("UNION", 9)),
             // from.rs: joins (M3a-3) and function tables (M3a-4), in a
             // statement and in a subquery.

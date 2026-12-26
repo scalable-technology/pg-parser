@@ -26,13 +26,13 @@ context:json-table-exists-on-error unsupported=7
 context:total unsupported=42
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
-operand:xmltable unsupported=4342
-operand:xmltable-namespaces unsupported=4342
+operand:xmltable unsupported=4352
+operand:xmltable-namespaces unsupported=4352
 operand:xmltable-lateral unsupported=494
-operand:json-table unsupported=2171
-operand:json-table-nested unsupported=2171
-operand:json-table-exists-on-error unsupported=2171
-operand:total unsupported=15691
+operand:json-table unsupported=2176
+operand:json-table-nested unsupported=2176
+operand:json-table-exists-on-error unsupported=2176
+operand:total unsupported=15726
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:xmltable unsupported=1964
