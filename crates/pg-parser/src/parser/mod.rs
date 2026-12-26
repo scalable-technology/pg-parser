@@ -1001,7 +1001,7 @@ mod tests {
             ("1", 0),
             ("( ;", 0),
             ("\"N\"'x'", 0),
-            ("VALUES (1)", 0),
+            ("(VALUES (1))", 0),
             ("SELECT * FROM t JOIN u ON true", 16),
             ("SELECT a.b(c) OVER ()", 14),
             ("SELECT 'x'::text FROM t JOIN u ON true", 24),
@@ -1234,10 +1234,11 @@ mod tests {
         let statement = |text: &str| unsupported("statement", text, 0);
         let after = |text: &str, offset: usize| unsupported("token after a target", text, offset);
         for (sql, error) in [
-            // select.rs: VALUES, TABLE and `(` (M3a-5, M3c-1); its clauses
-            // after a target list that M3a-1 did not build (M3c-1, M3c-2).
-            ("VALUES (1)", statement("VALUES")),
-            ("TABLE t", statement("TABLE")),
+            // select.rs: `(` (M3c-1); the clauses after a target list, a
+            // VALUES list or TABLE (M3a-5 built those two) that M3a-1 did
+            // not build (M3c-1, M3c-2).
+            ("VALUES (1) UNION SELECT 2", after("UNION", 11)),
+            ("TABLE t ORDER BY 1", after("ORDER", 8)),
             ("(SELECT 1)", statement("(")),
             ("(", statement("(")),
             ("SELECT a ORDER BY a", after("ORDER", 9)),

@@ -27,6 +27,18 @@
 //! top-level statement, each subquery of parser/sublink.rs (scalar, EXISTS,
 //! ARRAY, IN, ANY), of `JSON_ARRAY(SELECT ...)` (parser/json.rs) and of a
 //! FROM item (parser/from.rs), all read by [`Parser::read_simple_select`].
+//!
+//! **Built (M3a-5):** the two other `simple_select` forms, in the same
+//! contexts but `JSON_ARRAY(...)`'s query (parser/json.rs reads only
+//! `SELECT` there): `values_clause`, `VALUES (expr_list) [, (expr_list)
+//! ...]` ([`Parser::values_row_start`], [`Parser::after_values_item`]),
+//! and `TABLE relation_expr` ([`Parser::read_table`]). Each is a whole
+//! `simple_select` ([`Stage::Whole`]): none of its clauses follows (the
+//! oracle: `VALUES (1) WHERE a`, `TABLE t WINDOW w AS ()` at the keyword),
+//! and what may (a set operation, ORDER BY, LIMIT, ... ) is M3c's, as
+//! after a SELECT. The `VALUES (` of a subquery's start, a FROM item's,
+//! IN's and ANY's reach it through parser/sublink.rs's
+//! `parse_subquery_operand` and `parse_sublink`.
 //! The FROM list is parser/from.rs's ([`Phase::From`]: its steps run in
 //! this loop, so a FROM item's subquery or TABLESAMPLE expression is one
 //! more call from it, [`Read`]). A clause keyword that is not built yet is
@@ -42,7 +54,11 @@
 //! first name); `groupDistinct` for `GROUP BY DISTINCT`; a `GroupingSet`
 //! for `()` (EMPTY, at its `(`), `ROLLUP (...)`, `CUBE (...)` (at the
 //! keyword) and `GROUPING SETS (...)` (SETS, at `GROUPING`), nested as
-//! written: gram.y flattens nothing.
+//! written: gram.y flattens nothing. `valuesLists` is one `List` per row,
+//! its items in order (ragged rows as written: analysis rejects them, the
+//! grammar does not; `DEFAULT` a `SetToDefault`); `TABLE r` is gram.y's
+//! `SELECT * FROM r`, a `ResTarget` over a `ColumnRef` of an `A_Star`
+//! (both at -1) and the `RangeVar` (`inh` false after `ONLY`).
 //!
 //! **Depth and height.** The `(` of `DISTINCT ON`, `ROLLUP`, `CUBE` and
 //! `GROUPING SETS` each open a nesting level ([`Parser::enter`]), closed at
@@ -52,7 +68,10 @@
 //! tallest child: a `ResTarget` (one higher than its value), a DISTINCT ON
 //! item, a FROM item (parser/from.rs gives its height), the WHERE or
 //! HAVING condition, or a GROUP BY item (the empty node of plain DISTINCT
-//! is a leaf; the `IntoClause` holds no `Node`).
+//! is a leaf; the `IntoClause` holds no `Node`). A VALUES row's `(` opens
+//! a nesting level, closed at its `)`; the row's `List` is one higher than
+//! its tallest item, a child of the `SelectStmt`. TABLE's `SelectStmt` is
+//! two high (its `ResTarget` over the star; the `RangeVar` is a leaf).
 //!
 //! **Stack.** Grouping sets nest without recursion: the open sets wait on
 //! a stack in [`SimpleSelect::sets`], so only an item's
@@ -77,6 +96,15 @@
 //! At the default bound those stop at 256, 85, 127 and 256 levels
 //! (`deep_clause_nesting_fails_closed_on_a_small_stack`).
 //!
+//! M3a-5 (same probe and build): 265 levels of `VALUES ((VALUES ((VALUES
+//! ...))))`, a scalar subquery in a VALUES item (989 bytes a level; each
+//! level opens two nesting levels, the subquery's `(` and the row's, so
+//! decision D-c holds with room), 85 at the default bound (three nodes a
+//! level). The other shapes measured as at M3a-2 (970 and 974 bytes): the
+//! VALUES and TABLE steps are in [`Parser::select_step`], off the
+//! recursion. Rows are a loop into one `Vec`: 10^5 rows parse and drop on
+//! a 256 KiB thread (`a_long_values_list_is_flat`).
+//!
 //! **Contexts (decision D-f).** Each rule after a target, a clause or a
 //! clause's expression was re-proved with the oracle at top level and in a
 //! subquery `(SELECT ...)`, where the subquery's `)` takes the place of the
@@ -96,13 +124,16 @@ use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, AStar, ColumnRef, GroupingSet, GroupingSetKind, IntoClause, LimitOption, Node,
+    node, AStar, ColumnRef, GroupingSet, GroupingSetKind, IntoClause, LimitOption, List, Node,
     OnCommitAction, RangeVar, ResTarget, SelectStmt, SetOperation, Token as PgToken,
 };
 
 /// Where [`Parser::read_simple_select`] is in its `simple_select`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// At its first keyword: `SELECT`, `VALUES` or `TABLE`
+    /// ([`starts_simple_select`]).
+    Begin,
     /// Right after `SELECT`: `ALL`, `DISTINCT` or `DISTINCT ON (` may come.
     Start,
     /// Inside `DISTINCT ON (`, before an item.
@@ -118,6 +149,12 @@ enum Phase {
     /// After a `group_by_item`: `,`, the `)` of an open set, or the end of
     /// the list.
     AfterGroupItem,
+    /// In a `values_clause`, where a row's `(` must come.
+    Row,
+    /// In a VALUES row, where an item starts.
+    RowItem,
+    /// After a VALUES row's `)`: `,` and the next row, or the end.
+    AfterRow,
 }
 
 /// What the next [`Parser::parse_expr`] value of a [`SimpleSelect`] is.
@@ -130,6 +167,8 @@ enum Part {
     Having,
     /// A TABLESAMPLE or REPEATABLE expression of a FROM item.
     Sample,
+    /// An item of a VALUES row.
+    Values,
 }
 
 /// What [`Parser::read_simple_select`]'s loop reads next, at the cursor.
@@ -152,6 +191,9 @@ enum Stage {
     Where,
     Group,
     Having,
+    /// A `values_clause` or `TABLE relation_expr`: a whole
+    /// `simple_select`, which none of its clauses may follow.
+    Whole,
 }
 
 /// Where a target starts, for [`Parser::target_start_error`].
@@ -203,6 +245,12 @@ pub(super) struct SimpleSelect {
     having: Option<Box<Node>>,
     /// The grouping sets open now, innermost last.
     sets: Vec<OpenSet>,
+    /// A `values_clause`'s rows read so far, each a `List`.
+    values: Vec<Node>,
+    /// The items of the VALUES row being read.
+    row: Vec<Node>,
+    /// The height of that row's tallest item, if it has one.
+    row_tallest: Option<usize>,
     /// The height of the SelectStmt's tallest child, if it has one.
     tallest: Option<usize>,
     /// The target list ended.
@@ -238,6 +286,7 @@ pub(super) fn select_stmt(s: &mut SimpleSelect) -> Node {
         group_clause: std::mem::take(&mut s.group),
         group_distinct: s.group_distinct,
         having_clause: s.having.take(),
+        values_lists: std::mem::take(&mut s.values),
         limit_option: LimitOption::Default.into(),
         op: SetOperation::SetopNone.into(),
         ..SelectStmt::default()
@@ -252,9 +301,9 @@ impl<'a> Parser<'a> {
     /// reads, from parser/mod.rs's `parse_stmt`. On success the cursor is at
     /// the `;` that ends it, or at the end of input.
     ///
-    /// `SELECT` and a `simple_select` ([`Parser::read_simple_select`]), in
-    /// a top-level statement. An empty target list is valid PostgreSQL
-    /// (`SELECT;`). Every other start is
+    /// A `simple_select` that starts with `SELECT`, `VALUES` or `TABLE`
+    /// ([`Parser::read_simple_select`]), in a top-level statement. An empty
+    /// target list is valid PostgreSQL (`SELECT;`). Every other start is
     /// [`Parser::parse_other_select_stmt`]'s.
     ///
     /// (Before M3a-0, mod.rs's `parse_select` read the `SELECT` form. Its
@@ -263,10 +312,9 @@ impl<'a> Parser<'a> {
     /// stay as they were: the 256 KiB measure of nested parentheses is
     /// unchanged.)
     pub(super) fn parse_select_stmt(&mut self, token: &'a Token) -> Result<Node> {
-        if !is_keyword(token, PgToken::Select) {
+        if !starts_simple_select(token) {
             return self.parse_other_select_stmt(token);
         }
-        self.bump();
         let mut s = self.read_simple_select();
         if let Some(e) = s.error.take() {
             return Err(e);
@@ -274,11 +322,12 @@ impl<'a> Parser<'a> {
         Ok(select_stmt(&mut s))
     }
 
-    /// A [`Parser::parse_select_stmt`] start that is not `SELECT`:
+    /// A [`Parser::parse_select_stmt`] start that starts no
+    /// `simple_select`:
     /// - `WITH` or `WITH_LA`: a `with_clause` before the statement
     ///   (parser/cte.rs, [`Parser::parse_with_stmt`]);
-    /// - not built yet, so Unsupported at `token` as before M3a-0: `VALUES`
-    ///   and `TABLE` (M3a-5), and `(`, a `select_with_parens` (M3c-1).
+    /// - not built yet, so Unsupported at `token` as before M3a-0: `(`, a
+    ///   `select_with_parens` (M3c-1).
     #[inline(never)]
     fn parse_other_select_stmt(&mut self, token: &'a Token) -> Result<Node> {
         if is_keyword(token, PgToken::With) || is_keyword(token, PgToken::WithLa) {
@@ -287,8 +336,10 @@ impl<'a> Parser<'a> {
         Err(self.unsupported(token, "statement"))
     }
 
-    /// The `simple_select` after `SELECT` (the cursor): its quantifier, its
-    /// target list and its clauses, up to the token that ends it
+    /// The `simple_select` at its first keyword (the cursor,
+    /// [`starts_simple_select`]: [`Parser::select_begin`]): after `SELECT`
+    /// its quantifier, its target list and its clauses; a `values_clause`;
+    /// or `TABLE relation_expr`; up to the token that ends it
     /// ([`Parser::ends_target_list`]): the end of input or `;` in a
     /// top-level statement, the `)` of a subquery (M2e-8,
     /// [`Parser::subquery`]). An error waits in [`SimpleSelect::error`].
@@ -338,6 +389,10 @@ impl<'a> Parser<'a> {
     /// One step of [`Parser::select_step`], with `?`.
     fn select_next(&mut self, s: &mut SimpleSelect) -> Result<Option<Read>> {
         let expr = match s.phase {
+            Phase::Begin => {
+                self.select_begin(s)?;
+                false
+            }
             Phase::Start => {
                 self.select_quantifier(s)?;
                 false
@@ -353,6 +408,15 @@ impl<'a> Parser<'a> {
             Phase::GroupItem => self.group_item_start(s)?,
             Phase::AfterGroupItem => {
                 self.after_group_item(s)?;
+                false
+            }
+            Phase::Row => {
+                self.values_row_start(s)?;
+                false
+            }
+            Phase::RowItem => self.clause_expr(s, Part::Values)?,
+            Phase::AfterRow => {
+                self.after_values_row(s);
                 false
             }
         };
@@ -444,8 +508,146 @@ impl<'a> Parser<'a> {
                 };
                 return self.place_sample(from, val, height);
             }
+            Part::Values => {
+                s.row_tallest = Some(s.row_tallest.map_or(height, |h| h.max(height)));
+                s.row.push(*val);
+                return self.after_values_item(s);
+            }
         }
         s.after_expr = true;
+        Ok(())
+    }
+
+    /// The first keyword of the `simple_select` (the cursor,
+    /// [`starts_simple_select`]): `SELECT` and its quantifier
+    /// ([`Phase::Start`]), `VALUES` and its first row ([`Phase::Row`]), or
+    /// `TABLE` and its `relation_expr` ([`Parser::read_table`]).
+    #[inline(never)]
+    fn select_begin(&mut self, s: &mut SimpleSelect) -> Result<()> {
+        let first = self.peek();
+        let id = match first.map(|t| &t.kind) {
+            Some(&TokenKind::Keyword { token: id, .. }) => id,
+            _ => return Err(internal(self.sql.len(), "no simple_select at the cursor")),
+        };
+        self.bump();
+        match id {
+            PgToken::Select => s.phase = Phase::Start,
+            PgToken::Values => s.phase = Phase::Row,
+            PgToken::Table => self.read_table(s)?,
+            _ => return Err(internal(self.sql.len(), "no simple_select at the cursor")),
+        }
+        Ok(())
+    }
+
+    /// `values_clause` (gram.y 13407): `VALUES '(' expr_list ')'`, then
+    /// `',' '(' expr_list ')'` per row. At the cursor a row's `(` must
+    /// come, after `VALUES` or a `,` between rows: anything else is a
+    /// syntax error at it (the oracle: `VALUES` at the end, `VALUES 1` at
+    /// `1`, `VALUES (1),` at the end, `VALUES (1), 2` at `2`, and
+    /// `VALUES ROW(1)` at `ROW`: gram.y has no `ROW` here). The `(` opens a
+    /// nesting level, as DISTINCT ON's does, closed at the row's `)`.
+    fn values_row_start(&mut self, s: &mut SimpleSelect) -> Result<()> {
+        let open = self.peek();
+        let Some(open) = open.filter(|t| t.kind == TokenKind::LParen) else {
+            return Err(self.syntax(open));
+        };
+        self.enter(open)?;
+        self.bump();
+        s.phase = Phase::RowItem;
+        Ok(())
+    }
+
+    /// The token after a VALUES row's item (the cursor): `,` and the next
+    /// item, or the row's `)`, which closes its nesting level and makes
+    /// the row a `List` of its items (one node higher than its tallest
+    /// item), a child of the `SelectStmt`. Anything else is
+    /// [`Parser::after_clause_expr`]'s error: no label follows an item
+    /// (the oracle: `VALUES (1 2)` at `2`, `VALUES (1 AS a)` at `AS`,
+    /// `VALUES (1 and, 2)` at the `,`, `VALUES (1 and where)` at `where`,
+    /// `VALUES (1,)` at the `)`); a `)` inside the row is never the
+    /// subquery's, so `and` before it is the operator (`VALUES (1 and)`
+    /// at the `)`, in a subquery too).
+    fn after_values_item(&mut self, s: &mut SimpleSelect) -> Result<()> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::Comma => {
+                self.bump();
+                Ok(())
+            }
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                self.leave();
+                let items = std::mem::take(&mut s.row);
+                let height = s.row_tallest.take().map_or(0, |h| h + 1);
+                s.values.push(values_row(items));
+                s.child(height);
+                s.phase = Phase::AfterRow;
+                Ok(())
+            }
+            Some(t) => Err(self.after_clause_expr(t)),
+            None => Err(self.syntax(None)),
+        }
+    }
+
+    /// After a VALUES row: `,` and the next row; else the `values_clause`
+    /// is a whole `simple_select` ([`Stage::Whole`]), and
+    /// [`Parser::next_clause`] reads what follows it.
+    fn after_values_row(&mut self, s: &mut SimpleSelect) {
+        if self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            s.phase = Phase::Row;
+        } else {
+            s.stage = Stage::Whole;
+            s.phase = Phase::Clauses;
+        }
+    }
+
+    /// `TABLE relation_expr` after `TABLE` (the cursor), as gram.y builds
+    /// it, "same as SELECT * FROM relation_expr": a target list of one
+    /// `ResTarget` over a `ColumnRef` of an `A_Star`, both at location -1,
+    /// and a FROM list of the `RangeVar`. `relation_expr` (13757) is
+    /// `qualified_name` (parser/from.rs's [`Parser::qualified_name`], `inh`
+    /// true), `qualified_name '*'` (`inh` true), `ONLY qualified_name` or
+    /// `ONLY '(' qualified_name ')'` (`inh` false), with no alias, no
+    /// TABLESAMPLE and no function call: what follows is
+    /// [`Parser::next_clause`]'s, at [`Stage::Whole`]. The oracle: `TABLE`
+    /// at the end; `TABLE select`, `TABLE left`, `TABLE current_date` at
+    /// the keyword (no `ColId`); `TABLE (t)` at the `(`, `TABLE f(1)` at
+    /// the `(`, `TABLE t x` at `x`, `TABLE t AS x` at `AS`, `TABLE ONLY t *`
+    /// and `TABLE t * *` at the `*`, `TABLE t, u` at the `,`, `TABLE t
+    /// TABLESAMPLE ...` and `TABLE t JOIN u ON true` at the keyword.
+    ///
+    /// The RangeVar is a leaf and the ResTarget one node high, so the
+    /// `SelectStmt` is two high.
+    #[inline(never)]
+    fn read_table(&mut self, s: &mut SimpleSelect) -> Result<()> {
+        let only = self.peek().is_some_and(|t| is_keyword(t, PgToken::Only));
+        let mut paren = false;
+        if only {
+            self.bump();
+            paren = self.peek().is_some_and(|t| t.kind == TokenKind::LParen);
+            if paren {
+                self.bump();
+            }
+        }
+        let mut relation = self.qualified_name(false)?;
+        if paren {
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::RParen => self.bump(),
+                other => return Err(self.syntax(other)),
+            }
+        }
+        if !only && self.peek().is_some_and(|t| is_star(self.sql, t)) {
+            self.bump();
+        }
+        relation.inh = !only;
+        s.list.push(star_target(-1));
+        s.child(1);
+        s.from_clause.push(Node {
+            node: Some(node::Node::RangeVar(relation)),
+        });
+        s.child(0);
+        s.stage = Stage::Whole;
+        s.phase = Phase::Clauses;
         Ok(())
     }
 
@@ -621,8 +823,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether `token` ends the `simple_select` (its target list, or its
-    /// last clause): in a top-level statement the end of input or `;`, in
+    /// Whether `token` ends the `simple_select` (its target list, its
+    /// last clause, or its VALUES list or TABLE relation): in a top-level statement the end of input or `;`, in
     /// a subquery its `)` (M2e-8).
     fn ends_target_list(&self, token: Option<&Token>) -> bool {
         match self.subquery {
@@ -762,23 +964,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) => return Err(self.syntax(Some(t))),
         }
-        let star = ColumnRef {
-            fields: vec![Node {
-                node: Some(node::Node::AStar(AStar {})),
-            }],
-            location,
-        };
-        let target = ResTarget {
-            name: String::new(),
-            indirection: Vec::new(),
-            val: Some(Box::new(Node {
-                node: Some(node::Node::ColumnRef(star)),
-            })),
-            location,
-        };
-        Ok(Node {
-            node: Some(node::Node::ResTarget(Box::new(target))),
-        })
+        Ok(star_target(location))
     }
 
     /// Whether `token`, right after a target's expression, is its bare
@@ -978,6 +1164,10 @@ impl<'a> Parser<'a> {
     ///   parser/window.rs, M3c-3) in its module; `UNION`, `INTERSECT` and
     ///   `EXCEPT` (M3c-1), and `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `FOR`
     ///   (M3c-2) here.
+    ///
+    /// After a VALUES list or TABLE ([`Stage::Whole`]) every clause of
+    /// `simple_select`, `WINDOW` too, is out of order: a syntax error at
+    /// the keyword (`VALUES (1) WINDOW w AS ()`, `TABLE t INTO x`).
     fn clause_keyword_error(&self, token: &Token, stage: Stage) -> Error {
         let out_of_order = match token.kind {
             TokenKind::Keyword { token: id, .. } => match id {
@@ -986,6 +1176,7 @@ impl<'a> Parser<'a> {
                 PgToken::Where => stage >= Stage::Where,
                 PgToken::GroupP => stage >= Stage::Group,
                 PgToken::Having => stage >= Stage::Having,
+                PgToken::Window => stage == Stage::Whole,
                 _ => false,
             },
             _ => false,
@@ -1378,7 +1569,7 @@ impl<'a> Parser<'a> {
 /// The state of a `simple_select` right after its `SELECT`.
 fn start_simple_select() -> Box<SimpleSelect> {
     Box::new(SimpleSelect {
-        phase: Phase::Start,
+        phase: Phase::Begin,
         part: Part::Target,
         stage: Stage::Targets,
         after_all: false,
@@ -1395,11 +1586,59 @@ fn start_simple_select() -> Box<SimpleSelect> {
         group_distinct: false,
         having: None,
         sets: Vec::new(),
+        values: Vec::new(),
+        row: Vec::new(),
+        row_tallest: None,
         tallest: None,
         done: false,
         finished: false,
         error: None,
     })
+}
+
+/// `target_el: '*'` at `location`: a `ResTarget` over a `ColumnRef`
+/// whose one field is an `A_Star`, both at `location` (-1 for `TABLE`).
+#[inline(never)]
+fn star_target(location: i32) -> Node {
+    let star = ColumnRef {
+        fields: vec![Node {
+            node: Some(node::Node::AStar(AStar {})),
+        }],
+        location,
+    };
+    let target = ResTarget {
+        name: String::new(),
+        indirection: Vec::new(),
+        val: Some(Box::new(Node {
+            node: Some(node::Node::ColumnRef(star)),
+        })),
+        location,
+    };
+    Node {
+        node: Some(node::Node::ResTarget(Box::new(target))),
+    }
+}
+
+/// A VALUES row: a `List` of its items.
+#[inline(never)]
+fn values_row(items: Vec<Node>) -> Node {
+    Node {
+        node: Some(node::Node::List(List { items })),
+    }
+}
+
+/// Whether `token` starts a `simple_select` that
+/// [`Parser::read_simple_select`] reads: `SELECT`, `VALUES` or `TABLE`.
+/// (After `(`, `VALUES` starts one only with `(` after it, which the
+/// callers check: parser/sublink.rs's `starts_select`.)
+pub(super) fn starts_simple_select(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Keyword {
+            token: PgToken::Select | PgToken::Values | PgToken::Table,
+            ..
+        }
+    )
 }
 
 /// A `GroupingSet` node.
@@ -1883,12 +2122,188 @@ mod tests {
             ("SELECT a WHERE b WINDOW w AS ()", 17),
             ("SELECT a GROUP BY b UNION SELECT 1", 20),
             ("SELECT (SELECT a WHERE b ORDER BY a)", 25),
+            // M3a-5: after a VALUES list or TABLE, as after a SELECT.
+            ("VALUES (1) ORDER BY 1", 11),
+            ("VALUES (1), (2) UNION SELECT 1", 16),
+            ("TABLE t UNION TABLE u", 8),
+            ("TABLE ONLY t LIMIT 1", 13),
+            ("SELECT (VALUES (1) LIMIT 1)", 19),
+            ("SELECT * FROM (TABLE t FOR UPDATE) s", 23),
+            ("TABLE t.*", 8),
         ] {
             let result = parse(sql);
             assert!(
                 matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
                 "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
             );
+        }
+    }
+
+    /// M3a-5: input the oracle rejects in or after a VALUES list or TABLE,
+    /// each a syntax error at the token PostgreSQL names (dump-ast), as a
+    /// statement and in a subquery.
+    #[test]
+    fn values_and_table_negatives_are_syntax_errors() {
+        for (sql, offset) in [
+            // values_clause: rows of `'(' expr_list ')'`.
+            ("VALUES ()", 8),
+            ("VALUES", 6),
+            ("VALUES;", 6),
+            ("VALUES 1", 7),
+            ("VALUES (1),", 11),
+            ("VALUES (1), 2", 12),
+            ("VALUES (1) (2)", 11),
+            ("VALUES (1,)", 10),
+            ("VALUES (,1)", 8),
+            ("VALUES (1", 9),
+            ("VALUES (1 2)", 10),
+            ("VALUES (1 and)", 13),
+            ("VALUES (1 and, 2)", 13),
+            ("VALUES (1 and where)", 14),
+            ("VALUES (1 AS a)", 10),
+            ("VALUES (select)", 8),
+            ("VALUES (all)", 8),
+            ("VALUES (*)", 8),
+            ("VALUES (variadic a)", 8),
+            ("VALUES ROW(1)", 7),
+            ("VALUES (1)[1]", 10),
+            ("VALUES (1))", 10),
+            // A values_clause is a whole simple_select: none of its
+            // clauses follows, no alias, no label.
+            ("VALUES (1) WHERE a", 11),
+            ("VALUES (1) WINDOW w AS ()", 11),
+            ("VALUES (1) INTO x", 11),
+            ("VALUES (1) FROM t", 11),
+            ("VALUES (1) GROUP BY a", 11),
+            ("VALUES (1) HAVING a", 11),
+            ("VALUES (1) union", 16),
+            ("VALUES (1) order", 16),
+            ("VALUES (1) AS x", 11),
+            ("VALUES (1) x", 11),
+            ("VALUES (1) and", 11),
+            ("VALUES (1) is", 11),
+            // TABLE relation_expr.
+            ("TABLE", 5),
+            ("TABLE t x", 8),
+            ("TABLE t AS x", 8),
+            ("TABLE ONLY", 10),
+            ("TABLE ONLY (t", 13),
+            ("TABLE ONLY (t) *", 15),
+            ("TABLE ONLY t *", 13),
+            ("TABLE t * *", 10),
+            ("TABLE (t)", 6),
+            ("TABLE t.", 8),
+            ("TABLE select", 6),
+            ("TABLE left", 6),
+            ("TABLE current_date", 6),
+            ("TABLE f(1)", 7),
+            ("TABLE t WHERE a", 8),
+            ("TABLE t WINDOW w AS ()", 8),
+            ("TABLE t, u", 7),
+            ("TABLE t TABLESAMPLE system (1)", 8),
+            ("TABLE t JOIN u ON true", 8),
+            // In a subquery, its `)` for the end of the statement.
+            ("SELECT (TABLE t x)", 16),
+            ("SELECT (VALUES (1) x)", 19),
+            ("SELECT (VALUES (1 and))", 21),
+            ("SELECT (VALUES (1) WHERE a)", 19),
+            ("SELECT (VALUES (1)", 18),
+            ("SELECT (VALUES (1),)", 19),
+            ("SELECT EXISTS (values)", 21),
+            ("SELECT * FROM (VALUES (1) WHERE a) s", 26),
+            ("SELECT * FROM LATERAL (values) s", 29),
+            ("SELECT a IN (VALUES ())", 21),
+            ("SELECT a IN (values (1), 2)", 25),
+            ("SELECT ARRAY(TABLE t *, u)", 22),
+        ] {
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+        let message = "improper qualified name (too many dotted names): t.u.v.w".to_owned();
+        assert_eq!(
+            parse("TABLE t.u.v.w"),
+            Err(Error::Syntax { message, offset: 6 })
+        );
+    }
+
+    /// The trees the mutants named in M3a-5's check change: VALUES keeps
+    /// its rows in order, each a `List` of its items in order, ragged rows
+    /// as written (an analysis error, not the grammar's); TABLE is
+    /// `SELECT * FROM` its relation, `inh` false only after ONLY.
+    #[test]
+    fn values_rows_and_table_keep_their_shape() {
+        use crate::protobuf::{node::Node as N, Node};
+        let select = |sql: &str| {
+            let tree = parse(sql).expect(sql);
+            let stmt = tree.protobuf.stmts[0].stmt.clone().expect("a statement");
+            match stmt.node {
+                Some(N::SelectStmt(select)) => select,
+                other => panic!("{sql}: {other:?}"),
+            }
+        };
+        let ival = |node: &Node| match &node.node {
+            Some(N::AConst(c)) => match &c.val {
+                Some(crate::protobuf::a_const::Val::Ival(i)) => i.ival,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let rows = |sql: &str| -> Vec<Vec<i32>> {
+            select(sql)
+                .values_lists
+                .iter()
+                .map(|row| match &row.node {
+                    Some(N::List(list)) => list.items.iter().map(ival).collect(),
+                    other => panic!("{sql}: {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(rows("VALUES (1, 2), (3, 4)"), vec![vec![1, 2], vec![3, 4]]);
+        assert_eq!(
+            rows("VALUES (1), (2, 3), (4, 5, 6)"),
+            vec![vec![1], vec![2, 3], vec![4, 5, 6]]
+        );
+        let values = select("VALUES (DEFAULT)");
+        assert!(values.target_list.is_empty() && values.from_clause.is_empty());
+        let Some(N::List(row)) = &values.values_lists[0].node else {
+            panic!("{values:?}");
+        };
+        assert!(matches!(row.items[0].node, Some(N::SetToDefault(_))));
+        for (sql, inh, location) in [
+            ("TABLE t", true, 6),
+            ("TABLE t *", true, 6),
+            ("TABLE s.t", true, 6),
+            ("TABLE ONLY t", false, 11),
+            ("TABLE ONLY (t)", false, 12),
+        ] {
+            let table = select(sql);
+            assert!(table.values_lists.is_empty(), "{sql}");
+            let [target] = table.target_list.as_slice() else {
+                panic!("{sql}: {:?}", table.target_list);
+            };
+            let Some(N::ResTarget(target)) = &target.node else {
+                panic!("{sql}: {target:?}");
+            };
+            assert_eq!(target.location, -1, "{sql}");
+            let Some(N::ColumnRef(star)) = target.val.as_deref().and_then(|v| v.node.as_ref())
+            else {
+                panic!("{sql}: {target:?}");
+            };
+            assert_eq!(star.location, -1, "{sql}");
+            assert!(matches!(star.fields[0].node, Some(N::AStar(_))), "{sql}");
+            let [relation] = table.from_clause.as_slice() else {
+                panic!("{sql}: {:?}", table.from_clause);
+            };
+            let Some(N::RangeVar(relation)) = &relation.node else {
+                panic!("{sql}: {relation:?}");
+            };
+            assert_eq!(relation.relname, "t", "{sql}");
+            assert_eq!(relation.inh, inh, "{sql}");
+            assert_eq!(relation.location, location, "{sql}");
+            assert!(relation.alias.is_none(), "{sql}");
         }
     }
 
@@ -1924,6 +2339,27 @@ mod tests {
         // Siblings do not add up.
         let wide = "SELECT a GROUP BY ROLLUP (a), CUBE (b), GROUPING SETS (c)";
         assert_eq!(limit(wide, 1), None);
+    }
+
+    /// M3a-5: a VALUES row's `(` opens a nesting level; a row is a `List`
+    /// one node higher than its tallest item, the SelectStmt one higher
+    /// than its tallest row, so `(VALUES (1))` is a SubLink three nodes
+    /// high. A TABLE SelectStmt is two high (its ResTarget over the star).
+    /// Rows are siblings: their heights do not add up.
+    #[test]
+    fn values_and_table_are_bounded_by_max_depth() {
+        assert_eq!(limit("VALUES ((1))", 1), Some(8));
+        assert_eq!(limit("VALUES ((1))", 2), None);
+        assert_eq!(limit("VALUES (1), ((1)), (2)", 1), Some(13));
+        assert_eq!(limit("VALUES (1), ((1)), (2)", 2), None);
+        assert_eq!(limit("SELECT (VALUES (1))", 2), Some(7));
+        assert_eq!(limit("SELECT (VALUES (1))", 3), None);
+        assert_eq!(limit("SELECT (VALUES (1 + 1))", 3), Some(7));
+        assert_eq!(limit("SELECT (VALUES (1 + 1))", 4), None);
+        assert_eq!(limit("SELECT (TABLE t)", 2), Some(7));
+        assert_eq!(limit("SELECT (TABLE t)", 3), None);
+        assert_eq!(limit("SELECT * FROM (VALUES (1)) s", 2), Some(14));
+        assert_eq!(limit("SELECT * FROM (VALUES (1)) s", 3), None);
     }
 
     /// The trees that the mutants named in M3a-1's check change: DISTINCT
@@ -1972,8 +2408,11 @@ mod tests {
     ///   GROUP BY of a subquery;
     /// - `distinct_on`: a subquery in the DISTINCT ON of a subquery;
     /// - `sets`: `GROUPING SETS (GROUPING SETS (a))`, read with no
-    ///   recursion: only the drop recurses.
-    const SHAPES: [&str; 7] = [
+    ///   recursion: only the drop recurses;
+    /// - `values` (M3a-5): `VALUES ((VALUES ((VALUES (1)))))`, a scalar
+    ///   subquery in a VALUES item: two nesting levels a level (the
+    ///   subquery's `(` and the row's).
+    const SHAPES: [&str; 8] = [
         "paren",
         "scalar",
         "where",
@@ -1981,6 +2420,7 @@ mod tests {
         "group",
         "distinct_on",
         "sets",
+        "values",
     ];
 
     /// `levels` nesting levels of `shape` ([`SHAPES`]).
@@ -1996,6 +2436,10 @@ mod tests {
             "group" => format!("SELECT {}", nest("(SELECT a GROUP BY ", "1", ")")),
             "distinct_on" => format!("SELECT {}", nest("(SELECT DISTINCT ON (", "1", ") a)")),
             "sets" => format!("SELECT a GROUP BY {}", nest("GROUPING SETS (", "a", ")")),
+            "values" => format!("VALUES ({})", nest("(VALUES (", "1", "))")),
+            // Not a nesting: `levels` rows of one VALUES list, read
+            // iteratively ([`a_long_values_list_is_flat`]).
+            "rows" => format!("VALUES (1){}", ", (1)".repeat(levels.saturating_sub(1))),
             other => panic!("shape {other:?}"),
         }
     }
@@ -2083,6 +2527,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// M3a-5: 10^5 rows of one VALUES list parse and drop on a 256 KiB
+    /// debug thread at the default bound: rows are read in a loop and
+    /// kept in one `Vec`, so neither the parse nor the drop recurses per
+    /// row.
+    #[test]
+    fn a_long_values_list_is_flat() {
+        let max = ParserOptions::default().max_depth;
+        let outcome =
+            outcome_in_child("rows", 100_000, max).expect("the child overflowed its stack");
+        assert_eq!(outcome, "Ok");
     }
 
     /// The deepest nesting of each shape that parses and drops on a

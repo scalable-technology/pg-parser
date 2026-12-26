@@ -3603,8 +3603,8 @@ mod tests {
             ("SELECT a NOT IN ((SELECT b FROM t JOIN u ON true))", 34),
             ("SELECT NOT a NOT IN (SELECT b FROM t JOIN u ON true)", 37),
             ("SELECT a AND b NOT IN (SELECT c FROM t JOIN u ON true)", 39),
-            ("SELECT a AND b IN (VALUES (c))", 19),
-            ("SELECT NOT a IN (TABLE b)", 17),
+            ("SELECT a AND b IN (VALUES (c) UNION SELECT 1)", 30),
+            ("SELECT NOT a IN (TABLE b UNION TABLE c)", 25),
             ("SELECT a and window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
@@ -5973,20 +5973,22 @@ mod tests {
     /// `in_expr: select_with_parens` and `a_expr subquery_Op sub_type
     /// select_with_parens` make a `SubLink` (M2e-8: the trees are in
     /// parser/sublink.rs's tests). A subquery that needs more than the seed
-    /// SELECT is M3: Unsupported at its first token not built (`VALUES`,
-    /// `WITH`, `TABLE`, a set operation, `FROM`), never Ok and never another
-    /// tree, whatever the nesting (the oracle makes `a IN ((values (1)))`
-    /// and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
+    /// SELECT is M3: Unsupported at its first token not built (`WITH`, a
+    /// set operation, ORDER BY, LIMIT, locking; M3a-5 built `VALUES` and
+    /// `TABLE`, so those rows put a later clause after them), never Ok and
+    /// never another tree, whatever the nesting (the oracle makes
+    /// `a IN ((values (1)) UNION SELECT 1)` and
+    /// `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
     #[test]
     fn subqueries_after_in_and_any_beyond_the_seed_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 26),
-            ("SELECT a IN (VALUES (1))", 13),
-            ("SELECT a IN (values (1), 2)", 13),
-            ("SELECT a IN ((values (1)))", 14),
+            ("SELECT a OPERATOR(=) ALL (VALUES (1) ORDER BY 1)", 37),
+            ("SELECT a IN (VALUES (1) LIMIT 1)", 24),
+            ("SELECT a IN (values (1), (2) UNION SELECT 1)", 29),
+            ("SELECT a IN ((values (1)) UNION SELECT 1)", 26),
             ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 13),
             ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (TABLE t)", 13),
+            ("SELECT a IN (TABLE t FOR UPDATE)", 21),
             ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
             ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
             ("SELECT a IN (SELECT 1 FROM t JOIN u ON true)", 29),
@@ -6526,10 +6528,10 @@ mod tests {
         for (sql, offset) in [
             ("SELECT a < b in (SELECT c FROM t JOIN u ON true)", 33),
             ("SELECT a < b not in (SELECT c FROM t JOIN u ON true)", 37),
-            ("SELECT a < b in (VALUES (c))", 17),
+            ("SELECT a < b in (VALUES (c) EXCEPT SELECT 1)", 28),
             ("SELECT a < b operator", 13),
             ("SELECT a = ANY (SELECT b FROM t JOIN u ON true)", 32),
-            ("SELECT a || some (TABLE b)", 18),
+            ("SELECT a || some (TABLE b INTERSECT TABLE c)", 26),
             ("SELECT a < b not in ((SELECT c FROM t JOIN u ON true))", 38),
             ("SELECT - 1 in (SELECT b FROM t JOIN u ON true)", 31),
             // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
