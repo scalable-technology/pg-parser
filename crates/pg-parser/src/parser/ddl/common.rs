@@ -1,0 +1,1048 @@
+//! Helpers every statement family shares (M4a-0): token tests, the
+//! `CREATE` head, names, `RangeVar`, `RoleSpec`, constants, `DefElem`
+//! lists, the whole `Typename`, and the end of an expression in DDL.
+//!
+//! Each helper cites its rule in the vendored `third_party/postgresql/gram.y`
+//! (REL_17_4) and was checked with `pg-parser-oracle dump-ast`. A helper
+//! reads from the cursor and leaves the cursor past what it read. A token
+//! it cannot take is a syntax error at that token only where every rule
+//! that uses the helper rejects it there; the callers decide what may
+//! follow.
+
+// The M4a family slices call these; until then only the tests do.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use super::super::expr::{class, ends_expression, Class};
+use super::super::indirection::is_star;
+use super::super::names::{is_col_id, is_col_label, is_non_reserved_word, is_type_function_name};
+use super::super::operators::binary_operator;
+use super::super::{continues_expression, internal, is_keyword, offset_i32, sconst_value, Parser};
+use crate::error::{Error, Result};
+use crate::lexer::{Token, TokenKind};
+use crate::protobuf::{
+    node, DefElem, DefElemAction, DropBehavior, Float, Integer, List, Node, RangeVar, RoleSpec,
+    RoleSpecType, String as PgString, Token as PgToken, TypeName,
+};
+use crate::values::numbers::{self, ConstValue};
+
+/// A `String` node (`makeString`).
+pub(in crate::parser) fn string_node(sval: String) -> Node {
+    Node {
+        node: Some(node::Node::String(PgString { sval })),
+    }
+}
+
+/// A `List` node over `items` (a list inside a list, as `any_name_list`
+/// holds each `any_name`).
+pub(in crate::parser) fn list_node(items: Vec<Node>) -> Node {
+    Node {
+        node: Some(node::Node::List(List { items })),
+    }
+}
+
+/// A `RangeVar` node.
+pub(in crate::parser) fn range_var_node(range_var: RangeVar) -> Node {
+    Node {
+        node: Some(node::Node::RangeVar(range_var)),
+    }
+}
+
+/// A `RoleSpec` node.
+pub(in crate::parser) fn role_spec_node(role: RoleSpec) -> Node {
+    Node {
+        node: Some(node::Node::RoleSpec(role)),
+    }
+}
+
+/// A `DefElem` node.
+pub(in crate::parser) fn def_elem_node(def: DefElem) -> Node {
+    Node {
+        node: Some(node::Node::DefElem(Box::new(def))),
+    }
+}
+
+/// A `TypeName` node.
+pub(in crate::parser) fn type_name_node(type_name: TypeName) -> Node {
+    Node {
+        node: Some(node::Node::TypeName(type_name)),
+    }
+}
+
+/// `makeDefElem(name, arg, location)`: no namespace, `DEFELEM_UNSPEC`.
+pub(in crate::parser) fn make_def_elem(name: String, arg: Option<Node>, location: i32) -> DefElem {
+    make_def_elem_extended(
+        String::new(),
+        name,
+        arg,
+        DefElemAction::DefelemUnspec,
+        location,
+    )
+}
+
+/// `makeDefElemExtended(namespace, name, arg, action, location)`.
+pub(in crate::parser) fn make_def_elem_extended(
+    namespace: String,
+    name: String,
+    arg: Option<Node>,
+    action: DefElemAction,
+    location: i32,
+) -> DefElem {
+    DefElem {
+        defnamespace: namespace,
+        defname: name,
+        arg: arg.map(Box::new),
+        defaction: action.into(),
+        location,
+    }
+}
+
+/// The keyword id of `token`, if it is a keyword.
+pub(in crate::parser) fn keyword_id(token: Option<&Token>) -> Option<PgToken> {
+    match token?.kind {
+        TokenKind::Keyword { token, .. } => Some(token),
+        _ => None,
+    }
+}
+
+/// Whether `token` is the operator token whose text is `text` (`=`, `*`,
+/// `%`, `+`, `-`). scan.l returns a lone `+ - * / % ^ < > =` as itself.
+pub(in crate::parser) fn is_op(sql: &str, token: Option<&Token>, text: &str) -> bool {
+    token.is_some_and(|t| t.kind == TokenKind::Operator && t.text(sql) == text)
+}
+
+/// Whether `token` is a `reserved_keyword` (gram.y), so neither a ColId
+/// nor a NonReservedWord. An `_LA` token is in no keyword list, so it is no
+/// reserved keyword either.
+pub(in crate::parser) fn is_reserved_keyword(token: &Token) -> bool {
+    matches!(token.kind, TokenKind::Keyword { .. })
+        && is_col_label(&token.kind)
+        && !is_non_reserved_word(&token.kind)
+}
+
+/// Whether `token` can start a `func_type` (gram.y 8488), so a
+/// `Typename`: `SETOF`, a `type_function_name` (IDENT, an unreserved or
+/// type_func_name keyword: `GenericType`), or one of the col_name
+/// keywords that start a `SimpleTypename` (`Numeric`, `Bit`, `Character`,
+/// `ConstDatetime`, `ConstInterval`, `JsonType`; parser/typename.rs).
+pub(in crate::parser) fn starts_func_type(token: &Token) -> bool {
+    if is_type_function_name(&token.kind) {
+        return true;
+    }
+    matches!(
+        keyword_id(Some(token)),
+        Some(
+            PgToken::Setof
+                | PgToken::IntP
+                | PgToken::Integer
+                | PgToken::Smallint
+                | PgToken::Bigint
+                | PgToken::Real
+                | PgToken::FloatP
+                | PgToken::DecimalP
+                | PgToken::Dec
+                | PgToken::Numeric
+                | PgToken::BooleanP
+                | PgToken::Bit
+                | PgToken::Character
+                | PgToken::CharP
+                | PgToken::Varchar
+                | PgToken::National
+                | PgToken::Nchar
+                | PgToken::Time
+                | PgToken::Timestamp
+                | PgToken::Interval
+                | PgToken::Json
+        )
+    )
+}
+
+/// What `CREATE [OR REPLACE] [OptTemp]` held, and the object keyword
+/// after it ([`Parser::create_head`], [`Parser::read_create_head`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::parser) struct CreateHead {
+    /// `opt_or_replace`: `OR REPLACE` (gram.y 8318).
+    pub(in crate::parser) or_replace: bool,
+    /// `OptTemp` (gram.y 3705): `Some("t")` for `TEMPORARY`, `TEMP`,
+    /// `LOCAL TEMP[ORARY]` and `GLOBAL TEMP[ORARY]` (PostgreSQL warns on
+    /// `GLOBAL`, which is no error), `Some("u")` for `UNLOGGED`, `None`
+    /// if absent (the caller's default is `"p"`, `RELPERSISTENCE_PERMANENT`).
+    pub(in crate::parser) persistence: Option<&'static str>,
+    /// The keyword after the head (`TABLE`, `FUNCTION`, ...), if a keyword.
+    pub(in crate::parser) object: Option<PgToken>,
+    /// The keyword after that one, if a keyword (`FOREIGN TABLE`,
+    /// `CONSTRAINT TRIGGER`, `UNIQUE INDEX`, ...).
+    pub(in crate::parser) next: Option<PgToken>,
+    /// How many tokens the head is, `CREATE` included.
+    len: usize,
+}
+
+impl<'a> Parser<'a> {
+    /// The token `n` tokens past the cursor (`0` is the cursor).
+    pub(in crate::parser) fn peek_nth(&self, n: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + n)
+    }
+
+    /// Whether the cursor is the keyword `id` (by token id, never by text).
+    pub(in crate::parser) fn at_keyword(&self, id: PgToken) -> bool {
+        self.peek().is_some_and(|t| is_keyword(t, id))
+    }
+
+    /// Move past the keyword `id` if it is at the cursor; whether it was.
+    pub(in crate::parser) fn eat_keyword(&mut self, id: PgToken) -> bool {
+        let at = self.at_keyword(id);
+        if at {
+            self.bump();
+        }
+        at
+    }
+
+    /// The keyword `id` at the cursor, and move past it; else a syntax
+    /// error at the cursor. Its byte offset as a tree location.
+    pub(in crate::parser) fn expect_kw(&mut self, id: PgToken) -> Result<i32> {
+        match self.peek() {
+            Some(t) if is_keyword(t, id) => {
+                self.bump();
+                offset_i32(t.span.start)
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// A token of kind `kind` (`(`, `)`, `,`, ...) at the cursor, and move
+    /// past it; else a syntax error at the cursor.
+    pub(in crate::parser) fn expect_token(&mut self, kind: TokenKind) -> Result<&'a Token> {
+        match self.peek() {
+            Some(t) if t.kind == kind => {
+                self.bump();
+                Ok(t)
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// Whether the cursor is the end of the statement: `;` or the end of
+    /// input.
+    pub(in crate::parser) fn at_stmt_end(&self) -> bool {
+        self.peek().is_none_or(|t| t.kind == TokenKind::Semicolon)
+    }
+
+    /// The end of a statement that is built whole: `;` or the end of input
+    /// at the cursor, else a syntax error at the token there (nothing can
+    /// follow a complete statement). A family whose statement is only
+    /// partly built must not call this for the unbuilt rest: there the
+    /// next token may be valid PostgreSQL, so it is Unsupported.
+    pub(in crate::parser) fn finish_stmt(&self) -> Result<()> {
+        match self.peek() {
+            None => Ok(()),
+            Some(t) if t.kind == TokenKind::Semicolon => Ok(()),
+            Some(t) => Err(self.syntax(Some(t))),
+        }
+    }
+
+    // ---- CREATE head -------------------------------------------------
+
+    /// `CREATE [OR REPLACE] [OptTemp]` at the cursor (which is `CREATE`),
+    /// peeked only (the router's lookahead). `OR` with no `REPLACE` after
+    /// it and `LOCAL`/`GLOBAL` with no `TEMP[ORARY]` after them end the
+    /// head, so the object keyword is theirs and the family rejects it.
+    pub(in crate::parser) fn create_head(&self) -> CreateHead {
+        let mut head = CreateHead {
+            len: 1,
+            ..CreateHead::default()
+        };
+        let at = |n: usize| keyword_id(self.peek_nth(n));
+        if at(1) == Some(PgToken::Or) && at(2) == Some(PgToken::Replace) {
+            head.or_replace = true;
+            head.len = 3;
+        }
+        let temp = |id: Option<PgToken>| matches!(id, Some(PgToken::Temp | PgToken::Temporary));
+        match at(head.len) {
+            id if temp(id) => {
+                head.persistence = Some("t");
+                head.len += 1;
+            }
+            Some(PgToken::Local | PgToken::Global) if temp(at(head.len + 1)) => {
+                head.persistence = Some("t");
+                head.len += 2;
+            }
+            Some(PgToken::Unlogged) => {
+                head.persistence = Some("u");
+                head.len += 1;
+            }
+            _ => {}
+        }
+        head.object = at(head.len);
+        head.next = at(head.len + 1);
+        head
+    }
+
+    /// [`Parser::create_head`], and move past the head: the cursor is then
+    /// at the object keyword. Each family checks that its object takes
+    /// what the head holds (`CREATE OR REPLACE TABLE` and `CREATE TEMP
+    /// FUNCTION` are the oracle's syntax errors at the object keyword).
+    pub(in crate::parser) fn read_create_head(&mut self) -> CreateHead {
+        let head = self.create_head();
+        self.pos += head.len;
+        head
+    }
+
+    // ---- names -------------------------------------------------------
+
+    /// `ColId` (gram.y 17468) at the cursor, its value, past it; else a
+    /// syntax error there.
+    pub(in crate::parser) fn parse_col_id(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(t) if is_col_id(&t.kind) => self.take_name(t),
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `ColLabel` (gram.y 17491): any name or keyword (not an `_LA` token).
+    pub(in crate::parser) fn parse_col_label(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(t) if is_col_label(&t.kind) => self.take_name(t),
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `NonReservedWord` (gram.y 17482): IDENT or any non-reserved keyword.
+    pub(in crate::parser) fn parse_non_reserved_word(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(t) if is_non_reserved_word(&t.kind) => self.take_name(t),
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `NonReservedWord_or_Sconst` (gram.y 1885), its value.
+    pub(in crate::parser) fn parse_non_reserved_word_or_sconst(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(t) if class(t) == Class::String => Ok(self.parse_sconst()?.0),
+            _ => self.parse_non_reserved_word(),
+        }
+    }
+
+    /// `name_list: name | name_list ',' name` (gram.y 17157), `name:
+    /// ColId`: `String` nodes.
+    pub(in crate::parser) fn parse_name_list(&mut self) -> Result<Vec<Node>> {
+        let mut names = vec![string_node(self.parse_col_id()?)];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            names.push(string_node(self.parse_col_id()?));
+        }
+        Ok(names)
+    }
+
+    /// `any_name: ColId | ColId attrs` (gram.y 7003): `String` nodes. A
+    /// token that is no ColId is a syntax error at it; for the rest see
+    /// [`Parser::parse_any_name`]. No length check: `DROP TABLE a.b.c.d`
+    /// is the oracle's `DropStmt` with four names.
+    pub(in crate::parser) fn parse_any_name_nodes(&mut self) -> Result<Vec<Node>> {
+        match self.peek() {
+            Some(t) if is_col_id(&t.kind) => {}
+            t => return Err(self.syntax(t)),
+        }
+        Ok(self
+            .parse_any_name()?
+            .into_iter()
+            .map(string_node)
+            .collect())
+    }
+
+    /// `any_name_list` (gram.y 6998): one `List` node per `any_name`.
+    pub(in crate::parser) fn parse_any_name_list(&mut self) -> Result<Vec<Node>> {
+        let mut names = vec![list_node(self.parse_any_name_nodes()?)];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            names.push(list_node(self.parse_any_name_nodes()?));
+        }
+        Ok(names)
+    }
+
+    // ---- RangeVar ----------------------------------------------------
+
+    /// `qualified_name: ColId | ColId indirection` (gram.y 17146), as
+    /// `makeRangeVar` / `makeRangeVarFromQualifiedName` (gram.y 19198)
+    /// build it: `relname`, then `schemaname`, then `catalogname` from the
+    /// last name back, `inh` true, `relpersistence` `"p"`, no alias, the
+    /// location of the first name.
+    ///
+    /// Each `.` is followed by an `attr_name` (`ColLabel`: any keyword, so
+    /// `a.select` is valid); anything else after it is a syntax error at
+    /// it. `indirection` also takes `.*` and `[...]`, which
+    /// `check_qualified_name` rejects (the oracle: `TRUNCATE a.*`,
+    /// `TRUNCATE a[1]`), so `*` after a `.` and a `[` after the name are
+    /// syntax errors at that token. More than three names is the action's
+    /// error at the first name (`TRUNCATE a.b.c.d`: "improper qualified
+    /// name (too many dotted names): a.b.c.d").
+    pub(in crate::parser) fn parse_qualified_name(&mut self) -> Result<RangeVar> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        if !is_col_id(&first.kind) {
+            return Err(self.syntax(Some(first)));
+        }
+        let location = offset_i32(first.span.start)?;
+        let mut names = vec![self.take_name(first)?];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+            self.bump();
+            match self.peek() {
+                Some(attr) if is_col_label(&attr.kind) => names.push(self.take_name(attr)?),
+                attr => return Err(self.syntax(attr)),
+            }
+        }
+        if let Some(t) = self.peek().filter(|t| t.kind == TokenKind::LBracket) {
+            return Err(self.syntax(Some(t)));
+        }
+        let mut range_var = RangeVar {
+            inh: true,
+            relpersistence: "p".into(),
+            location,
+            ..RangeVar::default()
+        };
+        let count = names.len();
+        let mut names = names.into_iter();
+        match count {
+            1 => range_var.relname = names.next().unwrap_or_default(),
+            2 => {
+                range_var.schemaname = names.next().unwrap_or_default();
+                range_var.relname = names.next().unwrap_or_default();
+            }
+            3 => {
+                range_var.catalogname = names.next().unwrap_or_default();
+                range_var.schemaname = names.next().unwrap_or_default();
+                range_var.relname = names.next().unwrap_or_default();
+            }
+            _ => {
+                let all: Vec<String> = names.collect();
+                return Err(Error::Syntax {
+                    message: format!(
+                        "improper qualified name (too many dotted names): {}",
+                        all.join(".")
+                    ),
+                    offset: first.span.start,
+                });
+            }
+        }
+        Ok(range_var)
+    }
+
+    /// `qualified_name_list` (gram.y 17134): `RangeVar` nodes.
+    pub(in crate::parser) fn parse_qualified_name_list(&mut self) -> Result<Vec<Node>> {
+        let mut list = vec![range_var_node(self.parse_qualified_name()?)];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            list.push(range_var_node(self.parse_qualified_name()?));
+        }
+        Ok(list)
+    }
+
+    /// `relation_expr` (gram.y 13757): `qualified_name`, `qualified_name
+    /// '*'` (both `inh` true), `ONLY qualified_name` or `ONLY '('
+    /// qualified_name ')'` (`inh` false; the location is the name's, inside
+    /// the parentheses). The oracle (`TRUNCATE a, ONLY g, ONLY (h), i *`)
+    /// gives each this tree; it rejects `ONLY a *` and `ONLY (a) *` at the
+    /// `*`, which the caller sees next.
+    pub(in crate::parser) fn parse_relation_expr(&mut self) -> Result<RangeVar> {
+        if self.eat_keyword(PgToken::Only) {
+            let paren = self.peek().is_some_and(|t| t.kind == TokenKind::LParen);
+            if paren {
+                self.bump();
+            }
+            let mut range_var = self.parse_qualified_name()?;
+            if paren {
+                self.expect_token(TokenKind::RParen)?;
+            }
+            range_var.inh = false;
+            return Ok(range_var);
+        }
+        let range_var = self.parse_qualified_name()?;
+        if self.peek().is_some_and(|t| is_star(self.sql, t)) {
+            self.bump();
+        }
+        Ok(range_var)
+    }
+
+    /// `relation_expr_list` (gram.y 13796): `RangeVar` nodes.
+    pub(in crate::parser) fn parse_relation_expr_list(&mut self) -> Result<Vec<Node>> {
+        let mut list = vec![range_var_node(self.parse_relation_expr()?)];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            list.push(range_var_node(self.parse_relation_expr()?));
+        }
+        Ok(list)
+    }
+
+    // ---- RoleSpec ----------------------------------------------------
+
+    /// `RoleSpec` (gram.y 17339) at the cursor:
+    /// - `CURRENT_ROLE`, `CURRENT_USER`, `SESSION_USER` (reserved
+    ///   keywords): that `roletype`, no name;
+    /// - a `NonReservedWord` whose value (after downcasing or unquoting)
+    ///   is `public`: `ROLESPEC_PUBLIC`, no name; so `public`, `PUBLIC`
+    ///   and `"public"` are all PUBLIC, and `"PUBLIC"` is the role named
+    ///   `PUBLIC`;
+    /// - one whose value is `none`: the action's error, at it ("role name
+    ///   \"none\" is reserved"; `none`, `NONE` and `"none"`; `"NONE"` is a
+    ///   role);
+    /// - any other: `ROLESPEC_CSTRING` with that name (`int`, `trim`,
+    ///   `authorization`, `"current_user"`).
+    ///
+    /// The location is the token's. Anything else is a syntax error there
+    /// (the oracle: `GRANT a TO select`, `TO user`, `TO current_catalog`).
+    pub(in crate::parser) fn parse_role_spec(&mut self) -> Result<RoleSpec> {
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(token.span.start)?;
+        let special = match keyword_id(Some(token)) {
+            Some(PgToken::CurrentRole) => Some(RoleSpecType::RolespecCurrentRole),
+            Some(PgToken::CurrentUser) => Some(RoleSpecType::RolespecCurrentUser),
+            Some(PgToken::SessionUser) => Some(RoleSpecType::RolespecSessionUser),
+            _ => None,
+        };
+        if let Some(roletype) = special {
+            self.bump();
+            return Ok(RoleSpec {
+                roletype: roletype.into(),
+                rolename: String::new(),
+                location,
+            });
+        }
+        if !is_non_reserved_word(&token.kind) {
+            return Err(self.syntax(Some(token)));
+        }
+        let name = self.take_name(token)?;
+        match name.as_str() {
+            "public" => Ok(RoleSpec {
+                roletype: RoleSpecType::RolespecPublic.into(),
+                rolename: String::new(),
+                location,
+            }),
+            "none" => Err(Error::Syntax {
+                message: "role name \"none\" is reserved".into(),
+                offset: token.span.start,
+            }),
+            _ => Ok(RoleSpec {
+                roletype: RoleSpecType::RolespecCstring.into(),
+                rolename: name,
+                location,
+            }),
+        }
+    }
+
+    /// `role_list: RoleSpec | role_list ',' RoleSpec` (gram.y 17381):
+    /// `RoleSpec` nodes.
+    pub(in crate::parser) fn parse_role_list(&mut self) -> Result<Vec<Node>> {
+        let mut roles = vec![role_spec_node(self.parse_role_spec()?)];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            roles.push(role_spec_node(self.parse_role_spec()?));
+        }
+        Ok(roles)
+    }
+
+    /// `RoleId: RoleSpec` (gram.y 17296): the role's name. The action
+    /// rejects every `RoleSpec` that is not a plain name, at it: "role
+    /// name \"public\" is reserved", "CURRENT_USER cannot be used as a
+    /// role name here" (and `CURRENT_ROLE`, `SESSION_USER`); `none` is
+    /// RoleSpec's own error (the oracle: `CREATE ROLE public`,
+    /// `CREATE ROLE "public"`, `CREATE ROLE current_user`).
+    pub(in crate::parser) fn parse_role_id(&mut self) -> Result<String> {
+        let offset = self.peek().map_or(self.sql.len(), |t| t.span.start);
+        let role = self.parse_role_spec()?;
+        let reserved = |message: String| Error::Syntax { message, offset };
+        match role.roletype() {
+            RoleSpecType::RolespecCstring => Ok(role.rolename),
+            RoleSpecType::RolespecPublic => {
+                Err(reserved("role name \"public\" is reserved".into()))
+            }
+            RoleSpecType::RolespecSessionUser => Err(reserved(
+                "SESSION_USER cannot be used as a role name here".into(),
+            )),
+            RoleSpecType::RolespecCurrentUser => Err(reserved(
+                "CURRENT_USER cannot be used as a role name here".into(),
+            )),
+            RoleSpecType::RolespecCurrentRole => Err(reserved(
+                "CURRENT_ROLE cannot be used as a role name here".into(),
+            )),
+            RoleSpecType::Undefined => Err(internal(offset, "a RoleSpec with no type")),
+        }
+    }
+
+    // ---- small optional clauses ----------------------------------------
+
+    /// `opt_drop_behavior` (gram.y 1147): `CASCADE`, `RESTRICT`, or
+    /// nothing, which is `DROP_RESTRICT`.
+    pub(in crate::parser) fn parse_opt_drop_behavior(&mut self) -> DropBehavior {
+        if self.eat_keyword(PgToken::Cascade) {
+            DropBehavior::DropCascade
+        } else {
+            self.eat_keyword(PgToken::Restrict);
+            DropBehavior::DropRestrict
+        }
+    }
+
+    /// `opt_if_exists: IF_P EXISTS | EMPTY` (gram.y 9125). `IF` is an
+    /// unreserved keyword, so a name too (`DROP TABLE if`): only `IF`
+    /// with `EXISTS` right after it is the clause, else nothing is read.
+    pub(in crate::parser) fn parse_opt_if_exists(&mut self) -> bool {
+        let clause = self.at_keyword(PgToken::IfP)
+            && self
+                .peek_nth(1)
+                .is_some_and(|t| is_keyword(t, PgToken::Exists));
+        if clause {
+            self.pos += 2;
+        }
+        clause
+    }
+
+    /// `opt_if_not_exists: IF_P NOT EXISTS | EMPTY` (gram.y 6542). `IF`
+    /// then `NOT` is the clause (no rule lets `NOT` follow a name where
+    /// this clause may stand), so then `EXISTS` must follow: a syntax
+    /// error at the token after `NOT` otherwise. `IF` with anything else
+    /// after it is left for the caller (a name).
+    pub(in crate::parser) fn parse_opt_if_not_exists(&mut self) -> Result<bool> {
+        if !(self.at_keyword(PgToken::IfP)
+            && self
+                .peek_nth(1)
+                .is_some_and(|t| is_keyword(t, PgToken::Not)))
+        {
+            return Ok(false);
+        }
+        self.pos += 2;
+        self.expect_kw(PgToken::Exists)?;
+        Ok(true)
+    }
+
+    /// `opt_with: WITH | WITH_LA | EMPTY` (gram.y 1187); whether one was
+    /// read.
+    pub(in crate::parser) fn parse_opt_with(&mut self) -> bool {
+        self.eat_keyword(PgToken::With) || self.eat_keyword(PgToken::WithLa)
+    }
+
+    // ---- constants ---------------------------------------------------
+
+    /// `Iconst: ICONST` (gram.y 17289): an integer token whose value fits
+    /// `i32` (a larger one is an `FCONST`), and its location; else a
+    /// syntax error at the cursor.
+    pub(in crate::parser) fn parse_iconst_value(&mut self) -> Result<(i32, i32)> {
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::IntegerLiteral => {
+                match numbers::number(t.text(self.sql)) {
+                    ConstValue::Integer(value) => {
+                        self.bump();
+                        Ok((value, offset_i32(t.span.start)?))
+                    }
+                    _ => Err(self.syntax(Some(t))),
+                }
+            }
+            t => Err(self.syntax(t)),
+        }
+    }
+
+    /// `SignedIconst: Iconst | '+' Iconst | '-' Iconst` (gram.y 17292),
+    /// and the location of its first token. `-` of an `Iconst` cannot
+    /// overflow: an `Iconst` is at most `i32::MAX` (`-2147483648` is `-`
+    /// and an `FCONST`, so no `SignedIconst`).
+    pub(in crate::parser) fn parse_signed_iconst(&mut self) -> Result<(i32, i32)> {
+        let first = self.peek();
+        let sign = if is_op(self.sql, first, "-") {
+            -1
+        } else if is_op(self.sql, first, "+") {
+            1
+        } else {
+            return self.parse_iconst_value();
+        };
+        let location = match first {
+            Some(t) => offset_i32(t.span.start)?,
+            None => return Err(self.syntax(None)),
+        };
+        self.bump();
+        let (value, _) = self.parse_iconst_value()?;
+        Ok((sign * value, location))
+    }
+
+    /// `Sconst: SCONST` (gram.y 17290) at the cursor: `'...'`, `E'...'`,
+    /// a dollar-quoted string or `U&'...'`, its decoded value and
+    /// location; else a syntax error there.
+    pub(in crate::parser) fn parse_sconst(&mut self) -> Result<(String, i32)> {
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let value = match token.kind {
+            TokenKind::StringLiteral
+            | TokenKind::EscapeStringLiteral
+            | TokenKind::DollarQuotedString => sconst_value(self.sql, token)?,
+            TokenKind::UnicodeStringLiteral => self.unicode_value(token)?,
+            _ => return Err(self.syntax(Some(token))),
+        };
+        self.bump();
+        Ok((value, offset_i32(token.span.start)?))
+    }
+
+    /// Whether a `NumericOnly` starts at the cursor: a number, or `+` or
+    /// `-` and a number.
+    pub(in crate::parser) fn at_numeric_only(&self) -> bool {
+        let number = |t: Option<&Token>| t.is_some_and(|t| class(t) == Class::Number);
+        number(self.peek())
+            || ((is_op(self.sql, self.peek(), "+") || is_op(self.sql, self.peek(), "-"))
+                && number(self.peek_nth(1)))
+    }
+
+    /// `NumericOnly` (gram.y 4961): `FCONST`, `'+' FCONST`, `'-' FCONST`
+    /// (`doNegateFloat`: the text with `-` before it, gram.y 19008), or
+    /// `SignedIconst`; and the location of its first token (the sign's).
+    /// An integer token too large for `i32` is an `FCONST` (the oracle:
+    /// `SET a TO -2147483648` is the Float `-2147483648`, `-0x10` the
+    /// Integer -16, `+1.5` the Float `1.5`). A sign with no number after
+    /// it is a syntax error at the token after the sign (`SET a TO -x` at
+    /// `x`, `- -1` at the second `-`).
+    pub(in crate::parser) fn parse_numeric_only(&mut self) -> Result<(NumericValue, i32)> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(first.span.start)?;
+        let negative = if is_op(self.sql, Some(first), "-") {
+            self.bump();
+            true
+        } else {
+            if is_op(self.sql, Some(first), "+") {
+                self.bump();
+            }
+            false
+        };
+        let Some(number) = self.peek().filter(|t| class(t) == Class::Number) else {
+            return Err(self.syntax(self.peek()));
+        };
+        self.bump();
+        let value = match numbers::number(number.text(self.sql)) {
+            ConstValue::Integer(ival) if negative => NumericValue::Integer(-ival),
+            ConstValue::Integer(ival) => NumericValue::Integer(ival),
+            ConstValue::Float(fval) if negative => NumericValue::Float(format!("-{fval}")),
+            ConstValue::Float(fval) => NumericValue::Float(fval),
+            ConstValue::BitString(_) => {
+                return Err(internal(
+                    number.span.start,
+                    "a number token decoded as bits",
+                ))
+            }
+        };
+        Ok((value, location))
+    }
+
+    /// `NumericOnly_list` (gram.y 4974): `Integer` and `Float` nodes.
+    pub(in crate::parser) fn parse_numeric_only_list(&mut self) -> Result<Vec<Node>> {
+        let mut list = vec![self.parse_numeric_only()?.0.into_node()];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            list.push(self.parse_numeric_only()?.0.into_node());
+        }
+        Ok(list)
+    }
+
+    // ---- DefElem lists -------------------------------------------------
+
+    /// `reloptions: '(' reloption_list ')'` (gram.y 3026), with
+    /// `reloption_elem` (gram.y 3040): `ColLabel ['.' ColLabel] ['='
+    /// def_arg]`, a `DefElem` at its first name, the first name its
+    /// namespace when there are two (`toast.x = 'y'`). The oracle rejects
+    /// `()` and a third name (`a.b.c = 1`, at the second `.`).
+    pub(in crate::parser) fn parse_reloptions(&mut self) -> Result<Vec<Node>> {
+        self.expect_token(TokenKind::LParen)?;
+        let mut list = Vec::new();
+        loop {
+            let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
+            let mut name = self.parse_col_label()?;
+            let mut namespace = String::new();
+            if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+                self.bump();
+                namespace = std::mem::replace(&mut name, self.parse_col_label()?);
+            }
+            let arg = if is_op(self.sql, self.peek(), "=") {
+                self.bump();
+                Some(self.parse_def_arg()?)
+            } else {
+                None
+            };
+            list.push(def_elem_node(make_def_elem_extended(
+                namespace,
+                name,
+                arg,
+                DefElemAction::DefelemUnspec,
+                location,
+            )));
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    return Ok(list);
+                }
+                t => return Err(self.syntax(t)),
+            }
+        }
+    }
+
+    /// `opt_reloptions: WITH reloptions | EMPTY` (gram.y 3030): only
+    /// `WITH` right before `(` is the clause; anything else reads nothing
+    /// (the caller decides what a `WITH` without `(` is).
+    pub(in crate::parser) fn parse_opt_reloptions(&mut self) -> Result<Vec<Node>> {
+        let clause = self.at_keyword(PgToken::With)
+            && self
+                .peek_nth(1)
+                .is_some_and(|t| t.kind == TokenKind::LParen);
+        if !clause {
+            return Ok(Vec::new());
+        }
+        self.bump();
+        self.parse_reloptions()
+    }
+
+    /// `definition: '(' def_list ')'` (gram.y 6403), with `def_elem:
+    /// ColLabel '=' def_arg | ColLabel` (gram.y 6410): `DefElem` nodes at
+    /// their names.
+    pub(in crate::parser) fn parse_definition(&mut self) -> Result<Vec<Node>> {
+        self.expect_token(TokenKind::LParen)?;
+        let mut list = Vec::new();
+        loop {
+            let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
+            let name = self.parse_col_label()?;
+            let arg = if is_op(self.sql, self.peek(), "=") {
+                self.bump();
+                Some(self.parse_def_arg()?)
+            } else {
+                None
+            };
+            list.push(def_elem_node(make_def_elem(name, arg, location)));
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    return Ok(list);
+                }
+                t => return Err(self.syntax(t)),
+            }
+        }
+    }
+
+    /// `def_arg` (gram.y 6421), the value of a `DefElem`:
+    /// - `Sconst`: a `String` (`'x'`, `E'x'`, `$$x$$`, `U&'x'`);
+    /// - `NumericOnly`: an `Integer` or `Float` (`10`, `-1`, `+ 2`, `.5`);
+    /// - `qual_all_Op`: a `List` of `String`s, an operator token alone
+    ///   (`+`, `<>`, `~~`, `*`; `!=` is `<>`) or `OPERATOR(a.b.+)`. A
+    ///   `+` or `-` before a number is the number's sign;
+    /// - `NONE`: the `String` `none`; any other `reserved_keyword`: the
+    ///   `String` of its name (`select`, `null`, `true`, `in`);
+    /// - `func_type`: a `TypeName` ([`Parser::parse_func_type`]: `int`,
+    ///   `int[]`, `setof int`, `varchar(3)`, `a.b%type`, `off`).
+    ///
+    /// Anything else is a syntax error at it (the oracle: `$1`, `b'1'`,
+    /// `-x` at `x`).
+    pub(in crate::parser) fn parse_def_arg(&mut self) -> Result<Node> {
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        if class(token) == Class::String {
+            return Ok(string_node(self.parse_sconst()?.0));
+        }
+        if self.at_numeric_only() {
+            return Ok(self.parse_numeric_only()?.0.into_node());
+        }
+        if self.at_qual_op() {
+            let names = self.read_qual_op()?;
+            return Ok(list_node(names.into_iter().map(string_node).collect()));
+        }
+        if let Some((name, _)) = binary_operator(self.sql, token) {
+            self.bump();
+            return Ok(list_node(vec![string_node(name.to_owned())]));
+        }
+        if is_keyword(token, PgToken::None) || is_reserved_keyword(token) {
+            return Ok(string_node(self.take_name(token)?));
+        }
+        if starts_func_type(token) {
+            return Ok(type_name_node(self.parse_func_type()?));
+        }
+        Err(self.syntax(Some(token)))
+    }
+
+    // ---- types ---------------------------------------------------------
+
+    /// The whole `Typename` (gram.y 14043) at the cursor: `[SETOF]
+    /// SimpleTypename`, its `opt_type_modifiers` (an `expr_list` in `(`,
+    /// one nesting level), then `opt_array_bounds` or `ARRAY [n]`
+    /// (parser/typename.rs). What may follow it is the caller's.
+    ///
+    /// Not on any recursion: each type modifier is a [`Parser::parse_expr`]
+    /// from this frame, which bounds its own nesting.
+    pub(in crate::parser) fn parse_typename(&mut self) -> Result<TypeName> {
+        let (mut type_name, modifiers) = self.parse_type_name()?;
+        if let Some(open) = self
+            .peek()
+            .filter(|t| modifiers && t.kind == TokenKind::LParen)
+        {
+            self.enter(open)?;
+            self.bump();
+            loop {
+                let item = self.parse_expr()?;
+                type_name.typmods.push(*item);
+                match self.peek() {
+                    Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                    Some(t) if t.kind == TokenKind::RParen => {
+                        self.bump();
+                        break;
+                    }
+                    // An `expr_list`: no `ORDER BY` (the oracle:
+                    // `SELECT 1::t(a ORDER BY b)`).
+                    Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
+                    t => return Err(self.after_type_modifier(t, false)),
+                }
+            }
+            self.leave();
+        }
+        type_name.array_bounds = self.parse_array_bounds()?;
+        Ok(*type_name)
+    }
+
+    /// `func_type` (gram.y 8488): `Typename`, `type_function_name attrs
+    /// '%' TYPE_P`, or `SETOF type_function_name attrs '%' TYPE_P`. The
+    /// `%TYPE` forms are a `TypeName` of the names with `pct_type` (and
+    /// `setof`), at the first name (after `SETOF`). `attrs` is at least
+    /// one `.attr_name`: the oracle rejects `a%type` at the `%`, which the
+    /// caller sees after the `Typename` `a`.
+    pub(in crate::parser) fn parse_func_type(&mut self) -> Result<TypeName> {
+        let setof = usize::from(self.at_keyword(PgToken::Setof));
+        if let Some(end) = self.pct_type_end(setof) {
+            let Some(first) = self.peek_nth(setof) else {
+                return Err(self.syntax(None));
+            };
+            let location = offset_i32(first.span.start)?;
+            let mut names = Vec::new();
+            let mut at = self.pos + setof;
+            while at < end {
+                if let Some(t) = self.tokens.get(at) {
+                    names.push(string_node(self.name_value(t)?));
+                }
+                at += 2;
+            }
+            self.pos = end + 2;
+            return Ok(TypeName {
+                names,
+                setof: setof == 1,
+                pct_type: true,
+                typemod: -1,
+                location,
+                ..TypeName::default()
+            });
+        }
+        self.parse_typename()
+    }
+
+    /// The token index of the `%` of a `type_function_name attrs '%'
+    /// TYPE_P` that starts `skip` tokens past the cursor, if one does.
+    fn pct_type_end(&self, skip: usize) -> Option<usize> {
+        let start = self.pos + skip;
+        let first = self.tokens.get(start)?;
+        if !is_type_function_name(&first.kind) {
+            return None;
+        }
+        let mut at = start + 1;
+        while let (Some(dot), Some(attr)) = (self.tokens.get(at), self.tokens.get(at + 1)) {
+            if dot.kind != TokenKind::Dot || !is_col_label(&attr.kind) {
+                break;
+            }
+            at += 2;
+        }
+        let pct = at > start + 1
+            && is_op(self.sql, self.tokens.get(at), "%")
+            && self
+                .tokens
+                .get(at + 1)
+                .is_some_and(|t| is_keyword(t, PgToken::TypeP));
+        pct.then_some(at)
+    }
+
+    // ---- expressions in DDL -------------------------------------------
+
+    /// `'(' a_expr ')'` at the cursor (a `CHECK`, `USING`, `WITH CHECK` or
+    /// `WHEN` clause): the expression. A token after it that is not the
+    /// `)` is [`Parser::expr_follow_error`]'s.
+    pub(in crate::parser) fn parse_paren_a_expr(&mut self) -> Result<Node> {
+        self.expect_token(TokenKind::LParen)?;
+        let expr = self.parse_expr()?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                Ok(*expr)
+            }
+            t => Err(self.expr_follow_error(t)),
+        }
+    }
+
+    /// The error for `token`, which the caller cannot take right after an
+    /// `a_expr` that [`Parser::parse_expr`] returned in DDL:
+    /// - the end of input and `;`: a syntax error (the caller needed more);
+    /// - what [`ends_expression`] names (a number, a string, `$n`, `..`):
+    ///   the oracle rejects it after any expression;
+    /// - a `BARE_LABEL` keyword that could continue the expression (`AND`,
+    ///   `OR`, `IS`, `BETWEEN`, `IN`, `LIKE`, ...): `parse_expr` leaves one
+    ///   only where a `SELECT` target would take it as a label
+    ///   (module docs), and no DDL rule takes a label there, so a syntax
+    ///   error;
+    /// - anything else: Unsupported (it may go on with an expression not
+    ///   built yet).
+    ///
+    /// Only for an `a_expr`: after a `b_expr` (`parse_b_expr`) a keyword
+    /// such as `COLLATE` legitimately ends it (a column's `DEFAULT 'x'
+    /// COLLATE "C"`), so that caller decides itself.
+    pub(in crate::parser) fn expr_follow_error(&self, token: Option<&Token>) -> Error {
+        match token {
+            None => self.syntax(None),
+            Some(t)
+                if t.kind == TokenKind::Semicolon
+                    || ends_expression(t)
+                    || continues_expression(t) =>
+            {
+                self.syntax(Some(t))
+            }
+            Some(t) => self.unsupported(t, "token after an expression"),
+        }
+    }
+}
+
+/// A `NumericOnly` value ([`Parser::parse_numeric_only`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::parser) enum NumericValue {
+    /// `makeInteger`: an `Integer`.
+    Integer(i32),
+    /// `makeFloat`: a `Float` with the source text (and a `-`).
+    Float(String),
+}
+
+impl NumericValue {
+    /// The value as gram.y's `NumericOnly` makes it: an `Integer` or a
+    /// `Float` node.
+    pub(in crate::parser) fn into_node(self) -> Node {
+        Node {
+            node: Some(match self {
+                NumericValue::Integer(ival) => node::Node::Integer(Integer { ival }),
+                NumericValue::Float(fval) => node::Node::Float(Float { fval }),
+            }),
+        }
+    }
+
+    /// `makeAConst(NumericOnly, location)`: an `A_Const` with `ival` or
+    /// `fval` (gram.y's `var_value`).
+    pub(in crate::parser) fn into_a_const(self, location: i32) -> Node {
+        use crate::protobuf::{a_const, AConst};
+        let val = match self {
+            NumericValue::Integer(ival) => a_const::Val::Ival(Integer { ival }),
+            NumericValue::Float(fval) => a_const::Val::Fval(Float { fval }),
+        };
+        Node {
+            node: Some(node::Node::AConst(AConst {
+                isnull: false,
+                location,
+                val: Some(val),
+            })),
+        }
+    }
+}

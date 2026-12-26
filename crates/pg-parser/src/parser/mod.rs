@@ -63,7 +63,9 @@
 //!   name (lowercase). Which keywords a name takes is decided only by
 //!   the predicates of `parser/names.rs`, so an `_LA` token is never a name;
 //! - any number of statements separated by `;`, with PostgreSQL's exact
-//!   `stmt_location` / `stmt_len`.
+//!   `stmt_location` / `stmt_len`;
+//! - every other statement goes to the router of `parser/ddl/` (M4a), which
+//!   builds `DISCARD`, `RESET` and the generic `SET` so far.
 //!
 //! Token values come from the crate's `values` decoders, which mirror
 //! `scan.l`; the grammar reads the token stream that `base_yylex` makes
@@ -81,6 +83,7 @@
 //! [`Error::RecursionLimit`], never a stack overflow.
 
 mod array_row;
+mod ddl;
 mod expr;
 mod func;
 mod indirection;
@@ -487,13 +490,14 @@ impl<'a> Parser<'a> {
     }
 
     /// One statement starting at `token`. On success the cursor is at the `;`
-    /// that ends it, or at the end of input.
+    /// that ends it, or at the end of input. Every statement but `SELECT`
+    /// goes to the router of parser/ddl/mod.rs (M4a).
     fn parse_stmt(&mut self, token: &'a Token) -> Result<Node> {
         if is_keyword(token, PgToken::Select) {
             self.bump();
             return self.parse_select();
         }
-        Err(self.unsupported(token, "statement"))
+        self.parse_ddl_stmt(token)
     }
 
     /// `SELECT [target [, target]*]`, after the `SELECT` keyword, in a
