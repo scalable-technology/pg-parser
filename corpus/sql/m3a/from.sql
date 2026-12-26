@@ -51,3 +51,5 @@ SELECT json_array(SELECT a FROM t WHERE b RETURNING text);
 SELECT json_array(SELECT 1 and FROM t);
 SELECT * FROM t TABLESAMPLE system ((SELECT a FROM u WHERE b));
 SELECT * FROM t WHERE a IN (SELECT b FROM u WHERE c);
+-- The statements row from-only-parens moved here (M3a-4 took its place).
+SELECT * FROM ONLY (t) AS x (a, b), ONLY (s.t) AS abort (c, d);

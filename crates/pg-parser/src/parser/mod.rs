@@ -251,6 +251,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         json_query: None,
         last_operand: (usize::MAX, usize::MAX),
         last_cast: usize::MAX,
+        windowless: None,
     }
     .parse_stmtmulti()?;
     Ok(ParseResult {
@@ -396,6 +397,14 @@ struct Parser<'a> {
     /// The token index right after the `:: Typename` cast that ended last
     /// (parser/typename.rs, [`Parser::finish_cast`]; not a `CAST(...)`).
     last_cast: usize,
+    /// The token index a FROM function table's `func_expr_windowless`
+    /// starts at, while parser/from.rs reads it (M3a-4): the call or
+    /// SQL/JSON aggregate that starts there ends at its `)`, with no
+    /// typed-literal value, WITHIN GROUP, FILTER or OVER after it
+    /// (parser/typename.rs, parser/func.rs, parser/json.rs). There each of
+    /// those is an alias or a syntax error (the oracle: `FROM f() over (w)`
+    /// is the alias `over (w)`, `FROM f(1) 'x'` a syntax error at `'x'`).
+    windowless: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -1244,15 +1253,16 @@ mod tests {
             ("SELECT a ORDER BY a", after("ORDER", 9)),
             ("SELECT a LIMIT 1", after("LIMIT", 9)),
             ("SELECT 1 UNION SELECT 2", after("UNION", 9)),
-            // WINDOW (M3c-3) after a FROM list and function tables
-            // (M3a-4), in a statement and in a subquery.
+            // WINDOW (M3c-3) after a FROM list, and JSON_TABLE (M3c-5), in
+            // a statement and in a subquery (M3a-4 built the function
+            // table `SELECT (SELECT 1 FROM f())` that was here).
             (
                 "SELECT a FROM t WINDOW w AS ()",
                 unsupported("token after a target", "WINDOW", 16),
             ),
             (
-                "SELECT (SELECT 1 FROM f())",
-                unsupported("function in FROM", "f", 22),
+                "SELECT (SELECT 1 FROM json_table(j, '$' COLUMNS (a int)))",
+                unsupported("table function in FROM", "json_table", 22),
             ),
             (
                 "SELECT (SELECT 1 FROM xmltable('/' PASSING x COLUMNS a int))",

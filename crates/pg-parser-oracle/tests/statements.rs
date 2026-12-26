@@ -343,27 +343,7 @@ const EXPRESSION: &str = "expression";
 const CALL_CLAUSE: &str = "call clause";
 const SUBQUERY: &str = "subquery";
 const AFTER_CLAUSE_EXPR: &str = "token after a clause expression";
-const FUNC_FROM: &str = "function in FROM";
 const TABLE_FUNC: &str = "table function in FROM";
-
-/// The first tokens of the function tables of the rows and kinds (M3a-4).
-const FUNC_TOKENS: &[&str] = &[
-    "F",
-    "UNNEST",
-    "ROWS",
-    "CURRENT_CATALOG",
-    "CURRENT_DATE",
-    "CURRENT_ROLE",
-    "CURRENT_SCHEMA",
-    "CURRENT_TIME",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_USER",
-    "LOCALTIME",
-    "LOCALTIMESTAMP",
-    "SESSION_USER",
-    "SYSTEM_USER",
-    "USER",
-];
 
 const fn reason(
     family: Family,
@@ -486,21 +466,15 @@ const REASONS: &[Reason] = &[
     // builds, and the FROM items it does not build, in every family.
     reason(Alone, AFTER_TARGET, &["ORDER", "OFFSET", "FOR"], Slice("M3c-2"), "ORDER BY, LIMIT, OFFSET or locking after a FROM list: `SELECT a FROM r FOR UPDATE OF t NOWAIT`"),
     reason(Context, AFTER_TARGET, &["ORDER", "OFFSET", "FOR"], Slice("M3c-2"), "ORDER BY, LIMIT, OFFSET or locking after a FROM list in a context: `SELECT (SELECT a FROM t OFFSET b LIMIT c)`"),
-    reason(Alone, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table: `SELECT * FROM unnest(a, b) WITH ORDINALITY`"),
     reason(Alone, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE: `SELECT * FROM XMLTABLE (...) AS x`"),
     reason(Alone, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE: `SELECT * FROM JSON_TABLE (...) AS jt`"),
-    reason(Context, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table in a context"),
     reason(Context, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE in a context"),
     reason(Context, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE in a context"),
     reason(Context, "a set operation or clause after a subquery", &["UNION"], Slice("M3c-1"), "a set operation after a parenthesized FROM subquery: `SELECT * FROM ((SELECT 1) UNION SELECT 1) s`"),
     reason(Context, "token inside parentheses", &["UNION"], Slice("M3c-1"), "a set operation after a parenthesized SELECT in an expression"),
-    reason(Keyword, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table, then a keyword the oracle takes (an alias)"),
-    reason(Keyword, FUNC_FROM, FUNC_TOKENS, FailClosed, "a function table, then a keyword the oracle rejects"),
     reason(Keyword, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE, then a keyword the oracle takes"),
     reason(Keyword, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE, then a keyword the oracle takes"),
     reason(Keyword, TABLE_FUNC, &["XMLTABLE", "JSON_TABLE"], FailClosed, "XMLTABLE or JSON_TABLE, then a keyword the oracle rejects"),
-    reason(Operand, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table: `SELECT * FROM f() AS g`"),
-    reason(Operand, FUNC_FROM, FUNC_TOKENS, FailClosed, "a function table with a kind the oracle rejects"),
     reason(Operand, SUBQUERY, &["WITH"], Slice("M3b-1"), "a WITH subquery in FROM: `SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q) AS x`"),
     reason(Operand, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE: `SELECT * FROM XMLTABLE(...)`"),
     reason(Operand, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE: `SELECT * FROM JSON_TABLE(...)`"),
@@ -511,6 +485,7 @@ const REASONS: &[Reason] = &[
     reason(Operand, EXPRESSION, &["VARIADIC"], FailClosed, "VARIADIC at an expression start: `TABLESAMPLE bernoulli (f(VARIADIC k))`, `GROUPING SETS ((variadic))`"),
     reason(Operand, AFTER_CLAUSE_EXPR, &["("], FailClosed, "( after a keyword that is no function name, in a clause: `DISTINCT ON (between(k))`"),
     reason(Operand, "token inside parentheses", &["("], FailClosed, "( after a keyword that is no function name, in parentheses: `GROUPING SETS ((between(k)))`"),
+    reason(Operand, "token in type modifiers", &["("], FailClosed, "( after a keyword that is no function name, in a column definition's type modifier: `AS x (z numeric(between(k)))`"),
     reason(Operand, SUBQUERY, &["TABLE", "VALUES", "WITH"], FailClosed, "a subquery start with a kind the oracle rejects: `GROUPING SETS ((table))`, `((values()))`"),
     reason(Operand, AFTER_TARGET, SET_OP_AND_LATER_CLAUSES, FailClosed, "a clause M3c builds after an INTO name the oracle rejects: `SELECT a INTO UNLOGGED union GROUP BY ()`"),
 ];

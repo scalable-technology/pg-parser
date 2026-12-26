@@ -753,8 +753,10 @@ impl Parser<'_> {
         typmods_height: usize,
         literal: Literal,
     ) -> Result<()> {
+        // A FROM function table's call takes no value (parser/from.rs).
+        let windowless = literal.call.is_some() && self.windowless == Some(type_at);
         let value = match (self.peek(), literal.call) {
-            (Some(t), _) if is_literal_value(t) => t,
+            (Some(t), _) if is_literal_value(t) && !windowless => t,
             (_, Some(_)) => {
                 return self.finish_call(casts, type_at, type_name, typmods_height, literal)
             }
