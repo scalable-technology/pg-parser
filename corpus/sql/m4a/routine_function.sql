@@ -50,3 +50,6 @@ CREATE PROCEDURE p() RETURNS NULL ON NULL INPUT;
 CREATE PROCEDURE p();
 CREATE FUNCTION f();
 create or replace function public.f(p_id uuid) returns boolean language sql stable security definer set search_path = public as $$ select true $$;
+-- The special SET forms of a function option (utility.rs, M4a-1).
+CREATE FUNCTION f() SET TIME ZONE 'UTC';
+ALTER FUNCTION f() SET SCHEMA 'x';

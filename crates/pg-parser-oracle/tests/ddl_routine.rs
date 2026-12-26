@@ -112,8 +112,6 @@ fn unbuilt_routine_forms_are_unsupported() {
     for sql in [
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
         "CREATE PROCEDURE p() BEGIN ATOMIC END",
-        "CREATE FUNCTION f() SET TIME ZONE 'UTC'",
-        "ALTER FUNCTION f() SET SCHEMA 'x'",
         "CREATE AGGREGATE a(int) (sfunc = f, stype = int)",
         "CREATE OPERATOR + (procedure = f)",
         "CREATE CAST (int AS text) WITH INOUT",
