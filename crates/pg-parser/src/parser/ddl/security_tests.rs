@@ -33,10 +33,12 @@ fn deep_policy(depth: usize) -> String {
 
 /// Deeply nested policy expressions are `Ok` or `RecursionLimit` on a
 /// 256 KiB thread, never a stack overflow: the bound is enforced inside
-/// `USING (...)` and `WITH CHECK (...)` too.
+/// `USING (...)` and `WITH CHECK (...)` too. 5000 levels is twenty times
+/// the bound; a far larger input only adds lexing time, which slowed the
+/// suite's timing tests running beside it.
 #[test]
 fn deep_policy_expressions_are_bounded_on_a_small_stack() {
-    for depth in [1usize, 100, 200, 254, 255, 256, 257, 1_000, 100_000] {
+    for depth in [1usize, 100, 200, 254, 255, 256, 257, 1_000, 5_000] {
         let sql = deep_policy(depth);
         let result = on_small_stack(move || parse(&sql).map(|_| ()));
         assert!(
@@ -46,7 +48,7 @@ fn deep_policy_expressions_are_bounded_on_a_small_stack() {
     }
     let shallow = on_small_stack(|| parse(&deep_policy(10)).map(|_| ()));
     assert_eq!(shallow, Ok(()));
-    let deep = on_small_stack(|| parse(&deep_policy(100_000)).map(|_| ()));
+    let deep = on_small_stack(|| parse(&deep_policy(5_000)).map(|_| ()));
     assert!(
         matches!(deep, Err(Error::RecursionLimit { limit: 256, .. })),
         "{deep:?}"
