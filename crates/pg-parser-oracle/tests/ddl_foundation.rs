@@ -172,16 +172,9 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "DROP OWNED BY a",
         "CREATE USER MAPPING FOR a SERVER s",
         // schema_obj
-        "ALTER VIEW v RENAME TO w",
         "CREATE FOREIGN DATA WRAPPER w",
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
         // table
-        "CREATE TABLE t (a int)",
-        "CREATE TEMP TABLE t (a int)",
-        "CREATE GLOBAL TEMPORARY TABLE t (a int)",
-        "CREATE UNLOGGED TABLE t (a int)",
-        "CREATE FOREIGN TABLE t (a int) SERVER s",
-        "ALTER TABLE t ADD COLUMN a int",
         // routine
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS ''",
