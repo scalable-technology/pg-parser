@@ -16,7 +16,8 @@
 //! Shared helpers: `common.rs` (tokens, names, `RangeVar`, `RoleSpec`,
 //! constants, `DefElem` lists, the full `Typename`, expressions in DDL),
 //! `signature.rs` (function arguments, `ObjectWithArgs`), `set.rs` (the
-//! generic `SET` and `RESET` core).
+//! generic `SET` and `RESET` core), `seqopt.rs` (sequence options, for
+//! sequences and identity columns).
 //!
 //! **Routing** ([`Parser::parse_ddl_stmt`]): by the statement's first
 //! keyword, and for `CREATE`, `ALTER` and `DROP` by the object keyword.
@@ -53,6 +54,7 @@ mod common;
 mod routine;
 mod schema_obj;
 mod security;
+mod seqopt;
 mod set;
 mod signature;
 mod table;
