@@ -23,19 +23,19 @@ alone:delete-plain unsupported=2
 alone:total unsupported=24
 
 # Family context: the row in the 7 statement contexts = 7 cases per line.
-context:insert-values unsupported=7
-context:insert-select unsupported=7
-context:insert-default-values-returning unsupported=7
-context:insert-target-source unsupported=7
-context:on-conflict-do-update unsupported=7
-context:on-conflict-on-constraint unsupported=7
-context:on-conflict-index-where unsupported=7
-context:update-from-returning unsupported=6
-context:update-multi-current-of unsupported=6
-context:delete-using-returning unsupported=7
-context:delete-relation-returning unsupported=7
-context:delete-plain unsupported=7
-context:total unsupported=82
+context:insert-values unsupported=6
+context:insert-select unsupported=6
+context:insert-default-values-returning unsupported=6
+context:insert-target-source unsupported=6
+context:on-conflict-do-update unsupported=6
+context:on-conflict-on-constraint unsupported=6
+context:on-conflict-index-where unsupported=6
+context:update-from-returning unsupported=5
+context:update-multi-current-of unsupported=5
+context:delete-using-returning unsupported=6
+context:delete-relation-returning unsupported=6
+context:delete-plain unsupported=6
+context:total unsupported=70
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:insert-values unsupported=2176

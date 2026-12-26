@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn a_subquery_beyond_the_seed_is_unsupported() {
         for (sql, offset) in [
-            ("SELECT (SELECT 1 FROM t JOIN u ON true)", 24),
+            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
             ("SELECT (SELECT 1 OFFSET 1)", 17),
             ("SELECT (SELECT 1 UNION SELECT 2)", 17),
             ("SELECT (SELECT 1 ORDER BY 1)", 17),
@@ -993,7 +993,7 @@ mod tests {
             ("SELECT EXISTS ((SELECT 1) ORDER BY 1)", 26),
             ("SELECT ARRAY((SELECT 1) LIMIT 1)", 24),
             ("SELECT ((SELECT 1) UNION (SELECT 2))", 19),
-            ("SELECT UNIQUE (SELECT 1 FROM t JOIN u ON true)", 31),
+            ("SELECT UNIQUE (SELECT 1 FROM t WINDOW w AS ())", 31),
             ("SELECT (SELECT 1)(2)", 17),
         ] {
             let result = parse(sql);

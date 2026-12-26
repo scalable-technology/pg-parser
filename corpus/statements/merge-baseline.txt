@@ -18,14 +18,14 @@ alone:merge-only unsupported=2
 alone:total unsupported=14
 
 # Family context: the row in the 7 statement contexts = 7 cases per line.
-context:merge-returning unsupported=7
-context:merge-insert unsupported=7
-context:merge-conditions unsupported=7
-context:merge-subquery-source unsupported=7
-context:merge-overriding unsupported=7
+context:merge-returning unsupported=6
+context:merge-insert unsupported=6
+context:merge-conditions unsupported=6
+context:merge-subquery-source unsupported=6
+context:merge-overriding unsupported=6
 context:merge-with unsupported=7
-context:merge-only unsupported=7
-context:total unsupported=49
+context:merge-only unsupported=6
+context:total unsupported=43
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:merge-returning unsupported=4352

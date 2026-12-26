@@ -128,7 +128,8 @@ enum Part {
     Where,
     Group,
     Having,
-    /// A TABLESAMPLE or REPEATABLE expression of a FROM item.
+    /// A TABLESAMPLE or REPEATABLE expression, or a join's ON condition,
+    /// of a FROM item.
     Sample,
 }
 
@@ -442,7 +443,7 @@ impl<'a> Parser<'a> {
                 let Some(from) = s.from.as_mut() else {
                     return Err(internal(self.sql.len(), "a TABLESAMPLE with no FROM list"));
                 };
-                return self.place_sample(from, val, height);
+                return self.place_from_expr(from, val, height);
             }
         }
         s.after_expr = true;
@@ -1026,7 +1027,7 @@ impl<'a> Parser<'a> {
     /// at it (`SELECT a GROUP BY DISTINCT DISTINCT a`, `... DISTINCT ALL
     /// a`, `SELECT a WHERE from`, `SELECT a WHERE variadic b`,
     /// `DISTINCT ON (variadic) b`).
-    fn clause_expr_start_error(&self) -> Option<Error> {
+    pub(super) fn clause_expr_start_error(&self) -> Option<Error> {
         let token = self.peek()?;
         let other_start = matches!(
             token.kind,

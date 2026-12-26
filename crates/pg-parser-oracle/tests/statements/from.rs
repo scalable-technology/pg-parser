@@ -14,13 +14,24 @@ pub const ROWS: &[Statement] = &[
         &[Relation],
         ANYWHERE,
     ),
+    // M3a-3: a join binds tighter than the comma; CROSS and NATURAL
+    // reduce at once (left-deep); a qualified join's right side that a
+    // join keyword follows nests (`JOIN v JOIN w ON .. ON ..`).
     stmt(
         "from-list-joins",
         From,
-        "SELECT * FROM {}, t NATURAL FULL JOIN u CROSS JOIN {} WHERE {}",
-        &[Relation, Relation, Expr],
+        "SELECT * FROM {}, t NATURAL FULL JOIN u CROSS JOIN {} JOIN v JOIN w ON {} ON true WHERE {}",
+        &[Relation, Relation, Expr, Expr],
         ANYWHERE,
-    ),
+    )
+    .nested(nest(
+        "join-right",
+        "SELECT * FROM {}",
+        "t JOIN ",
+        "t",
+        " ON true",
+        1,
+    )),
     stmt(
         "from-alias-columns",
         From,
@@ -83,15 +94,15 @@ pub const ROWS: &[Statement] = &[
     stmt(
         "from-join-using",
         From,
-        "SELECT * FROM t LEFT OUTER JOIN u USING ({}) AS {}",
-        &[Name, Name],
+        "SELECT * FROM t LEFT OUTER JOIN u USING ({}) AS {} NATURAL RIGHT JOIN {} INNER JOIN v ON {}",
+        &[Name, Name, Relation, Expr],
         ANYWHERE,
     ),
     stmt(
         "from-join-parens",
         From,
-        "SELECT * FROM (t JOIN u ON {}) AS {}",
-        &[Expr, Name],
+        "SELECT * FROM (t JOIN u ON {}) AS {}, (({}) s FULL OUTER JOIN {} USING (c))",
+        &[Expr, Name, Stmt, Relation],
         ANYWHERE,
     )
     .nested(nest(
@@ -253,4 +264,49 @@ fn from_nesting_fits_a_small_stack() {
     let report = check_frame("stack_child", &frame, &shapes, &[]);
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
     println!("from nesting: {report:?}");
+}
+
+/// M3a-3's join shapes on a 256 KiB debug stack (Ty's requirement 4), in
+/// a FROM list, alone and in pairs, each in a child process: a
+/// parenthesized join, a left-deep join chain (no nesting level: only
+/// its height bounds it, so 10^5 joins are RecursionLimit), a
+/// right-nested join (`t JOIN t JOIN t ON true ON true`), a FROM
+/// subquery on a join's right side, a subquery in an ON condition, and a
+/// FROM subquery in two `(` as a parenthesized join's left side. Measured
+/// B/level are in parser/from.rs's `deepest_from_nesting_on_a_small_stack`.
+#[test]
+fn join_nesting_fits_a_small_stack() {
+    use crate::common::stack::{check_frame, Frame, Shape};
+    let shape = |name, open, close, levels| Shape {
+        name,
+        open,
+        close,
+        levels,
+        flat: false,
+    };
+    let shapes = [
+        shape("join-parens", "(", " JOIN u ON true)", 1),
+        shape("join-chain", "", " JOIN u ON true", 1),
+        shape("join-right", "t JOIN ", " ON true", 1),
+        shape("join-subquery", "t JOIN (SELECT * FROM ", ") s ON true", 1),
+        shape(
+            "join-on-subquery",
+            "t JOIN u ON EXISTS (SELECT * FROM ",
+            ")",
+            1,
+        ),
+        shape(
+            "join-paren-subquery",
+            "((SELECT * FROM ",
+            ") s JOIN u ON true)",
+            2,
+        ),
+    ];
+    let frame = Frame {
+        outer: "SELECT * FROM {}",
+        base: "t",
+    };
+    let report = check_frame("stack_child", &frame, &shapes, &[]);
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    println!("join nesting: {report:?}");
 }
