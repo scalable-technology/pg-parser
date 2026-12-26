@@ -1,13 +1,12 @@
 //! Types and domains: `CREATE TYPE` (gram.y `DefineStmt` 6271 to 6320:
 //! shell, base type `definition`, `AS ENUM`, `AS RANGE`, composite `AS
 //! (...)`), `ALTER TYPE` (`AlterEnumStmt` 6464, `RENAME ATTRIBUTE`, and
-//! `RENAME TO` / `OWNER TO` / `SET SCHEMA`), `CREATE DOMAIN` with no
-//! constraint (11509), and `ALTER DOMAIN ... RENAME TO | OWNER TO | SET
-//! SCHEMA`.
+//! `RENAME TO` / `OWNER TO` / `SET SCHEMA`), `CREATE DOMAIN` (11509) with
+//! its `COLLATE`, `NOT NULL`, `NULL`, `CHECK`, `DEFAULT` and constraint
+//! attributes, and `ALTER DOMAIN ... RENAME TO | OWNER TO | SET SCHEMA`.
 //!
-//! Not built (Unsupported): the column constraints of a domain
-//! (`ColQualList`: `NOT NULL`, `CHECK`, `DEFAULT`, `COLLATE`, ...; the
-//! table slice reads them for columns), `ALTER TYPE ... ADD|DROP|ALTER
+//! Not built (Unsupported): a domain's `UNIQUE`, `PRIMARY KEY`,
+//! `REFERENCES` and `GENERATED`, `ALTER TYPE ... ADD|DROP|ALTER
 //! ATTRIBUTE` and `SET (...)`, and the other `ALTER DOMAIN` forms.
 
 use super::super::super::names::is_col_id;
@@ -250,25 +249,145 @@ impl Parser<'_> {
     }
 
     /// `CreateDomainStmt: CREATE DOMAIN any_name opt_as Typename
-    /// ColQualList` (gram.y 11509), the cursor at `DOMAIN`: built with an
-    /// empty `ColQualList` only. A token after the `Typename` may start a
-    /// column constraint, which is not built here: Unsupported.
+    /// ColQualList` (gram.y 11509), the cursor at `DOMAIN`.
+    /// `SplitColQualList` (gram.y 19232) moves the one `COLLATE` into
+    /// `coll_clause` (a second is its error, "multiple COLLATE clauses not
+    /// allowed", at that `COLLATE`) and keeps every `Constraint` in order
+    /// ([`Parser::parse_domain_constraint`]).
     pub(in crate::parser) fn parse_create_domain(&mut self) -> Result<Node> {
         self.bump();
         let domainname = self.parse_any_name_nodes()?;
         self.eat_keyword(PgToken::As);
         let type_name = self.parse_typename()?;
-        if !self.at_stmt_end() {
-            return Err(self.unsupported_here("domain constraint"));
+        let mut coll_clause: Option<Box<CollateClause>> = None;
+        let mut constraints = Vec::new();
+        while let Some(token) = self.peek().filter(|t| t.kind != TokenKind::Semicolon) {
+            if keyword_id(Some(token)) == Some(PgToken::Collate) {
+                self.bump();
+                let collname = self.parse_any_name_nodes()?;
+                if coll_clause.is_some() {
+                    return Err(Error::Syntax {
+                        message: "multiple COLLATE clauses not allowed".into(),
+                        offset: token.span.start,
+                    });
+                }
+                coll_clause = Some(Box::new(CollateClause {
+                    arg: None,
+                    collname,
+                    location: offset_i32(token.span.start)?,
+                }));
+                continue;
+            }
+            constraints.push(self.parse_domain_constraint()?);
         }
         Ok(stmt_node(node::Node::CreateDomainStmt(Box::new(
             CreateDomainStmt {
                 domainname,
                 type_name: Some(type_name),
-                coll_clause: None,
-                constraints: Vec::new(),
+                coll_clause,
+                constraints,
             },
         ))))
+    }
+
+    /// One `ColConstraint` (gram.y 3859) that is no `COLLATE`, at the
+    /// cursor: `[CONSTRAINT name] ColConstraintElem` (the location the
+    /// `CONSTRAINT`'s, else the element's) or a `ConstraintAttr` (gram.y
+    /// 4044: `DEFERRABLE`, `NOT DEFERRABLE`, `INITIALLY DEFERRED |
+    /// IMMEDIATE`, never after `CONSTRAINT name`). Built elements: `NOT
+    /// NULL`, `NULL`, `CHECK '(' a_expr ')' [NO INHERIT]` (`initially_valid`)
+    /// and `DEFAULT b_expr`. `UNIQUE`, `PRIMARY KEY`, `REFERENCES` and
+    /// `GENERATED` are Unsupported. Any other token starts no constraint,
+    /// and nothing else can follow a domain's type: a syntax error there.
+    ///
+    /// After a `DEFAULT`'s `b_expr` only the end or another constraint may
+    /// follow; anything else is Unsupported (it may continue an expression
+    /// not built yet).
+    fn parse_domain_constraint(&mut self) -> Result<Node> {
+        use crate::protobuf::{ConstrType as C, Constraint};
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let location = offset_i32(first.span.start)?;
+        let mut conname = String::new();
+        if self.eat_keyword(PgToken::Constraint) {
+            conname = self.parse_col_id()?;
+        }
+        let named = keyword_id(Some(first)) == Some(PgToken::Constraint);
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let next = keyword_id(self.peek_nth(1));
+        let mut constraint = Constraint {
+            conname,
+            location,
+            ..Constraint::default()
+        };
+        let contype = match keyword_id(Some(token)) {
+            Some(PgToken::Not) if next == Some(PgToken::NullP) => {
+                self.pos += 2;
+                C::ConstrNotnull
+            }
+            Some(PgToken::Not) if next == Some(PgToken::Deferrable) && !named => {
+                self.pos += 2;
+                C::ConstrAttrNotDeferrable
+            }
+            Some(PgToken::Not) => return Err(self.syntax(self.peek_nth(1))),
+            Some(PgToken::NullP) => {
+                self.bump();
+                C::ConstrNull
+            }
+            Some(PgToken::Check) => {
+                self.bump();
+                constraint.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
+                if self.eat_keyword(PgToken::No) {
+                    self.expect_kw(PgToken::Inherit)?;
+                    constraint.is_no_inherit = true;
+                }
+                constraint.initially_valid = true;
+                C::ConstrCheck
+            }
+            Some(PgToken::Default) => {
+                self.bump();
+                // The shared `b_expr` reader (parser/operators.rs) rejects
+                // the end of input and `COLLATE` right after a whole
+                // `b_expr`, which gram.y takes here (`DEFAULT 1`, `DEFAULT
+                // 'x' COLLATE "C"`): its syntax error is not the oracle's
+                // verdict, so Unsupported.
+                constraint.raw_expr = Some(match self.parse_b_expr() {
+                    Err(Error::Syntax { .. }) => {
+                        return Err(self.unsupported(token, "DEFAULT expression"))
+                    }
+                    expr => expr?,
+                });
+                if !self.at_stmt_end() && !starts_col_constraint(keyword_id(self.peek())) {
+                    return Err(self.unsupported_here("token after a DEFAULT expression"));
+                }
+                C::ConstrDefault
+            }
+            Some(PgToken::Deferrable) if !named => {
+                self.bump();
+                C::ConstrAttrDeferrable
+            }
+            Some(PgToken::Initially) if !named => {
+                let kind = match next {
+                    Some(PgToken::Deferred) => C::ConstrAttrDeferred,
+                    Some(PgToken::Immediate) => C::ConstrAttrImmediate,
+                    _ => return Err(self.syntax(self.peek_nth(1))),
+                };
+                self.pos += 2;
+                kind
+            }
+            Some(PgToken::Unique | PgToken::Primary | PgToken::References | PgToken::Generated) => {
+                return Err(self.unsupported(token, "domain constraint"))
+            }
+            _ => return Err(self.syntax(Some(token))),
+        };
+        if !named {
+            constraint.location = offset_i32(token.span.start)?;
+        }
+        constraint.contype = contype.into();
+        Ok(stmt_node(node::Node::Constraint(Box::new(constraint))))
     }
 
     /// `ALTER DOMAIN any_name` (the cursor past `DOMAIN`) and `RENAME TO`,
@@ -283,4 +402,25 @@ impl Parser<'_> {
             ALL_FORMS,
         )
     }
+}
+
+/// Whether `id` starts a `ColConstraint` (gram.y 3859).
+fn starts_col_constraint(id: Option<PgToken>) -> bool {
+    matches!(
+        id,
+        Some(
+            PgToken::Constraint
+                | PgToken::Not
+                | PgToken::NullP
+                | PgToken::Unique
+                | PgToken::Primary
+                | PgToken::Check
+                | PgToken::Default
+                | PgToken::Generated
+                | PgToken::References
+                | PgToken::Collate
+                | PgToken::Deferrable
+                | PgToken::Initially
+        )
+    )
 }

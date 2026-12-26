@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 129, "schema_obj corpus statements");
+    assert_eq!(total, 134, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
@@ -102,7 +102,7 @@ fn schema_obj_negatives_are_syntax_errors_in_both() {
         })
         .collect();
     files.sort();
-    assert!(files.len() >= 45, "found {}", files.len());
+    assert!(files.len() >= 54, "found {}", files.len());
     for path in files {
         let sql = fs::read_to_string(&path).expect("read negative");
         assert_both_reject(&sql);
@@ -151,8 +151,12 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("ALTER SEQUENCE s OWNER TO r", 17),
         ("ALTER SEQUENCE s SET LOGGED", 17),
         ("ALTER SEQUENCE s NO FORCE ROW LEVEL SECURITY", 17),
-        ("CREATE DOMAIN d int NOT NULL", 20),
-        ("CREATE DOMAIN d AS int CHECK (VALUE > 0)", 23),
+        ("CREATE DOMAIN d int UNIQUE", 20),
+        // The shared b_expr reader rejects these ends (reported): Unsupported.
+        ("CREATE DOMAIN d int DEFAULT 1", 20),
+        ("CREATE DOMAIN d int DEFAULT 'x' COLLATE \"C\"", 20),
+        ("CREATE DOMAIN d AS int CONSTRAINT c PRIMARY KEY", 36),
+        ("CREATE DOMAIN d int NOT NULL REFERENCES t", 29),
         ("ALTER TYPE a ADD ATTRIBUTE x int", 13),
         ("ALTER TYPE a SET (receive = none)", 13),
         ("ALTER DOMAIN d SET NOT NULL", 15),

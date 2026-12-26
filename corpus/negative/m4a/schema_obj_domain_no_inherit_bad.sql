@@ -1,0 +1,1 @@
+CREATE DOMAIN d int CHECK (true) NO CYCLE
