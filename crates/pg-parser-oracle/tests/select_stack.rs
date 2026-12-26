@@ -2,7 +2,8 @@
 //! ([`common::stack::check_frame`]): grouping sets inside grouping sets,
 //! ROLLUP over calls and parentheses, and a subquery nested through each
 //! clause of its SELECT (WHERE, HAVING, GROUP BY, DISTINCT ON, ROLLUP,
-//! GROUPING SETS). Each mix is parsed and dropped in a child process at
+//! GROUPING SETS), and (M3a-5) a subquery in a VALUES item through each
+//! subquery form. Each mix is parsed and dropped in a child process at
 //! `max_depth`, one repeat past it, and 10^5 repeats.
 //!
 //! Measured (M3a-1, debug build, aarch64 macOS; parser/select.rs
@@ -90,6 +91,29 @@ fn subqueries_through_clauses_on_a_small_stack() {
             shape("distinct-on", "(SELECT DISTINCT ON (", ") a)", 2),
             shape("rollup-sub", "(SELECT a GROUP BY ROLLUP (", "))", 2),
             shape("sets-sub", "(SELECT a GROUP BY GROUPING SETS (", "))", 2),
+        ],
+    );
+}
+
+/// M3a-5: a subquery in a VALUES item, nested through each subquery
+/// form that takes a VALUES list: a scalar subquery, IN, EXISTS, ARRAY
+/// and a FROM item. Each opens the row's level and its subquery's (IN
+/// over a subquery opens two, parser/operators.rs; a FROM item's
+/// subquery one more, inside its scalar subquery).
+#[test]
+fn values_through_subqueries_on_a_small_stack() {
+    let frame = Frame {
+        outer: "VALUES ({})",
+        base: "1",
+    };
+    check(
+        &frame,
+        &[
+            shape("values", "(VALUES (", "))", 2),
+            shape("in-values", "1 IN (VALUES (", "))", 3),
+            shape("exists-values", "EXISTS (VALUES (", "))", 2),
+            shape("array-values", "ARRAY(VALUES (", "))", 2),
+            shape("from-values", "(SELECT * FROM (VALUES (", ")) s)", 3),
         ],
     );
 }

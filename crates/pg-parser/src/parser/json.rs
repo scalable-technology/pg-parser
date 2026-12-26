@@ -707,7 +707,6 @@ impl Parser<'_> {
                     // second one.
                     self.enter(open)?;
                     json.query_level = true;
-                    self.bump();
                     json.outer = (self.subquery, self.json_query);
                     self.subquery = Some(self.depth);
                     self.json_query = Some(self.depth);

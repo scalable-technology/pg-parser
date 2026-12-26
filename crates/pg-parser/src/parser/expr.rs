@@ -695,12 +695,18 @@ mod tests {
                 "SELECT ((select 1 from t window w as ()))",
                 unsupported("token after a target", "window", 25),
             ),
-            ("SELECT (table t)", unsupported("subquery", "table", 8)),
+            (
+                "SELECT (table t union select 1)",
+                unsupported("token after a target", "union", 16),
+            ),
             (
                 "SELECT (with a as (select 1) select 1)",
                 unsupported("subquery", "with", 8),
             ),
-            ("SELECT (values (1))", unsupported("subquery", "values", 8)),
+            (
+                "SELECT (values (1) union select 1)",
+                unsupported("token after a target", "union", 19),
+            ),
             // xml.rs: built (M2e-9); its rows are in parser/xml.rs's tests.
             // json.rs: M2e-10 built the constructors and aggregates, which
             // were here (their rows are in parser/json.rs's tests); OVER after

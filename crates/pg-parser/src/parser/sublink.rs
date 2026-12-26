@@ -10,11 +10,12 @@
 //! **The SELECT inside** is a `simple_select` without WINDOW
 //! ([`Parser::read_simple_select`], parser/select.rs, with
 //! [`Parser::subquery`] set, so its `)` ends it), its FROM list read by
-//! parser/from.rs (M3a-2). Everything else a subquery may hold is M3 and
-//! Unsupported, never Ok: `TABLE`, `WITH`, `VALUES` at its start, and a
-//! join, a function table, `WINDOW`, a set operation, `ORDER BY`, `LIMIT`,
-//! ... (parser/select.rs's after-clause rules, parser/from.rs's after-item
-//! rules).
+//! parser/from.rs (M3a-2), or (M3a-5) a `values_clause` or `TABLE
+//! relation_expr`, which the same reader takes at its first keyword.
+//! Everything else a subquery may hold is M3 and Unsupported, never Ok:
+//! `WITH` at its start, and a join, a function table, `WINDOW`, a set
+//! operation, `ORDER BY`, `LIMIT`, ... (parser/select.rs's after-clause
+//! rules, parser/from.rs's after-item rules).
 //!
 //! **Routes.** parser/expr.rs sends `(` before `SELECT`, `TABLE`, `WITH`
 //! or `VALUES (`, `EXISTS (`, `ARRAY (` and `UNIQUE` here
@@ -258,14 +259,16 @@ impl Parser<'_> {
 
     /// [`Parser::open_sublink`], with `?`: the keyword (`EXISTS`, `ARRAY`,
     /// or `UNIQUE` and its `NULLS [NOT] DISTINCT`), each `(` (a nesting
-    /// level), then `SELECT`. The oracle (each a syntax error at the token
-    /// named): a `select_with_parens` is one or more `(`, then a
-    /// `select_no_parens`, whose first token is `SELECT`, `VALUES (`,
-    /// `TABLE` or `WITH` (`EXISTS (1)`, `EXISTS ((1))`, `ARRAY()`,
-    /// `exists(1)`: `EXISTS` is a col_name keyword, no `func_name`;
-    /// `EXISTS (values)` at the `)`; `UNIQUE 'x'`, `UNIQUE NULLS (` and
-    /// `UNIQUE NULLS DISTINCT` at the end). `VALUES`, `TABLE` and `WITH`
-    /// are M3, Unsupported.
+    /// level), up to the `simple_select`'s first keyword, which
+    /// [`Parser::read_simple_select`] reads. The oracle (each a syntax
+    /// error at the token named): a `select_with_parens` is one or more
+    /// `(`, then a `select_no_parens`, whose first token is `SELECT`,
+    /// `VALUES (`, `TABLE` or `WITH` (`EXISTS (1)`, `EXISTS ((1))`,
+    /// `ARRAY()`, `exists(1)`: `EXISTS` is a col_name keyword, no
+    /// `func_name`; `EXISTS (values)` at the `)`; `UNIQUE 'x'`, `UNIQUE
+    /// NULLS (` and `UNIQUE NULLS DISTINCT` at the end). `WITH` (and
+    /// `WITH_LA`) is M3b-1, Unsupported; M3a-5 built `VALUES` and
+    /// `TABLE`.
     fn read_open(&mut self, sub: &mut Sub, kind: Option<Kind>) -> Result<()> {
         let Some(first) = self.peek() else {
             return Err(internal(self.sql.len(), "no subquery at the cursor"));
@@ -300,14 +303,13 @@ impl Parser<'_> {
         }
         let next = self.tokens.get(self.pos + 1);
         match token {
-            Some(t) if is_keyword(t, PgToken::Select) => {}
-            Some(t) if starts_select(token, next) => {
+            Some(t) if is_keyword(t, PgToken::With) || is_keyword(t, PgToken::WithLa) => {
                 return Err(self.unsupported(t, "subquery"));
             }
+            Some(_) if starts_select(token, next) => {}
             Some(t) if is_keyword(t, PgToken::Values) => return Err(self.syntax(next)),
             other => return Err(self.syntax(other)),
         }
-        self.bump();
         self.subquery = Some(self.depth);
         Ok(())
     }
@@ -985,10 +987,10 @@ mod tests {
             ("SELECT (SELECT 1 WINDOW w AS ())", 17),
             ("SELECT (SELECT DISTINCT 1 ORDER BY 1)", 26),
             ("SELECT (SELECT ALL 1 LIMIT 1)", 21),
-            ("SELECT (VALUES (1))", 8),
-            ("SELECT (TABLE t)", 8),
+            ("SELECT (VALUES (1) UNION VALUES (2))", 19),
+            ("SELECT (TABLE t ORDER BY 1)", 16),
             ("SELECT (WITH a AS (SELECT 1) SELECT 1)", 8),
-            ("SELECT EXISTS (TABLE t)", 15),
+            ("SELECT EXISTS (TABLE t LIMIT 1)", 23),
             ("SELECT EXISTS ((SELECT 1) UNION (SELECT 2))", 26),
             ("SELECT EXISTS ((SELECT 1) ORDER BY 1)", 26),
             ("SELECT ARRAY((SELECT 1) LIMIT 1)", 24),

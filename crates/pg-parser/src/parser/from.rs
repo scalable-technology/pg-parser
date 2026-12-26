@@ -998,7 +998,7 @@ impl Parser<'_> {
     /// (`FROM t.*`, `FROM t[1]` at the end), Unsupported; any other token
     /// after a `.` is a syntax error at it (`FROM r.` at the end,
     /// `FROM r.)` at the `)`).
-    fn qualified_name(&mut self, func: bool) -> Result<RangeVar> {
+    pub(super) fn qualified_name(&mut self, func: bool) -> Result<RangeVar> {
         let first = match self.peek() {
             Some(t) if is_col_id(&t.kind) => t,
             other => return Err(self.syntax(other)),
@@ -1711,7 +1711,7 @@ mod tests {
             ("SELECT (SELECT a FROM t WHERE b LIMIT 1)", "LIMIT"),
             ("SELECT * FROM t.*", "*"),
             ("SELECT * FROM t[1]", "["),
-            ("SELECT * FROM (VALUES (1)) v", "VALUES"),
+            ("SELECT * FROM (VALUES (1) UNION SELECT 1) v", "UNION"),
             ("SELECT * FROM (WITH q AS (SELECT 1) SELECT 1) v", "WITH"),
         ] {
             let offset = sql
