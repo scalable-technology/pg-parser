@@ -1,0 +1,1 @@
+CREATE TEXT SEARCH INDEX a (x = 1)

@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 145, "schema_obj corpus statements");
+    assert_eq!(total, 156, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
@@ -102,7 +102,7 @@ fn schema_obj_negatives_are_syntax_errors_in_both() {
         })
         .collect();
     files.sort();
-    assert!(files.len() >= 59, "found {}", files.len());
+    assert!(files.len() >= 67, "found {}", files.len());
     for path in files {
         let sql = fs::read_to_string(&path).expect("read negative");
         assert_both_reject(&sql);
@@ -165,7 +165,7 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("ALTER COLLATION c REFRESH VERSION", 18),
         ("ALTER SERVER s OPTIONS (a 'b')", 15),
         ("CREATE FOREIGN DATA WRAPPER w", 0),
-        ("CREATE COLLATION c (locale = 'x')", 0),
+        ("CREATE TABLESPACE t LOCATION 'x'", 0),
         ("IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t", 0),
         ("ALTER TYPE a ALTER ATTRIBUTE x TYPE int", 13),
     ] {

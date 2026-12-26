@@ -14,7 +14,9 @@
 //! - `CREATE [TEMP|UNLOGGED] SEQUENCE`, `ALTER SEQUENCE ... SeqOptList |
 //!   RENAME TO | SET SCHEMA` (parser/ddl/seqopt.rs);
 //! - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE [TO v] | SET SCHEMA`;
-//! - `CREATE SUBSCRIPTION`, `DROP SUBSCRIPTION`;
+//! - `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION`, `DROP SUBSCRIPTION`;
+//! - `CREATE COLLATION`, `CREATE [DEFAULT] CONVERSION`, `CREATE TEXT
+//!   SEARCH ...`, `CREATE ACCESS METHOD`;
 //! - `REFRESH MATERIALIZED VIEW`;
 //! - `RENAME TO`, `OWNER TO` and `SET SCHEMA` of the objects named by an
 //!   `any_name` or a `name` ([`AlterTarget`]);
@@ -131,6 +133,11 @@ impl Parser<'_> {
                     | PgToken::DomainP
                     | PgToken::Extension
                     | PgToken::Subscription
+                    | PgToken::Collation
+                    | PgToken::ConversionP
+                    | PgToken::Default
+                    | PgToken::TextP
+                    | PgToken::Access
             )
         );
         if !built {
@@ -147,6 +154,10 @@ impl Parser<'_> {
             Some(PgToken::TypeP) => self.parse_create_type(),
             Some(PgToken::DomainP) => self.parse_create_domain(),
             Some(PgToken::Extension) => self.parse_create_extension(),
+            Some(PgToken::Collation) => self.parse_create_collation(),
+            Some(PgToken::ConversionP | PgToken::Default) => self.parse_create_conversion(),
+            Some(PgToken::TextP) => self.parse_create_text_search(),
+            Some(PgToken::Access) => self.parse_create_am(),
             _ => self.parse_create_subscription(),
         }
     }
@@ -702,6 +713,127 @@ impl Parser<'_> {
         stmt.kind = kind.into();
         self.finish_stmt()?;
         Ok(stmt_node(node::Node::AlterSubscriptionStmt(stmt)))
+    }
+
+    // ---- collations, conversions, text search, access methods --------
+
+    /// A `DefineStmt` of `kind` for `defnames` with `definition`.
+    fn define_stmt(
+        kind: ObjectType,
+        defnames: Vec<Node>,
+        definition: Vec<Node>,
+        if_not_exists: bool,
+    ) -> Node {
+        stmt_node(node::Node::DefineStmt(crate::protobuf::DefineStmt {
+            kind: kind.into(),
+            oldstyle: false,
+            defnames,
+            args: Vec::new(),
+            definition,
+            if_not_exists,
+            replace: false,
+        }))
+    }
+
+    /// `CREATE COLLATION [IF NOT EXISTS] any_name definition | FROM
+    /// any_name` (gram.y 6372 to 6413, the cursor at `COLLATION`): a
+    /// `DefineStmt` `OBJECT_COLLATION`; `FROM` is one `from` `DefElem`
+    /// whose argument is the `List` of names, at the name after `FROM`
+    /// (`@5`).
+    fn parse_create_collation(&mut self) -> Result<Node> {
+        self.bump();
+        let if_not_exists = self.parse_opt_if_not_exists()?;
+        let defnames = self.parse_any_name_nodes()?;
+        let definition = if self.eat_keyword(PgToken::From) {
+            let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
+            let from = self.parse_any_name_nodes()?;
+            vec![def_elem_node(make_def_elem(
+                "from".into(),
+                Some(list_node(from)),
+                location,
+            ))]
+        } else {
+            self.parse_definition()?
+        };
+        self.finish_stmt()?;
+        Ok(Self::define_stmt(
+            ObjectType::ObjectCollation,
+            defnames,
+            definition,
+            if_not_exists,
+        ))
+    }
+
+    /// `CreateConversionStmt: CREATE opt_default CONVERSION any_name FOR
+    /// Sconst TO Sconst FROM any_name` (gram.y 11705), the cursor at
+    /// `DEFAULT` or `CONVERSION`.
+    fn parse_create_conversion(&mut self) -> Result<Node> {
+        let def = self.eat_keyword(PgToken::Default);
+        self.expect_kw(PgToken::ConversionP)?;
+        let conversion_name = self.parse_any_name_nodes()?;
+        self.expect_kw(PgToken::For)?;
+        let (for_encoding_name, _) = self.parse_sconst()?;
+        self.expect_kw(PgToken::To)?;
+        let (to_encoding_name, _) = self.parse_sconst()?;
+        self.expect_kw(PgToken::From)?;
+        let func_name = self.parse_any_name_nodes()?;
+        self.finish_stmt()?;
+        Ok(stmt_node(node::Node::CreateConversionStmt(
+            crate::protobuf::CreateConversionStmt {
+                conversion_name,
+                for_encoding_name,
+                to_encoding_name,
+                func_name,
+                def,
+            },
+        )))
+    }
+
+    /// `CREATE TEXT SEARCH PARSER|DICTIONARY|TEMPLATE|CONFIGURATION
+    /// any_name definition` (gram.y 6320 to 6360), the cursor at `TEXT`: a
+    /// `DefineStmt` of that kind.
+    fn parse_create_text_search(&mut self) -> Result<Node> {
+        self.bump();
+        self.expect_kw(PgToken::Search)?;
+        let kind = match keyword_id(self.peek()) {
+            Some(PgToken::Parser) => ObjectType::ObjectTsparser,
+            Some(PgToken::Dictionary) => ObjectType::ObjectTsdictionary,
+            Some(PgToken::Template) => ObjectType::ObjectTstemplate,
+            Some(PgToken::Configuration) => ObjectType::ObjectTsconfiguration,
+            _ => return Err(self.syntax(self.peek())),
+        };
+        self.bump();
+        let defnames = self.parse_any_name_nodes()?;
+        let definition = self.parse_definition()?;
+        self.finish_stmt()?;
+        Ok(Self::define_stmt(kind, defnames, definition, false))
+    }
+
+    /// `CreateAmStmt: CREATE ACCESS METHOD name TYPE_P am_type HANDLER
+    /// handler_name` (gram.y 5877), the cursor at `ACCESS`: `amtype` `"i"`
+    /// for `INDEX`, `"t"` for `TABLE`; `handler_name: name [attrs]`, the
+    /// names as `String`s.
+    fn parse_create_am(&mut self) -> Result<Node> {
+        self.bump();
+        self.expect_kw(PgToken::Method)?;
+        let amname = self.parse_col_id()?;
+        self.expect_kw(PgToken::TypeP)?;
+        let amtype = match keyword_id(self.peek()) {
+            Some(PgToken::Index) => "i",
+            Some(PgToken::Table) => "t",
+            _ => return Err(self.syntax(self.peek())),
+        };
+        self.bump();
+        self.expect_kw(PgToken::Handler)?;
+        let handler_name = self.parse_any_name_nodes()?;
+        self.finish_stmt()?;
+        Ok(stmt_node(node::Node::CreateAmStmt(
+            crate::protobuf::CreateAmStmt {
+                amname,
+                handler_name,
+                amtype: amtype.into(),
+            },
+        )))
     }
 
     // ---- REFRESH -------------------------------------------------------
