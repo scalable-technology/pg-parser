@@ -104,7 +104,7 @@ fn utility_corpus_is_equal() {
         }
         units += stmts;
     }
-    assert_eq!(units, 413, "utility corpus statements");
+    assert_eq!(units, 418, "utility corpus statements");
 }
 
 /// The negatives under corpus/negative/m4a/utility_*.sql: PostgreSQL
@@ -547,7 +547,7 @@ fn utility_mutation_sweep_has_no_mismatch_or_fail_open() {
                 .to_owned()
         }));
     }
-    assert_eq!(stmts.len(), 413);
+    assert_eq!(stmts.len(), 418);
     let buckets = on_big_stack(|| {
         let mut b = Buckets::default();
         for stmt in &stmts {
@@ -589,4 +589,127 @@ fn utility_mutation_sweep_has_no_mismatch_or_fail_open() {
     // The sweep is real: thousands of cases, and both verdicts reached.
     assert!(buckets.equal > 10_000, "{buckets:?}");
     assert!(buckets.accepted > 900, "{buckets:?}");
+}
+
+/// The `SET` heads whose reading turns on the tokens after them (review
+/// F1): each special keyword of `set_rest`, `reset_rest` and `SHOW`, the
+/// two-keyword heads, and the second keywords alone (each also a `ColId`,
+/// so a `var_name` before `TO`, `=`, `.` or `FROM`), under every prefix,
+/// with every generic continuation, in every caller of `set_rest`,
+/// `set_rest_more` and `reset_rest`. LALR(1) takes a special form only
+/// on its real lookahead (`SET SESSION characteristics TO 'x'` is the
+/// generic `SET SESSION set_rest`, `characteristics` the `var_name`), so
+/// each case is classified against the oracle: zero mismatch, zero
+/// fail-open, zero Unsupported. Prints the bucket counts.
+#[test]
+fn set_special_heads_take_the_oracle_lookahead() {
+    const HEADS: [&str; 25] = [
+        "ROLE",
+        "SESSION",
+        "SESSION AUTHORIZATION",
+        "SESSION CHARACTERISTICS",
+        "CHARACTERISTICS",
+        "AUTHORIZATION",
+        "TIME",
+        "TIME ZONE",
+        "ZONE",
+        "TRANSACTION",
+        "TRANSACTION SNAPSHOT",
+        "TRANSACTION ISOLATION",
+        "TRANSACTION ISOLATION LEVEL",
+        "SNAPSHOT",
+        "ISOLATION",
+        "SCHEMA",
+        "NAMES",
+        "XML",
+        "XML OPTION",
+        "OPTION",
+        "CATALOG",
+        "CONSTRAINTS",
+        "LOCAL",
+        "ALL",
+        "a",
+    ];
+    const PREFIXES: [&str; 3] = ["", "LOCAL ", "SESSION "];
+    const CONTINUATIONS: [&str; 7] = [
+        " TO 1",
+        " = 1",
+        " TO DEFAULT",
+        " FROM CURRENT",
+        ".x = 1",
+        ".x",
+        "",
+    ];
+    const CALLERS: [&str; 10] = [
+        "SET {}",
+        "RESET {}",
+        "SHOW {}",
+        "CREATE FUNCTION f() RETURNS int SET {} AS 'x'",
+        "CREATE FUNCTION f() RETURNS int RESET {} AS 'x'",
+        "ALTER FUNCTION f() SET {}",
+        "ALTER ROLE a SET {}",
+        "ALTER ROLE a IN DATABASE d RESET {}",
+        "ALTER DATABASE d SET {}",
+        "ALTER DATABASE d RESET {}",
+    ];
+    let mut cases = Vec::new();
+    for caller in CALLERS {
+        for prefix in PREFIXES {
+            for head in HEADS {
+                for continuation in CONTINUATIONS {
+                    cases.push(caller.replace("{}", &format!("{prefix}{head}{continuation}")));
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 10 * 3 * 25 * 7);
+    let buckets = on_big_stack(|| {
+        let mut b = Buckets::default();
+        for sql in &cases {
+            let oracle = pg_query::parse(sql).map(|r| r.protobuf);
+            let pure = pg_parser::parse(sql).map(|r| r.protobuf);
+            if oracle.is_ok() {
+                b.accepted += 1;
+            }
+            match classify(sql, &oracle, &pure) {
+                Outcome::Equal => b.equal += 1,
+                Outcome::Unsupported => {
+                    b.unsupported += 1;
+                    b.failures.push(format!("{sql:?}: Unsupported: {pure:?}"));
+                }
+                Outcome::Depth => b.depth += 1,
+                other => b.failures.push(format!("{sql:?}: {other:?}")),
+            }
+        }
+        b
+    });
+    println!(
+        "set special heads: equal={} unsupported={} depth={} failures={} (oracle accepted {})",
+        buckets.equal,
+        buckets.unsupported,
+        buckets.depth,
+        buckets.failures.len(),
+        buckets.accepted
+    );
+    assert!(
+        buckets.failures.is_empty(),
+        "{} failures:\n{}",
+        buckets.failures.len(),
+        buckets.failures.join("\n")
+    );
+    // Every case equal, and both verdicts reached.
+    assert_eq!(buckets.equal, cases.len(), "{buckets:?}");
+    // The oracle (pinned) accepts these many; the rest it rejects.
+    assert_eq!(buckets.accepted, 757, "{buckets:?}");
+    // The review's five inputs: the oracle accepts each (the generic `SET
+    // SESSION set_rest`, `characteristics` the variable, not local).
+    for sql in [
+        "SET SESSION characteristics TO 'x'",
+        "SET SESSION characteristics = 1",
+        "SET SESSION characteristics TO DEFAULT",
+        "SET SESSION characteristics FROM CURRENT",
+        "SET SESSION characteristics.a = 1",
+    ] {
+        assert_equal_tree(sql, 1);
+    }
 }

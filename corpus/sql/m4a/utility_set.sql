@@ -96,3 +96,8 @@ ALTER SYSTEM RESET a;
 ALTER SYSTEM RESET a.b;
 ALTER SYSTEM RESET ALL;
 ALTER SYSTEM RESET time;
+SET SESSION characteristics TO 'x';
+SET SESSION characteristics = 1;
+SET SESSION characteristics TO DEFAULT;
+SET SESSION characteristics FROM CURRENT;
+SET SESSION characteristics.a = 1;

@@ -149,8 +149,11 @@ impl<'a> Parser<'a> {
     /// `LOCAL` and `SESSION` are unreserved keywords, so also variable
     /// names: before `TO`, `=`, `.` or `FROM` each is the `var_name`
     /// (the oracle: `SET local TO 1` sets `local`, not locally; `SET LOCAL
-    /// LOCAL TO 1` sets `local` locally). `SESSION` before `AUTHORIZATION`
-    /// or `CHARACTERISTICS` starts a special form of `set_rest`.
+    /// LOCAL TO 1` sets `local` locally). `SESSION` before `AUTHORIZATION`,
+    /// or before `CHARACTERISTICS AS`, starts a special form of `set_rest`
+    /// ([`Parser::at_session_special`]); before `CHARACTERISTICS` and any
+    /// other token it is the prefix, so `SET SESSION characteristics TO
+    /// 'x'` sets the variable `characteristics` (the oracle).
     /// `CONSTRAINTS` is one too: before those tokens it is the variable
     /// `constraints` (`SET constraints TO 1`), else `SET CONSTRAINTS` (only
     /// right after `SET`: the oracle rejects `SET LOCAL CONSTRAINTS ALL
@@ -167,13 +170,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 is_local = true;
             }
-            Some(PgToken::Session)
-                if !next_is_name(self)
-                    && !matches!(
-                        keyword_id(self.peek_nth(1)),
-                        Some(PgToken::Authorization | PgToken::Characteristics)
-                    ) =>
-            {
+            Some(PgToken::Session) if !next_is_name(self) && !self.at_session_special() => {
                 self.bump();
             }
             _ => {}
@@ -182,6 +179,23 @@ impl<'a> Parser<'a> {
         stmt.is_local = is_local;
         self.finish_stmt()?;
         Ok(variable_set_node(stmt))
+    }
+
+    /// Whether the `SESSION` at the cursor starts a special form of
+    /// `set_rest` rather than `SET SESSION set_rest`'s prefix: LALR(1)
+    /// shifts `SESSION` either way, and after `SET SESSION` reads
+    /// `AUTHORIZATION` (a reserved `type_func_name_keyword`, never a
+    /// `var_name`) as `SESSION AUTHORIZATION`, but `CHARACTERISTICS` (an
+    /// unreserved keyword, a `var_name`) as `SESSION CHARACTERISTICS AS
+    /// TRANSACTION` only with `AS` after it; before `TO`, `=`, `.` or
+    /// `FROM` it is the variable (the oracle: `SET SESSION characteristics
+    /// TO 'x'`, `SET SESSION characteristics.a = 1`).
+    fn at_session_special(&self) -> bool {
+        match keyword_id(self.peek_nth(1)) {
+            Some(PgToken::Authorization) => true,
+            Some(PgToken::Characteristics) => keyword_id(self.peek_nth(2)) == Some(PgToken::As),
+            _ => false,
+        }
     }
 
     /// `ConstraintsSetStmt: SET CONSTRAINTS constraints_set_list
