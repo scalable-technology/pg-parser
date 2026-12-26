@@ -216,7 +216,8 @@ impl Default for ParserOptions {
 /// assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { offset: 9, .. })));
 /// assert_eq!(parse("SELECT 'x'::varchar(3)[]").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert_eq!(parse("SELECT text 'x', INTERVAL '1' DAY, a $1").map(|r| r.protobuf.stmts.len()), Ok(1));
-/// assert!(matches!(parse("SELECT f(1)"), Err(Error::Unsupported { offset: 8, .. })));
+/// assert_eq!(parse("SELECT f(1), CASE WHEN a THEN 1 END").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert!(matches!(parse("SELECT f(1) OVER ()"), Err(Error::Unsupported { offset: 12, .. })));
 /// assert!(matches!(parse("SELECT a FROM t"), Err(Error::Unsupported { offset: 9, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
