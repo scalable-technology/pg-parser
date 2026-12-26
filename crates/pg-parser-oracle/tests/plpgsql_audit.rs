@@ -107,6 +107,30 @@ fn statement_fallback_rejects_invalid_starts_and_plpgsql_tokens() {
     accepts(&routine(
         "BEGIN SELECT 1; VALUES (2); WITH t AS (SELECT 1) SELECT * FROM t; END",
     ));
+    // Query contexts (FOR, RETURN QUERY, OPEN, DECLARE CURSOR) permit
+    // parenthesized queries and TABLE, unlike standalone stmt_execsql.
+    accepts(&routine(
+        "DECLARE r record; BEGIN FOR r IN (SELECT 1 FROM t) LOOP NULL; END LOOP; END",
+    ));
+    accepts(&routine(
+        "DECLARE r record; BEGIN FOR r IN TABLE t LOOP NULL; END LOOP; END",
+    ));
+    accepts(
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY (SELECT 1 FROM t); END $$;",
+    );
+    accepts(
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY TABLE t; END $$;",
+    );
+    accepts(&routine(
+        "DECLARE c refcursor; BEGIN OPEN c FOR (SELECT 1 FROM t); END",
+    ));
+    accepts(&routine(
+        "DECLARE c refcursor; BEGIN OPEN c FOR TABLE t; END",
+    ));
+    accepts(&routine(
+        "DECLARE c CURSOR FOR (SELECT 1 FROM t); BEGIN NULL; END",
+    ));
+    accepts(&routine("DECLARE c CURSOR FOR TABLE t; BEGIN NULL; END"));
 }
 
 #[test]

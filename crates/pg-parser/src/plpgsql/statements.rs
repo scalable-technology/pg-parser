@@ -659,8 +659,13 @@ impl<'a> Parser<'a> {
     }
 
     fn simple_execsql(&mut self, lineno: i64) -> Result<J> {
+        // PG17 pl_gram.y stmt_execsql starts with an unparenthesized SQL
+        // command keyword (not `(` and not `TABLE`), whereas query contexts
+        // (FOR, RETURN QUERY, OPEN, DECLARE CURSOR) allow both.
+        if self.at("(") || self.at("table") {
+            return Err(self.error("expected a SQL statement"));
+        }
         let start = self.offset();
-        let parenthesized = self.at("(");
         let import = self.at("import");
         let create = self.at("create");
         let mut head = Vec::new();
@@ -676,9 +681,6 @@ impl<'a> Parser<'a> {
         while !(self.at(";") && parens == 0 && blocks == 0) {
             if self.text().is_empty() {
                 return Err(self.error("unexpected end of SQL statement"));
-            }
-            if parenthesized && parens == 0 && self.at(":=") {
-                return Err(self.error("a parenthesized query cannot be an assignment target"));
             }
             if self.pos >= reference_end {
                 let (_, consumed) = self.resolve_reference(self.pos)?;

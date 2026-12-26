@@ -7,11 +7,27 @@ use crate::{Error, Result};
 use super::scan::MAX_DEPTH;
 
 pub(super) fn check_statement_start(tokens: &[Token], sql: &str) -> Result<()> {
-    // PG17 pl_gram.y stmt_execsql starts with an unparenthesized SQL command
-    // keyword (not `(` and not `TABLE`).
-    let Some(token) = tokens.first() else {
+    // Query contexts (FOR, RETURN QUERY, OPEN, DECLARE CURSOR) allow `TABLE`
+    // and parenthesized SELECT/VALUES/TABLE/WITH queries; standalone
+    // `stmt_execsql` rejects leading `(` and `TABLE` in `simple_execsql`.
+    let mut parens = 0_usize;
+    while tokens
+        .get(parens)
+        .is_some_and(|token| token.kind == TokenKind::LParen)
+    {
+        if parens == MAX_DEPTH {
+            let offset = tokens.get(parens).map_or(sql.len(), |t| t.span.start);
+            return Err(Error::RecursionLimit {
+                limit: MAX_DEPTH,
+                offset,
+            });
+        }
+        parens += 1;
+    }
+    let Some(token) = tokens.get(parens) else {
         return Err(syntax("expected a SQL statement", sql.len()));
     };
+    const QUERY_HEADS: &[&str] = &["select", "table", "values", "with"];
     const HEADS: &[&str] = &[
         "abort",
         "alter",
@@ -59,6 +75,7 @@ pub(super) fn check_statement_start(tokens: &[Token], sql: &str) -> Result<()> {
         "set",
         "show",
         "start",
+        "table",
         "truncate",
         "unlisten",
         "update",
@@ -66,8 +83,9 @@ pub(super) fn check_statement_start(tokens: &[Token], sql: &str) -> Result<()> {
         "values",
         "with",
     ];
+    let allowed = if parens > 0 { QUERY_HEADS } else { HEADS };
     if matches!(token.kind, TokenKind::Keyword { .. })
-        && HEADS
+        && allowed
             .iter()
             .any(|head| token.text(sql).eq_ignore_ascii_case(head))
     {
@@ -203,10 +221,7 @@ mod tests {
             "'select' 1",
             "\"select\" 1",
             "(UPDATE t SET x = 1)",
-            "(SELECT 1)",
-            "((VALUES (1)))",
-            "(TABLE t)",
-            "TABLE t",
+            "(DELETE FROM t)",
             "SELECT x FROM t ORDER BY",
             "SELECT x FROM t GROUP BY",
             "SELECT x FROM t LIMIT",
@@ -242,6 +257,10 @@ mod tests {
             "SELECT t.on FROM t",
             "VALUES (1)",
             "WITH t AS (SELECT 1) SELECT * FROM t",
+            "(SELECT 1 FROM t)",
+            "((VALUES (1)))",
+            "(TABLE t)",
+            "TABLE t",
             "SELECT 1;",
         ] {
             assert!(check_unsupported(sql).is_ok(), "rejected {sql:?}");
