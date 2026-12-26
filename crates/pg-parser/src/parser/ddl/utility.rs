@@ -794,11 +794,13 @@ mod tests {
         );
     }
 
-    /// The lists in utility statements are loops, not recursion: 100,000
-    /// elements parse on a small stack.
+    /// The lists in utility statements are loops, not recursion: 10,000
+    /// elements parse on a small stack (a recursion that deep would need
+    /// more than its 26 bytes a level). Kept small: a debug parse of
+    /// 100,000 slowed the timing tests that run beside it.
     #[test]
     fn long_utility_lists_parse_on_a_small_stack() {
-        let n = 100_000;
+        let n = 10_000;
         let cases = [
             format!("TRUNCATE {}a", "a, ".repeat(n)),
             format!("LOCK {}a", "a, ".repeat(n)),

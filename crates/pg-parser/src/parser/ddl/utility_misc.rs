@@ -22,6 +22,17 @@ use crate::protobuf::{
 /// `FETCH ALL`.
 const FETCH_ALL: i64 = i64::MAX;
 
+/// The `howMany` of a `fetch_args` direction keyword.
+#[derive(Clone, Copy)]
+enum Count {
+    /// No count follows: this one (`NEXT` 1, `LAST` -1, `ALL`).
+    Fixed(i64),
+    /// A `SignedIconst` must follow (`ABSOLUTE`, `RELATIVE`).
+    Signed,
+    /// A `SignedIconst`, `ALL`, or nothing for 1 (`FORWARD`, `BACKWARD`).
+    Optional,
+}
+
 impl<'a> Parser<'a> {
     /// One of this file's statements at the cursor (its first keyword),
     /// built whole.
@@ -286,15 +297,15 @@ impl<'a> Parser<'a> {
                 stmt.portalname = self.parse_col_id()?;
                 return Ok(stmt);
             }
-            Some(PgToken::Next) => Some((FetchDirection::FetchForward, Some(1))),
-            Some(PgToken::Prior) => Some((FetchDirection::FetchBackward, Some(1))),
-            Some(PgToken::FirstP) => Some((FetchDirection::FetchAbsolute, Some(1))),
-            Some(PgToken::LastP) => Some((FetchDirection::FetchAbsolute, Some(-1))),
-            Some(PgToken::AbsoluteP) => Some((FetchDirection::FetchAbsolute, None)),
-            Some(PgToken::RelativeP) => Some((FetchDirection::FetchRelative, None)),
-            Some(PgToken::All) => Some((FetchDirection::FetchForward, Some(FETCH_ALL))),
-            Some(PgToken::Forward) => Some((FetchDirection::FetchForward, Some(0))),
-            Some(PgToken::Backward) => Some((FetchDirection::FetchBackward, Some(0))),
+            Some(PgToken::Next) => Some((FetchDirection::FetchForward, Count::Fixed(1))),
+            Some(PgToken::Prior) => Some((FetchDirection::FetchBackward, Count::Fixed(1))),
+            Some(PgToken::FirstP) => Some((FetchDirection::FetchAbsolute, Count::Fixed(1))),
+            Some(PgToken::LastP) => Some((FetchDirection::FetchAbsolute, Count::Fixed(-1))),
+            Some(PgToken::AbsoluteP) => Some((FetchDirection::FetchAbsolute, Count::Signed)),
+            Some(PgToken::RelativeP) => Some((FetchDirection::FetchRelative, Count::Signed)),
+            Some(PgToken::All) => Some((FetchDirection::FetchForward, Count::Fixed(FETCH_ALL))),
+            Some(PgToken::Forward) => Some((FetchDirection::FetchForward, Count::Optional)),
+            Some(PgToken::Backward) => Some((FetchDirection::FetchBackward, Count::Optional)),
             _ => None,
         };
         match direction {
@@ -309,19 +320,13 @@ impl<'a> Parser<'a> {
             Some((direction, count)) => {
                 self.bump();
                 let count = match count {
-                    // ABSOLUTE and RELATIVE: a SignedIconst must follow.
-                    None => i64::from(self.parse_signed_iconst()?.0),
-                    // FORWARD and BACKWARD: a count, ALL, or 1.
-                    Some(0) => {
-                        if self.at_signed_iconst() {
-                            i64::from(self.parse_signed_iconst()?.0)
-                        } else if self.eat_keyword(PgToken::All) {
-                            FETCH_ALL
-                        } else {
-                            1
-                        }
+                    Count::Fixed(count) => count,
+                    Count::Signed => i64::from(self.parse_signed_iconst()?.0),
+                    Count::Optional if self.at_signed_iconst() => {
+                        i64::from(self.parse_signed_iconst()?.0)
                     }
-                    Some(count) => count,
+                    Count::Optional if self.eat_keyword(PgToken::All) => FETCH_ALL,
+                    Count::Optional => 1,
                 };
                 set(&mut stmt, direction, count);
             }

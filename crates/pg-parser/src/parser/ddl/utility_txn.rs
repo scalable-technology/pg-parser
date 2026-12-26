@@ -7,15 +7,14 @@
 //! `location` is -1, except the savepoint forms (at the savepoint's name)
 //! and the two-phase forms (at the `gid` string).
 
+use super::int_const;
 use crate::error::Result;
 use crate::lexer::TokenKind;
 use crate::parser::ddl::common::{def_elem_node, keyword_id, make_def_elem};
 use crate::parser::ddl::set::string_const;
 use crate::parser::names::is_col_id;
 use crate::parser::{is_keyword, offset_i32, Parser};
-use crate::protobuf::{
-    a_const, node, AConst, Integer, Node, Token as PgToken, TransactionStmt, TransactionStmtKind,
-};
+use crate::protobuf::{node, Node, Token as PgToken, TransactionStmt, TransactionStmtKind};
 
 /// A `TransactionStmt` node of `kind` with nothing else set and location
 /// -1 (`n->location = -1`).
@@ -31,17 +30,6 @@ fn transaction(kind: TransactionStmtKind) -> TransactionStmt {
 fn transaction_node(stmt: TransactionStmt) -> Node {
     Node {
         node: Some(node::Node::TransactionStmt(stmt)),
-    }
-}
-
-/// `makeIntConst(ival, location)`: an integer `A_Const`.
-fn int_const(ival: i32, location: i32) -> Node {
-    Node {
-        node: Some(node::Node::AConst(AConst {
-            isnull: false,
-            location,
-            val: Some(a_const::Val::Ival(Integer { ival })),
-        })),
     }
 }
 
