@@ -16,23 +16,16 @@
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::parser::ddl::common::{
-    def_elem_node, keyword_id, list_node, make_def_elem, string_node, type_name_node,
+    boolean_node, def_elem_node, keyword_id, list_node, make_def_elem, string_node, type_name_node,
 };
 use crate::parser::ddl::set::variable_set_node;
 use crate::parser::ddl::signature::function_parameter_node;
 use crate::parser::names::is_type_function_name;
 use crate::parser::{is_keyword, offset_i32, Parser};
 use crate::protobuf::{
-    node, Boolean, CreateFunctionStmt, FunctionParameter, FunctionParameterMode, Node, ReturnStmt,
+    node, CreateFunctionStmt, FunctionParameter, FunctionParameterMode, Node, ReturnStmt,
     Token as PgToken, TypeName,
 };
-
-/// A `Boolean` node (`makeBoolean`).
-fn boolean_node(boolval: bool) -> Node {
-    Node {
-        node: Some(node::Node::Boolean(Boolean { boolval })),
-    }
-}
 
 /// `TableFuncTypeName` (gram.y 19133): a `TABLE` function with one column
 /// returns `SETOF` that column's type, else `SETOF pg_catalog.record`;

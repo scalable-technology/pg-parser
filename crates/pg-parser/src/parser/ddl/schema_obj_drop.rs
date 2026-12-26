@@ -9,13 +9,13 @@
 //! `DROP_RESTRICT` unless `CASCADE`.
 
 use super::super::super::Parser;
-use super::super::common::{def_elem_node, keyword_id, make_def_elem, type_name_node};
-use super::stmt_node;
+use super::super::common::{
+    def_elem_node, drop_stmt, keyword_id, make_def_elem, node_of, type_name_node,
+};
 use crate::error::Result;
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, DropStmt, DropSubscriptionStmt, DropTableSpaceStmt, DropdbStmt, Node, ObjectType,
-    Token as PgToken,
+    node, DropSubscriptionStmt, DropTableSpaceStmt, DropdbStmt, Node, ObjectType, Token as PgToken,
 };
 
 /// How a `DropStmt` names its objects.
@@ -105,13 +105,7 @@ impl Parser<'_> {
         };
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::DropStmt(DropStmt {
-            objects,
-            remove_type: kind.into(),
-            behavior: behavior.into(),
-            missing_ok,
-            concurrent,
-        })))
+        Ok(drop_stmt(kind, objects, behavior, missing_ok, concurrent))
     }
 
     /// `DropSubscriptionStmt: DROP SUBSCRIPTION [IF EXISTS] name
@@ -122,7 +116,7 @@ impl Parser<'_> {
         let subname = self.parse_col_id()?;
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::DropSubscriptionStmt(
+        Ok(node_of(node::Node::DropSubscriptionStmt(
             DropSubscriptionStmt {
                 subname,
                 missing_ok,
@@ -138,7 +132,7 @@ impl Parser<'_> {
         let missing_ok = self.parse_opt_if_exists();
         let tablespacename = self.parse_col_id()?;
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::DropTableSpaceStmt(
+        Ok(node_of(node::Node::DropTableSpaceStmt(
             DropTableSpaceStmt {
                 tablespacename,
                 missing_ok,
@@ -168,7 +162,7 @@ impl Parser<'_> {
             self.expect_token(TokenKind::RParen)?;
         }
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::DropdbStmt(DropdbStmt {
+        Ok(node_of(node::Node::DropdbStmt(DropdbStmt {
             dbname,
             missing_ok,
             options,

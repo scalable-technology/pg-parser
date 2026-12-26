@@ -10,12 +10,7 @@
 //! are the argument types of every parameter that is not `OUT` or
 //! `TABLE` (`extractArgTypes`, gram.y 18785).
 
-// The M4a family slices call these; until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
-use super::super::names::{
-    is_col_id, is_col_label, is_type_func_name_keyword, is_type_function_name,
-};
+use super::super::names::{is_col_id, is_type_function_name};
 use super::super::Parser;
 use super::common::{is_op, keyword_id, starts_func_type, string_node, type_name_node};
 use crate::error::Result;
@@ -167,25 +162,28 @@ impl<'a> Parser<'a> {
         let Some(first) = self.peek() else {
             return Err(self.syntax(None));
         };
+        // `type_function_name` holds every `type_func_name_keyword`.
         let type_func = is_type_function_name(&first.kind);
-        if !type_func && !is_col_id(&first.kind) && !is_type_func_name_keyword(&first.kind) {
+        if !type_func && !is_col_id(&first.kind) {
             return Err(self.syntax(Some(first)));
         }
-        let mut objname = vec![string_node(self.take_name(first)?)];
-        let mut dotted = false;
-        while self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-            if !is_col_id(&first.kind) {
-                // `type_func_name_keyword` takes no indirection.
-                return Err(self.syntax(self.peek()));
-            }
-            self.bump();
-            match self.peek() {
-                Some(attr) if is_col_label(&attr.kind) => {
-                    objname.push(string_node(self.take_name(attr)?));
-                    dotted = true;
-                }
-                attr => return Err(self.syntax(attr)),
-            }
+        let objname = match self.func_name_end() {
+            Some(_) => self.parse_func_name()?,
+            // A col_name keyword alone (a `ColId`, no `func_name`), or a
+            // `type_func_name_keyword` before a `.` (no `ColId`).
+            None => vec![string_node(self.take_name(first)?)],
+        };
+        let dotted = objname.len() > 1;
+        if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+            // `func_name` took every `.attr_name`: a `.` left is a
+            // `type_func_name_keyword`'s (no indirection: the error is at
+            // the `.`) or one before a token that is no `attr_name`.
+            let at = if is_col_id(&first.kind) {
+                self.peek_nth(1)
+            } else {
+                self.peek()
+            };
+            return Err(self.syntax(at));
         }
         match self.peek() {
             Some(t) if t.kind == TokenKind::LBracket => Err(self.syntax(Some(t))),
@@ -209,6 +207,38 @@ impl<'a> Parser<'a> {
                 args_unspecified: true,
             }),
         }
+    }
+
+    /// `func_name: type_function_name | ColId indirection` (gram.y 17178),
+    /// for `function_with_argtypes`, `CREATE FUNCTION` and a trigger's
+    /// `EXECUTE FUNCTION`: its `String` nodes ([`Parser::func_name_end`]:
+    /// `check_func_name` takes only `.attr_name` parts, so a `.*` or `[`
+    /// after the name is left for the caller, which needs `(` there). A
+    /// col_name keyword alone is no `func_name`: the syntax error is at the
+    /// token after it (the oracle, `CREATE FUNCTION int()` at the `(`); any
+    /// other token that starts none, at it.
+    pub(in crate::parser) fn parse_func_name(&mut self) -> Result<Vec<Node>> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let Some(end) = self.func_name_end() else {
+            let at = if is_col_id(&first.kind) {
+                self.peek_nth(1)
+            } else {
+                Some(first)
+            };
+            return Err(self.syntax(at));
+        };
+        let mut names = Vec::new();
+        let mut at = self.pos;
+        while at < end {
+            if let Some(t) = self.tokens.get(at) {
+                names.push(string_node(self.name_value(t)?));
+            }
+            at += 2;
+        }
+        self.pos = end;
+        Ok(names)
     }
 
     /// `function_with_argtypes_list` (gram.y 8332): `ObjectWithArgs` nodes.

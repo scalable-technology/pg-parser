@@ -14,10 +14,12 @@
 //! `LOGGED` and `UNLOGGED` have no argument.
 
 use super::super::{is_keyword, offset_i32, Parser};
-use super::common::{def_elem_node, is_op, keyword_id, list_node, make_def_elem};
+use super::common::{
+    boolean_node, def_elem_node, is_op, keyword_id, list_node, make_def_elem, type_name_node,
+};
 use crate::error::Result;
-use crate::lexer::{Token, TokenKind};
-use crate::protobuf::{node, Boolean, Node, Token as PgToken, TypeName};
+use crate::lexer::Token;
+use crate::protobuf::{Node, Token as PgToken, TypeName};
 
 /// Whether `token` starts a `SeqOptElem`: `AS`, `CACHE`, `CYCLE`, `NO`,
 /// `INCREMENT`, `LOGGED`, `MAXVALUE`, `MINVALUE`, `OWNED`, `SEQUENCE`,
@@ -41,13 +43,6 @@ pub(in crate::parser) fn starts_seq_opt_elem(token: Option<&Token>) -> bool {
                 | PgToken::Unlogged
         )
     )
-}
-
-/// A `Boolean` node (`makeBoolean`).
-fn boolean_node(boolval: bool) -> Node {
-    Node {
-        node: Some(node::Node::Boolean(Boolean { boolval })),
-    }
 }
 
 impl Parser<'_> {
@@ -92,10 +87,7 @@ impl Parser<'_> {
         };
         self.bump();
         let (name, arg) = match id {
-            PgToken::As => (
-                "as",
-                Some(super::common::type_name_node(self.parse_simple_typename()?)),
-            ),
+            PgToken::As => ("as", Some(type_name_node(self.parse_simple_typename()?))),
             PgToken::Cache => ("cache", Some(self.parse_numeric_only()?.0.into_node())),
             PgToken::Cycle => ("cycle", Some(boolean_node(true))),
             PgToken::No => match keyword_id(self.peek()) {
@@ -167,27 +159,7 @@ impl Parser<'_> {
             return Err(self.syntax(Some(t)));
         }
         let (mut type_name, modifiers) = self.parse_simple_type_name()?;
-        if let Some(open) = self
-            .peek()
-            .filter(|t| modifiers && t.kind == TokenKind::LParen)
-        {
-            self.enter(open)?;
-            self.bump();
-            loop {
-                let item = self.parse_expr()?;
-                type_name.typmods.push(*item);
-                match self.peek() {
-                    Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) if t.kind == TokenKind::RParen => {
-                        self.bump();
-                        break;
-                    }
-                    Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
-                    t => return Err(self.after_type_modifier(t, false)),
-                }
-            }
-            self.leave();
-        }
+        self.parse_type_modifiers(&mut type_name, modifiers)?;
         Ok(*type_name)
     }
 }

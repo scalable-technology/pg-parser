@@ -19,7 +19,7 @@
 
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
-use crate::parser::ddl::common::{keyword_id, string_node};
+use crate::parser::ddl::common::{keyword_id, node_of, string_node, CasTakes};
 use crate::parser::expr::{class, Class};
 use crate::parser::names::is_col_label;
 use crate::parser::{internal, Parser};
@@ -34,14 +34,6 @@ const TRIGGER_TYPE_INSERT: i32 = 1 << 2;
 const TRIGGER_TYPE_DELETE: i32 = 1 << 3;
 const TRIGGER_TYPE_UPDATE: i32 = 1 << 4;
 const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
-
-/// The `CAS_*` bits of a `ConstraintAttributeElem` (gram.y).
-const CAS_NOT_DEFERRABLE: u8 = 1 << 0;
-const CAS_DEFERRABLE: u8 = 1 << 1;
-const CAS_INITIALLY_IMMEDIATE: u8 = 1 << 2;
-const CAS_INITIALLY_DEFERRED: u8 = 1 << 3;
-const CAS_NOT_VALID: u8 = 1 << 4;
-const CAS_NO_INHERIT: u8 = 1 << 5;
 
 /// An action-code error of gram.y at byte `offset`.
 fn action_error(message: &str, offset: usize) -> Error {
@@ -98,7 +90,15 @@ impl<'a> Parser<'a> {
             if self.eat_keyword(PgToken::From) {
                 stmt.constrrel = Some(self.parse_qualified_name()?);
             }
-            (stmt.deferrable, stmt.initdeferred) = self.parse_constraint_attribute_spec()?;
+            // `processCASbits(..., "TRIGGER", &deferrable, &initdeferred,
+            // NULL, NULL)`: `NOT VALID` and `NO INHERIT` are its errors.
+            let cas = self.parse_constraint_attribute_spec()?.flags(CasTakes {
+                what: "TRIGGER",
+                deferrable: true,
+                not_valid: false,
+                no_inherit: false,
+            })?;
+            (stmt.deferrable, stmt.initdeferred) = (cas.deferrable, cas.initdeferred);
             self.expect_kw(PgToken::For)?;
             self.expect_kw(PgToken::Each)?;
             self.expect_kw(PgToken::Row)?;
@@ -121,9 +121,7 @@ impl<'a> Parser<'a> {
         self.expect_token(TokenKind::LParen)?;
         stmt.args = self.parse_trigger_func_args()?;
         self.finish_stmt()?;
-        Ok(Node {
-            node: Some(node::Node::CreateTrigStmt(Box::new(stmt))),
-        })
+        Ok(node_of(node::Node::CreateTrigStmt(Box::new(stmt))))
     }
 
     /// `TriggerActionTime: BEFORE | AFTER | INSTEAD OF` (gram.y 5955).
@@ -227,69 +225,6 @@ impl<'a> Parser<'a> {
         };
         self.bump();
         Ok(row)
-    }
-
-    /// `ConstraintAttributeSpec` (gram.y 6098) of a constraint trigger:
-    /// `ConstraintAttributeElem`s (gram.y 6127: `NOT DEFERRABLE`,
-    /// `DEFERRABLE`, `INITIALLY IMMEDIATE`, `INITIALLY DEFERRED`, `NOT
-    /// VALID`, `NO INHERIT`) until a token that starts none, then
-    /// `processCASbits(..., "TRIGGER", &deferrable, &initdeferred, NULL,
-    /// NULL)`: `(deferrable, initdeferred)`. Repeating an element is
-    /// valid (`DEFERRABLE DEFERRABLE`); the conflicts and the two
-    /// elements a trigger cannot take are the action's errors (module
-    /// docs).
-    fn parse_constraint_attribute_spec(&mut self) -> Result<(bool, bool)> {
-        let mut bits = 0u8;
-        while let Some(t) = self.peek() {
-            let second = keyword_id(self.peek_nth(1));
-            let bit = match (keyword_id(Some(t)), second) {
-                (Some(PgToken::Deferrable), _) => CAS_DEFERRABLE,
-                (Some(PgToken::Not), Some(PgToken::Deferrable)) => CAS_NOT_DEFERRABLE,
-                (Some(PgToken::Not), Some(PgToken::Valid)) => CAS_NOT_VALID,
-                (Some(PgToken::Initially), Some(PgToken::Immediate)) => CAS_INITIALLY_IMMEDIATE,
-                (Some(PgToken::Initially), Some(PgToken::Deferred)) => CAS_INITIALLY_DEFERRED,
-                (Some(PgToken::No), Some(PgToken::Inherit)) => CAS_NO_INHERIT,
-                (Some(PgToken::Not | PgToken::Initially | PgToken::No), _) => {
-                    return Err(self.syntax(self.peek_nth(1)))
-                }
-                _ => break,
-            };
-            self.pos += if bit == CAS_DEFERRABLE { 1 } else { 2 };
-            let spec = bits | bit;
-            let both = |a: u8, b: u8| spec & (a | b) == a | b;
-            if both(CAS_NOT_DEFERRABLE, CAS_INITIALLY_DEFERRED) {
-                return Err(action_error(
-                    "constraint declared INITIALLY DEFERRED must be DEFERRABLE",
-                    t.span.start,
-                ));
-            }
-            if both(CAS_NOT_DEFERRABLE, CAS_DEFERRABLE)
-                || both(CAS_INITIALLY_IMMEDIATE, CAS_INITIALLY_DEFERRED)
-            {
-                return Err(action_error(
-                    "conflicting constraint properties",
-                    t.span.start,
-                ));
-            }
-            bits = spec;
-        }
-        let offset = self.peek().map_or(self.sql.len(), |t| t.span.start);
-        if bits & CAS_NOT_VALID != 0 {
-            return Err(action_error(
-                "TRIGGER constraints cannot be marked NOT VALID",
-                offset,
-            ));
-        }
-        if bits & CAS_NO_INHERIT != 0 {
-            return Err(action_error(
-                "TRIGGER constraints cannot be marked NO INHERIT",
-                offset,
-            ));
-        }
-        Ok((
-            bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0,
-            bits & CAS_INITIALLY_DEFERRED != 0,
-        ))
     }
 
     /// `TriggerFuncArgs` (gram.y 6077) after the `(`, and the `)`: nothing,

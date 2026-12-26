@@ -9,9 +9,6 @@
 //! that uses the helper rejects it there; the callers decide what may
 //! follow.
 
-// The M4a family slices call these; until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::super::expr::{class, ends_expression, Class};
 use super::super::indirection::is_star;
 use super::super::names::{is_col_id, is_col_label, is_non_reserved_word, is_type_function_name};
@@ -20,10 +17,31 @@ use super::super::{continues_expression, internal, is_keyword, offset_i32, scons
 use crate::error::{Error, Result, Span};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, DefElem, DefElemAction, DropBehavior, Float, Integer, List, Node, RangeVar, RoleSpec,
-    RoleSpecType, String as PgString, Token as PgToken, TypeName,
+    node, AlterObjectDependsStmt, AlterObjectSchemaStmt, AlterOwnerStmt, Boolean, Constraint,
+    DefElem, DefElemAction, DropBehavior, DropStmt, Float, Integer, List, Node, ObjectType,
+    RangeVar, RenameStmt, RoleSpec, RoleSpecType, String as PgString, Token as PgToken, TypeName,
 };
 use crate::values::numbers::{self, ConstValue};
+
+/// A `Node` of `inner`.
+pub(in crate::parser) fn node_of(inner: node::Node) -> Node {
+    Node { node: Some(inner) }
+}
+
+/// `makeBoolean(value)`: a `Boolean` node.
+pub(in crate::parser) fn boolean_node(boolval: bool) -> Node {
+    node_of(node::Node::Boolean(Boolean { boolval }))
+}
+
+/// `makeInteger(ival)`: an `Integer` node.
+pub(in crate::parser) fn integer_node(ival: i32) -> Node {
+    node_of(node::Node::Integer(Integer { ival }))
+}
+
+/// `makeIntConst(ival, location)`: an integer `A_Const`.
+pub(in crate::parser) fn int_const(ival: i32, location: i32) -> Node {
+    NumericValue::Integer(ival).into_a_const(location)
+}
 
 /// A `String` node (`makeString`).
 pub(in crate::parser) fn string_node(sval: String) -> Node {
@@ -110,6 +128,16 @@ pub(in crate::parser) fn is_op(sql: &str, token: Option<&Token>, text: &str) -> 
     token.is_some_and(|t| t.kind == TokenKind::Operator && t.text(sql) == text)
 }
 
+/// Whether `token` is gram.y's `IDENT`: a plain, quoted or `U&"..."`
+/// identifier, never a keyword (`superuser` is an IDENT; `INHERIT` and
+/// `PASSWORD` are keywords).
+pub(in crate::parser) fn is_ident(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent
+    )
+}
+
 /// Whether `token` is a `reserved_keyword` (gram.y), so neither a ColId
 /// nor a NonReservedWord. An `_LA` token is in no keyword list, so it is no
 /// reserved keyword either.
@@ -179,6 +207,220 @@ pub(in crate::parser) fn starts_col_constraint(token: &Token) -> bool {
                 | PgToken::Collate
         )
     )
+}
+
+/// A `RenameStmt` of `rename_type` to `newname`, the other fields as
+/// `makeNode` leaves those gram.y does not set: `relationType`
+/// `OBJECT_ACCESS_METHOD` and `behavior` `DROP_RESTRICT` (both C's 0; the
+/// oracle prints them), no `relation`, `object` or `subname`, not
+/// `missing_ok`. The caller sets what its rule does.
+pub(in crate::parser) fn rename_stmt(rename_type: ObjectType, newname: String) -> RenameStmt {
+    RenameStmt {
+        rename_type: rename_type.into(),
+        relation_type: ObjectType::ObjectAccessMethod.into(),
+        relation: None,
+        object: None,
+        subname: String::new(),
+        newname,
+        behavior: DropBehavior::DropRestrict.into(),
+        missing_ok: false,
+    }
+}
+
+/// A `RenameStmt` node.
+pub(in crate::parser) fn rename_node(stmt: RenameStmt) -> Node {
+    node_of(node::Node::RenameStmt(Box::new(stmt)))
+}
+
+/// A `DropStmt` node.
+pub(in crate::parser) fn drop_stmt(
+    remove_type: ObjectType,
+    objects: Vec<Node>,
+    behavior: DropBehavior,
+    missing_ok: bool,
+    concurrent: bool,
+) -> Node {
+    node_of(node::Node::DropStmt(DropStmt {
+        objects,
+        remove_type: remove_type.into(),
+        behavior: behavior.into(),
+        missing_ok,
+        concurrent,
+    }))
+}
+
+/// `makeRangeVarFromAnyName` (gram.y 19198) of `names` at `location`:
+/// `relname`, `schemaname`, `catalogname` from the last name back, `inh`
+/// false, `relpersistence` `"p"`. More than three names is the action's
+/// error at `offset` ("improper qualified name (too many dotted names):
+/// a.b.c.d"); so is none, which no caller passes.
+pub(in crate::parser) fn range_var_from_any_name(
+    names: &[String],
+    location: i32,
+    offset: usize,
+) -> Result<RangeVar> {
+    let mut range_var = RangeVar {
+        inh: false,
+        relpersistence: "p".into(),
+        location,
+        ..RangeVar::default()
+    };
+    match names {
+        [rel] => range_var.relname = rel.clone(),
+        [schema, rel] => {
+            range_var.schemaname = schema.clone();
+            range_var.relname = rel.clone();
+        }
+        [catalog, schema, rel] => {
+            range_var.catalogname = catalog.clone();
+            range_var.schemaname = schema.clone();
+            range_var.relname = rel.clone();
+        }
+        _ => {
+            return Err(Error::Syntax {
+                message: format!(
+                    "improper qualified name (too many dotted names): {}",
+                    names.join(".")
+                ),
+                offset,
+            })
+        }
+    }
+    Ok(range_var)
+}
+
+/// The object an `ALTER ... RENAME TO | OWNER TO | SET SCHEMA` names, as
+/// gram.y's `RenameStmt`, `AlterOwnerStmt` and `AlterObjectSchemaStmt`
+/// put it in the tree ([`Parser::parse_alter_forms`]).
+#[derive(Debug, Clone)]
+pub(in crate::parser) enum AlterTarget {
+    /// An `any_name` (`TYPE`, `DOMAIN`, `COLLATION`, `CONVERSION`,
+    /// `STATISTICS`, `TEXT SEARCH ...`): `object` is a `List` of `String`s.
+    AnyName(Vec<Node>),
+    /// A `name` (`SERVER`, `PUBLICATION`, `SUBSCRIPTION`, `FOREIGN DATA
+    /// WRAPPER`, `EXTENSION`, `EVENT TRIGGER`, `LANGUAGE`): `object` is a
+    /// `String`.
+    Name(String),
+    /// A `name` that `RenameStmt` holds in `subname` (`SCHEMA`,
+    /// `TABLESPACE`); `AlterOwnerStmt` holds it as a `String` `object`.
+    SubName(String),
+}
+
+impl AlterTarget {
+    fn object(&self) -> Node {
+        match self {
+            AlterTarget::AnyName(names) => list_node(names.clone()),
+            AlterTarget::Name(name) | AlterTarget::SubName(name) => string_node(name.clone()),
+        }
+    }
+}
+
+/// Which of `RENAME TO`, `OWNER TO` and `SET SCHEMA` an object takes.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::parser) struct AlterForms {
+    pub(in crate::parser) rename: bool,
+    pub(in crate::parser) owner: bool,
+    pub(in crate::parser) set_schema: bool,
+    /// The object has no other `ALTER` form (`SCHEMA`), so any other
+    /// token after its name is a syntax error, not Unsupported.
+    pub(in crate::parser) only: bool,
+}
+
+/// `RENAME TO`, `OWNER TO` and `SET SCHEMA` (a `TYPE`, `DOMAIN`,
+/// `COLLATION`, `CONVERSION`, `STATISTICS`).
+pub(in crate::parser) const ALL_FORMS: AlterForms = AlterForms {
+    rename: true,
+    owner: true,
+    set_schema: true,
+    only: false,
+};
+
+/// `CAS_*` bits of `ConstraintAttributeSpec` (gram.y 6098).
+const CAS_NOT_DEFERRABLE: u32 = 1 << 0;
+const CAS_DEFERRABLE: u32 = 1 << 1;
+const CAS_INITIALLY_IMMEDIATE: u32 = 1 << 2;
+const CAS_INITIALLY_DEFERRED: u32 = 1 << 3;
+const CAS_NOT_VALID: u32 = 1 << 4;
+const CAS_NO_INHERIT: u32 = 1 << 5;
+
+/// What a `ConstraintAttributeSpec` held
+/// ([`Parser::parse_constraint_attribute_spec`]): its bits and the
+/// location of its first element, for `processCASbits`' errors.
+///
+/// gram.y passes `@N` of the spec, which its `YYLLOC_DEFAULT` makes -1
+/// (the spec starts `EMPTY`), so PostgreSQL's error has no position; the
+/// oracle compares no error position, and this one is the spec's start.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::parser) struct CasBits {
+    bits: u32,
+    offset: usize,
+}
+
+/// Which flags a constraint takes from its `ConstraintAttributeSpec`
+/// (`processCASbits`, gram.y 19273: `NULL` for a flag it does not take).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::parser) struct CasTakes {
+    /// The name in the error (`CHECK`, `UNIQUE`, `PRIMARY KEY`,
+    /// `TRIGGER`, ...).
+    pub(in crate::parser) what: &'static str,
+    pub(in crate::parser) deferrable: bool,
+    pub(in crate::parser) not_valid: bool,
+    pub(in crate::parser) no_inherit: bool,
+}
+
+/// The flags `processCASbits` sets ([`CasBits::flags`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::parser) struct CasFlags {
+    pub(in crate::parser) deferrable: bool,
+    pub(in crate::parser) initdeferred: bool,
+    pub(in crate::parser) not_valid: bool,
+    pub(in crate::parser) no_inherit: bool,
+}
+
+impl CasBits {
+    /// `processCASbits(bits, @N, what, ...)`: each flag `takes` takes set
+    /// from the bits (`initdeferred` with `deferrable`), and the action's
+    /// error at the spec for a bit it does not take ("TRIGGER constraints
+    /// cannot be marked NOT VALID"), checked in the action's order.
+    pub(in crate::parser) fn flags(self, takes: CasTakes) -> Result<CasFlags> {
+        let error = |verb: &str| Error::Syntax {
+            message: format!("{} constraints cannot be marked {verb}", takes.what),
+            offset: self.offset,
+        };
+        let mut flags = CasFlags::default();
+        if self.bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0 {
+            if !takes.deferrable {
+                return Err(error("DEFERRABLE"));
+            }
+            flags.deferrable = true;
+        }
+        flags.initdeferred = self.bits & CAS_INITIALLY_DEFERRED != 0;
+        if self.bits & CAS_NOT_VALID != 0 {
+            if !takes.not_valid {
+                return Err(error("NOT VALID"));
+            }
+            flags.not_valid = true;
+        }
+        if self.bits & CAS_NO_INHERIT != 0 {
+            if !takes.no_inherit {
+                return Err(error("NO INHERIT"));
+            }
+            flags.no_inherit = true;
+        }
+        Ok(flags)
+    }
+
+    /// [`CasBits::flags`] into the `Constraint` `c`: `deferrable`,
+    /// `initdeferred`, `skip_validation` (`NOT VALID`) and `is_no_inherit`,
+    /// each only set (a flag already true stays true).
+    pub(in crate::parser) fn apply(self, c: &mut Constraint, takes: CasTakes) -> Result<()> {
+        let flags = self.flags(takes)?;
+        c.deferrable |= flags.deferrable;
+        c.initdeferred |= flags.initdeferred;
+        c.skip_validation |= flags.not_valid;
+        c.is_no_inherit |= flags.no_inherit;
+        Ok(())
+    }
 }
 
 /// What `CREATE [OR REPLACE] [OptTemp]` held, and the object keyword
@@ -418,36 +660,8 @@ impl<'a> Parser<'a> {
         if let Some(t) = self.peek().filter(|t| t.kind == TokenKind::LBracket) {
             return Err(self.syntax(Some(t)));
         }
-        let mut range_var = RangeVar {
-            inh: true,
-            relpersistence: "p".into(),
-            location,
-            ..RangeVar::default()
-        };
-        let count = names.len();
-        let mut names = names.into_iter();
-        match count {
-            1 => range_var.relname = names.next().unwrap_or_default(),
-            2 => {
-                range_var.schemaname = names.next().unwrap_or_default();
-                range_var.relname = names.next().unwrap_or_default();
-            }
-            3 => {
-                range_var.catalogname = names.next().unwrap_or_default();
-                range_var.schemaname = names.next().unwrap_or_default();
-                range_var.relname = names.next().unwrap_or_default();
-            }
-            _ => {
-                let all: Vec<String> = names.collect();
-                return Err(Error::Syntax {
-                    message: format!(
-                        "improper qualified name (too many dotted names): {}",
-                        all.join(".")
-                    ),
-                    offset: first.span.start,
-                });
-            }
-        }
+        let mut range_var = range_var_from_any_name(&names, location, first.span.start)?;
+        range_var.inh = true;
         Ok(range_var)
     }
 
@@ -900,29 +1114,7 @@ impl<'a> Parser<'a> {
     /// from this frame, which bounds its own nesting.
     pub(in crate::parser) fn parse_typename(&mut self) -> Result<TypeName> {
         let (mut type_name, modifiers) = self.parse_type_name()?;
-        if let Some(open) = self
-            .peek()
-            .filter(|t| modifiers && t.kind == TokenKind::LParen)
-        {
-            self.enter(open)?;
-            self.bump();
-            loop {
-                let item = self.parse_expr()?;
-                type_name.typmods.push(*item);
-                match self.peek() {
-                    Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) if t.kind == TokenKind::RParen => {
-                        self.bump();
-                        break;
-                    }
-                    // An `expr_list`: no `ORDER BY` (the oracle:
-                    // `SELECT 1::t(a ORDER BY b)`).
-                    Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
-                    t => return Err(self.after_type_modifier(t, false)),
-                }
-            }
-            self.leave();
-        }
+        self.parse_type_modifiers(&mut type_name, modifiers)?;
         type_name.array_bounds = self.parse_array_bounds()?;
         Ok(*type_name)
     }
@@ -987,9 +1179,14 @@ impl<'a> Parser<'a> {
 
     // ---- expressions in DDL -------------------------------------------
 
-    /// `'(' a_expr ')'` at the cursor (a `CHECK`, `USING`, `WITH CHECK` or
-    /// `WHEN` clause): the expression. A token after it that is not the
-    /// `)` is [`Parser::expr_follow_error`]'s.
+    /// `'(' a_expr ')'` at the cursor (a `CHECK`, `USING`, `WITH CHECK`,
+    /// `WHEN`, `GENERATED ... AS`, `SET EXPRESSION AS` clause, an index or
+    /// partition key element): the expression. A `,` right after it is a
+    /// syntax error: no `a_expr` goes on with a `,` outside brackets of
+    /// its own, and no such rule takes one (the oracle, at each caller:
+    /// `CHECK (a, b)`, `USING (a, b)`, `WHEN (x, y)`, `CREATE INDEX ON t
+    /// ((a, b))`, `PARTITION BY RANGE ((a, b))`). Any other token that is
+    /// not the `)` is [`Parser::expr_follow_error`]'s.
     pub(in crate::parser) fn parse_paren_a_expr(&mut self) -> Result<Node> {
         self.expect_token(TokenKind::LParen)?;
         let expr = self.parse_expr()?;
@@ -998,6 +1195,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(*expr)
             }
+            Some(t) if t.kind == TokenKind::Comma => Err(self.syntax(Some(t))),
             t => Err(self.expr_follow_error(t)),
         }
     }
@@ -1163,6 +1361,232 @@ impl<'a> Parser<'a> {
             }
             Some(t) => self.unsupported(t, "token after an expression"),
         }
+    }
+}
+
+impl Parser<'_> {
+    /// The byte offset of the cursor's token (or the end of input) as a
+    /// tree location.
+    pub(in crate::parser) fn cursor_location(&self) -> Result<i32> {
+        offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))
+    }
+
+    /// Unsupported at the cursor (or a syntax error at the end of input).
+    pub(in crate::parser) fn unsupported_here(&self, context: &str) -> Error {
+        match self.peek() {
+            Some(t) => self.unsupported(t, context),
+            None => self.syntax(None),
+        }
+    }
+
+    /// `opt_definition: WITH definition | EMPTY` (gram.y 4171). Only `WITH`
+    /// is the clause (`WITH_LA` is `WITH` before `TIME` or `ORDINALITY`,
+    /// which no `(` follows).
+    pub(in crate::parser) fn parse_opt_definition(&mut self) -> Result<Vec<Node>> {
+        if self.eat_keyword(PgToken::With) {
+            return self.parse_definition();
+        }
+        Ok(Vec::new())
+    }
+
+    /// `'(' columnList ')'` (gram.y 4317, `columnElem: ColId`): `String`
+    /// nodes.
+    pub(in crate::parser) fn parse_column_list(&mut self) -> Result<Vec<Node>> {
+        self.expect_token(TokenKind::LParen)?;
+        let list = self.parse_name_list()?;
+        self.expect_token(TokenKind::RParen)?;
+        Ok(list)
+    }
+
+    /// `opt_column_list: '(' columnList ')' | EMPTY` (gram.y 4312):
+    /// `String` nodes.
+    pub(in crate::parser) fn parse_opt_column_list(&mut self) -> Result<Vec<Node>> {
+        if !self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            return Ok(Vec::new());
+        }
+        self.parse_column_list()
+    }
+
+    /// `opt_type_modifiers: '(' expr_list ')' | EMPTY` (gram.y 14109) into
+    /// `type_name.typmods`, when the type takes modifiers (`modifiers`) and
+    /// a `(` is at the cursor. One nesting level; each modifier is a
+    /// [`Parser::parse_expr`], which bounds its own nesting.
+    pub(in crate::parser) fn parse_type_modifiers(
+        &mut self,
+        type_name: &mut TypeName,
+        modifiers: bool,
+    ) -> Result<()> {
+        let Some(open) = self
+            .peek()
+            .filter(|t| modifiers && t.kind == TokenKind::LParen)
+        else {
+            return Ok(());
+        };
+        self.enter(open)?;
+        self.bump();
+        loop {
+            let item = self.parse_expr()?;
+            type_name.typmods.push(*item);
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                // An `expr_list`: no `ORDER BY` (the oracle:
+                // `SELECT 1::t(a ORDER BY b)`).
+                Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
+                t => return Err(self.after_type_modifier(t, false)),
+            }
+        }
+        self.leave();
+        Ok(())
+    }
+
+    /// `ConstraintAttributeSpec` (gram.y 6098): `ConstraintAttributeElem`s
+    /// (gram.y 6127: `NOT DEFERRABLE`, `DEFERRABLE`, `INITIALLY
+    /// IMMEDIATE`, `INITIALLY DEFERRED`, `NOT VALID`, `NO INHERIT`) until a
+    /// token that starts none, each checked against the bits before it
+    /// (the action's errors at the element: `INITIALLY DEFERRED` with `NOT
+    /// DEFERRABLE`, and the conflicting pairs). Repeating an element is
+    /// valid (`DEFERRABLE DEFERRABLE`). `NO`, `NOT` and `INITIALLY` must go
+    /// on with their second keyword. For a table's constraints and a
+    /// constraint trigger; [`CasBits::flags`] is `processCASbits`.
+    pub(in crate::parser) fn parse_constraint_attribute_spec(&mut self) -> Result<CasBits> {
+        let offset = self.peek().map_or(self.sql.len(), |t| t.span.start);
+        let mut bits = 0;
+        while let Some(token) = self.peek() {
+            let next = keyword_id(self.peek_nth(1));
+            let bit = match keyword_id(Some(token)) {
+                Some(PgToken::Deferrable) => CAS_DEFERRABLE,
+                Some(PgToken::Not) => match next {
+                    Some(PgToken::Deferrable) => CAS_NOT_DEFERRABLE,
+                    Some(PgToken::Valid) => CAS_NOT_VALID,
+                    _ => return Err(self.syntax(self.peek_nth(1))),
+                },
+                Some(PgToken::Initially) => match next {
+                    Some(PgToken::Immediate) => CAS_INITIALLY_IMMEDIATE,
+                    Some(PgToken::Deferred) => CAS_INITIALLY_DEFERRED,
+                    _ => return Err(self.syntax(self.peek_nth(1))),
+                },
+                Some(PgToken::No) => match next {
+                    Some(PgToken::Inherit) => CAS_NO_INHERIT,
+                    _ => return Err(self.syntax(self.peek_nth(1))),
+                },
+                _ => break,
+            };
+            self.pos += if bit == CAS_DEFERRABLE { 1 } else { 2 };
+            let spec = bits | bit;
+            let both = |a: u32, b: u32| spec & (a | b) == (a | b);
+            let message = if both(CAS_NOT_DEFERRABLE, CAS_INITIALLY_DEFERRED) {
+                Some("constraint declared INITIALLY DEFERRED must be DEFERRABLE")
+            } else if both(CAS_NOT_DEFERRABLE, CAS_DEFERRABLE)
+                || both(CAS_INITIALLY_IMMEDIATE, CAS_INITIALLY_DEFERRED)
+            {
+                Some("conflicting constraint properties")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(Error::Syntax {
+                    message: message.into(),
+                    offset: token.span.start,
+                });
+            }
+            bits = spec;
+        }
+        Ok(CasBits { bits, offset })
+    }
+
+    /// `opt_no DEPENDS ON EXTENSION name` (gram.y 9880 to 9932, `opt_no`
+    /// 9944) at the cursor (`NO` or `DEPENDS`), after `ALTER <object>
+    /// <name>` (a routine, a trigger, an index, a materialized view): an
+    /// `AlterObjectDependsStmt` of `relation` and `object`, `remove` for
+    /// `NO`. After `NO` only `DEPENDS` may follow.
+    pub(in crate::parser) fn parse_depends_on_extension(
+        &mut self,
+        objtype: ObjectType,
+        relation: Option<RangeVar>,
+        object: Option<Node>,
+    ) -> Result<Node> {
+        let remove = self.eat_keyword(PgToken::No);
+        self.expect_kw(PgToken::Depends)?;
+        self.expect_kw(PgToken::On)?;
+        self.expect_kw(PgToken::Extension)?;
+        let extname = self.parse_col_id()?;
+        Ok(node_of(node::Node::AlterObjectDependsStmt(Box::new(
+            AlterObjectDependsStmt {
+                object_type: objtype.into(),
+                relation,
+                object: object.map(Box::new),
+                extname: Some(PgString { sval: extname }),
+                remove,
+            },
+        ))))
+    }
+
+    /// After `ALTER <object> <name>`: `RENAME TO name` (gram.y 9278,
+    /// `RenameStmt`), `OWNER TO RoleSpec` (gram.y 10290, `AlterOwnerStmt`)
+    /// or `SET SCHEMA name` (gram.y 9954, `AlterObjectSchemaStmt`), each
+    /// only if `forms` names it, and then the end of the statement. Any
+    /// other token there may start an `ALTER` form not built here (`ALTER
+    /// TYPE a ADD ATTRIBUTE`, `ALTER SERVER s OPTIONS (...)`), so it is
+    /// Unsupported, and so is a form the object does not take; with
+    /// `forms.only` both are syntax errors.
+    ///
+    /// The oracle (`ALTER SCHEMA a RENAME TO b`, `ALTER SERVER a RENAME TO
+    /// b`, `ALTER TYPE a OWNER TO r`): `RenameStmt` holds the name in
+    /// `subname` for `SCHEMA` and `TABLESPACE`, else as `object`
+    /// ([`rename_stmt`]'s defaults otherwise).
+    pub(in crate::parser) fn parse_alter_forms(
+        &mut self,
+        kind: ObjectType,
+        target: AlterTarget,
+        forms: AlterForms,
+    ) -> Result<Node> {
+        let first = keyword_id(self.peek());
+        let second = keyword_id(self.peek_nth(1));
+        let stmt = match (first, second) {
+            (Some(PgToken::Rename), Some(PgToken::To)) if forms.rename => {
+                self.pos += 2;
+                let newname = self.parse_col_id()?;
+                let mut stmt = rename_stmt(kind, newname);
+                match &target {
+                    AlterTarget::SubName(name) => stmt.subname = name.clone(),
+                    _ => stmt.object = Some(Box::new(target.object())),
+                }
+                return self.finish_stmt().map(|()| rename_node(stmt));
+            }
+            (Some(PgToken::Owner), _) if forms.owner => {
+                self.bump();
+                self.expect_kw(PgToken::To)?;
+                let newowner = self.parse_role_spec()?;
+                node::Node::AlterOwnerStmt(Box::new(AlterOwnerStmt {
+                    object_type: kind.into(),
+                    relation: None,
+                    object: Some(Box::new(target.object())),
+                    newowner: Some(newowner),
+                }))
+            }
+            (Some(PgToken::Set), Some(PgToken::Schema)) if forms.set_schema => {
+                self.pos += 2;
+                let newschema = self.parse_col_id()?;
+                node::Node::AlterObjectSchemaStmt(Box::new(AlterObjectSchemaStmt {
+                    object_type: kind.into(),
+                    relation: None,
+                    object: Some(Box::new(target.object())),
+                    newschema,
+                    missing_ok: false,
+                }))
+            }
+            (Some(PgToken::Rename | PgToken::Set), _) if forms.only => {
+                return Err(self.syntax(self.peek_nth(1)))
+            }
+            _ if forms.only => return Err(self.syntax(self.peek())),
+            _ => return Err(self.unsupported_here("ALTER form")),
+        };
+        self.finish_stmt()?;
+        Ok(node_of(stmt))
     }
 }
 

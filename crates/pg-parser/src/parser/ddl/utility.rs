@@ -27,15 +27,14 @@ mod txn;
 
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
-use crate::parser::ddl::common::{is_op, keyword_id, string_node};
+use crate::parser::ddl::common::{int_const, is_op, keyword_id, string_node};
 use crate::parser::ddl::set::{follows_var_name_at, string_const, variable_set, variable_set_node};
 use crate::parser::expr::{class, Class};
 use crate::parser::names::is_col_id;
 use crate::parser::{is_keyword, offset_i32, Parser};
 use crate::protobuf::{
-    a_const, node, AConst, AlterSystemStmt, ConstraintsSetStmt, DiscardMode, DiscardStmt, Integer,
-    Node, ParamRef, Token as PgToken, TypeCast, TypeName, VariableSetKind, VariableSetStmt,
-    VariableShowStmt,
+    node, AlterSystemStmt, ConstraintsSetStmt, DiscardMode, DiscardStmt, Node, ParamRef,
+    Token as PgToken, TypeCast, TypeName, VariableSetKind, VariableSetStmt, VariableShowStmt,
 };
 
 /// `INTERVAL_MASK(HOUR)` and `INTERVAL_MASK(MINUTE)` (PostgreSQL's
@@ -49,17 +48,6 @@ const INTERVAL_FULL_RANGE: i32 = 0x7FFF;
 
 /// The message of the `zone_value` action's error (gram.y 1858).
 const ZONE_INTERVAL: &str = "time zone interval must be HOUR or HOUR TO MINUTE";
-
-/// `makeIntConst(ival, location)`: an integer `A_Const`.
-fn int_const(ival: i32, location: i32) -> Node {
-    Node {
-        node: Some(node::Node::AConst(AConst {
-            isnull: false,
-            location,
-            val: Some(a_const::Val::Ival(Integer { ival })),
-        })),
-    }
-}
 
 /// A `ParamRef` node (libpg_query's patch 01 `makeParamRef`).
 fn param_ref(number: i32, location: i32) -> Node {

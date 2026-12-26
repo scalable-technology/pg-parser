@@ -958,6 +958,9 @@ fn paren_a_expr_and_its_follow_errors() {
     assert_eq!(rest.as_deref(), Some("x"));
     syntax_at("CHECK (1 2)", 1, 9, |p| p.parse_paren_a_expr());
     syntax_at("CHECK (a and, b)", 1, 9, |p| p.parse_paren_a_expr());
+    // No rule takes a `,` after the expression (the oracle: `CHECK (a,
+    // b)`, `CREATE POLICY p ON t USING (a, b)`, `WHEN (x, y)`).
+    syntax_at("CHECK (a, b)", 1, 8, |p| p.parse_paren_a_expr());
     syntax_at("CHECK (a", 1, 8, |p| p.parse_paren_a_expr());
     syntax_at("CHECK 1", 1, 6, |p| p.parse_paren_a_expr());
     let (result, _) = run("CHECK (a b)", 1, |p| p.parse_paren_a_expr());

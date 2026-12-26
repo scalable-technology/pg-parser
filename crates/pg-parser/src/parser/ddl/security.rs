@@ -30,41 +30,18 @@ mod grant;
 
 use super::super::{offset_i32, Parser};
 use super::common::{
-    def_elem_node, is_op, keyword_id, list_node, make_def_elem, role_spec_node, string_node,
+    boolean_node, def_elem_node, drop_stmt, integer_node, is_ident, is_op, keyword_id, list_node,
+    make_def_elem, rename_node, rename_stmt, role_spec_node, string_node,
 };
 use super::set::follows_var_name_at;
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, AlterDatabaseRefreshCollStmt, AlterDatabaseSetStmt, AlterDatabaseStmt, AlterOwnerStmt,
-    AlterPolicyStmt, AlterRoleSetStmt, AlterRoleStmt, Boolean, CreatePolicyStmt, CreateRoleStmt,
-    DropBehavior, DropOwnedStmt, DropRoleStmt, DropStmt, Integer, Node, ObjectType, ParamRef,
-    ReassignOwnedStmt, RenameStmt, RoleSpec, RoleSpecType, RoleStmtType, Token as PgToken,
+    AlterPolicyStmt, AlterRoleSetStmt, AlterRoleStmt, CreatePolicyStmt, CreateRoleStmt,
+    DropOwnedStmt, DropRoleStmt, Node, ObjectType, ParamRef, ReassignOwnedStmt, RenameStmt,
+    RoleSpec, RoleSpecType, RoleStmtType, Token as PgToken,
 };
-
-/// `makeBoolean(value)`: a `Boolean` node.
-pub(in crate::parser) fn boolean_node(boolval: bool) -> Node {
-    Node {
-        node: Some(node::Node::Boolean(Boolean { boolval })),
-    }
-}
-
-/// `makeInteger(ival)`: an `Integer` node.
-fn integer_node(ival: i32) -> Node {
-    Node {
-        node: Some(node::Node::Integer(Integer { ival })),
-    }
-}
-
-/// Whether `token` is gram.y's `IDENT`: a plain, quoted or `U&"..."`
-/// identifier, never a keyword (`superuser` is an IDENT; `INHERIT` and
-/// `PASSWORD` are keywords).
-pub(in crate::parser) fn is_ident(token: &Token) -> bool {
-    matches!(
-        token.kind,
-        TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::UnicodeQuotedIdent
-    )
-}
 
 /// The `DefElem` name and `Boolean` value of a role option written as an
 /// `IDENT` (`AlterOptRoleElem: IDENT`, gram.y 1250), by its value: the
@@ -90,11 +67,6 @@ fn ident_role_option(name: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// The byte offset of the token at the cursor, or of the end of input.
-fn here(parser: &Parser<'_>) -> Result<i32> {
-    offset_i32(parser.peek().map_or(parser.sql.len(), |t| t.span.start))
-}
-
 /// Whether `USER MAPPING` starts `n` tokens past the cursor (at `USER`):
 /// `MAPPING` and then `FOR` or `IF`. `USER mapping` before anything else
 /// is the role named `mapping` (the oracle: `CREATE USER mapping`, `DROP
@@ -106,28 +78,6 @@ fn at_user_mapping(parser: &Parser<'_>, n: usize) -> bool {
             keyword_id(parser.peek_nth(n + 2)),
             Some(PgToken::For | PgToken::IfP)
         )
-}
-
-/// A `RenameStmt` of `rename_type`, with the fields gram.y does not set at
-/// their zero (`relation_type` is `OBJECT_ACCESS_METHOD`, `behavior`
-/// `DROP_RESTRICT`: the oracle).
-fn rename_stmt(rename_type: ObjectType, subname: String, newname: String) -> RenameStmt {
-    RenameStmt {
-        rename_type: rename_type.into(),
-        relation_type: ObjectType::ObjectAccessMethod.into(),
-        relation: None,
-        object: None,
-        subname,
-        newname,
-        behavior: DropBehavior::DropRestrict.into(),
-        missing_ok: false,
-    }
-}
-
-fn rename_node(stmt: RenameStmt) -> Node {
-    Node {
-        node: Some(node::Node::RenameStmt(Box::new(stmt))),
-    }
 }
 
 impl<'a> Parser<'a> {
@@ -415,11 +365,10 @@ impl<'a> Parser<'a> {
         self.expect_kw(PgToken::To)?;
         let newname = self.parse_role_id()?;
         self.finish_stmt()?;
-        Ok(rename_node(rename_stmt(
-            ObjectType::ObjectRole,
+        Ok(rename_node(RenameStmt {
             subname,
-            newname,
-        )))
+            ..rename_stmt(ObjectType::ObjectRole, newname)
+        }))
     }
 
     /// `ALTER GROUP`, the cursor at `GROUP`: `RoleId RENAME TO RoleId`
@@ -441,7 +390,7 @@ impl<'a> Parser<'a> {
         };
         self.bump();
         self.expect_kw(PgToken::User)?;
-        let location = here(self)?;
+        let location = self.cursor_location()?;
         let members = self.parse_role_list()?;
         self.finish_stmt()?;
         let option = make_def_elem("rolemembers".into(), Some(list_node(members)), location);
@@ -579,39 +528,21 @@ impl<'a> Parser<'a> {
     /// `RowSecurityOptionalExpr RowSecurityOptionalWithCheck` (gram.y 5819,
     /// 5824): `[USING '(' a_expr ')'] [WITH CHECK '(' a_expr ')']`. `WITH`
     /// must have `CHECK` after it. Each expression is
-    /// [`Parser::parse_policy_expr`]'s.
+    /// [`Parser::parse_paren_a_expr`]'s, which bounds its own nesting
+    /// ([`Parser::parse_expr`]) and rejects a `,` after the expression.
     fn parse_policy_exprs(&mut self) -> Result<PolicyExprs> {
         let qual = if self.eat_keyword(PgToken::Using) {
-            Some(self.parse_policy_expr()?)
+            Some(Box::new(self.parse_paren_a_expr()?))
         } else {
             None
         };
         let with_check = if self.eat_keyword(PgToken::With) {
             self.expect_kw(PgToken::Check)?;
-            Some(self.parse_policy_expr()?)
+            Some(Box::new(self.parse_paren_a_expr()?))
         } else {
             None
         };
         Ok((qual, with_check))
-    }
-
-    /// `'(' a_expr ')'` of a policy (gram.y 5820, 5825): as
-    /// [`Parser::parse_paren_a_expr`], which bounds its own nesting
-    /// ([`Parser::parse_expr`]), and a `,` right after the expression is a
-    /// syntax error: no `a_expr` goes on with a `,` outside brackets of its
-    /// own, and the rule takes none (the oracle: `USING (a, b)`; the shared
-    /// helper is Unsupported there).
-    fn parse_policy_expr(&mut self) -> Result<Box<Node>> {
-        self.expect_token(TokenKind::LParen)?;
-        let expr = self.parse_expr()?;
-        match self.peek() {
-            Some(t) if t.kind == TokenKind::RParen => {
-                self.bump();
-                Ok(expr)
-            }
-            Some(t) if t.kind == TokenKind::Comma => Err(self.syntax(Some(t))),
-            t => Err(self.expr_follow_error(t)),
-        }
     }
 
     /// `ALTER POLICY`, the cursor at `POLICY`:
@@ -633,10 +564,12 @@ impl<'a> Parser<'a> {
             self.expect_kw(PgToken::To)?;
             let newname = self.parse_col_id()?;
             self.finish_stmt()?;
-            let mut stmt = rename_stmt(ObjectType::ObjectPolicy, policy_name, newname);
-            stmt.relation = Some(table);
-            stmt.missing_ok = missing_ok;
-            return Ok(rename_node(stmt));
+            return Ok(rename_node(RenameStmt {
+                relation: Some(table),
+                subname: policy_name,
+                missing_ok,
+                ..rename_stmt(ObjectType::ObjectPolicy, newname)
+            }));
         }
         if missing_ok {
             return Err(self.syntax(self.peek()));
@@ -674,15 +607,13 @@ impl<'a> Parser<'a> {
         object.push(string_node(name));
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
-        Ok(Node {
-            node: Some(node::Node::DropStmt(DropStmt {
-                objects: vec![list_node(object)],
-                remove_type: ObjectType::ObjectPolicy.into(),
-                behavior: behavior.into(),
-                missing_ok,
-                concurrent: false,
-            })),
-        })
+        Ok(drop_stmt(
+            ObjectType::ObjectPolicy,
+            vec![list_node(object)],
+            behavior,
+            missing_ok,
+            false,
+        ))
     }
 
     // ---- ALTER DATABASE --------------------------------------------------
@@ -709,7 +640,7 @@ impl<'a> Parser<'a> {
                 if next == Some(PgToken::Tablespace) && !follows_var_name_at(self, 2) =>
             {
                 self.pos += 2;
-                let location = here(self)?;
+                let location = self.cursor_location()?;
                 let tablespace = self.parse_col_id()?;
                 self.finish_stmt()?;
                 let option =
@@ -731,11 +662,10 @@ impl<'a> Parser<'a> {
                 self.expect_kw(PgToken::To)?;
                 let newname = self.parse_col_id()?;
                 self.finish_stmt()?;
-                Ok(rename_node(rename_stmt(
-                    ObjectType::ObjectDatabase,
-                    dbname,
-                    newname,
-                )))
+                Ok(rename_node(RenameStmt {
+                    subname: dbname,
+                    ..rename_stmt(ObjectType::ObjectDatabase, newname)
+                }))
             }
             Some(PgToken::Owner) if next == Some(PgToken::To) => {
                 self.pos += 2;

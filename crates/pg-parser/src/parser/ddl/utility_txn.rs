@@ -7,10 +7,9 @@
 //! `location` is -1, except the savepoint forms (at the savepoint's name)
 //! and the two-phase forms (at the `gid` string).
 
-use super::int_const;
 use crate::error::Result;
 use crate::lexer::TokenKind;
-use crate::parser::ddl::common::{def_elem_node, keyword_id, make_def_elem};
+use crate::parser::ddl::common::{def_elem_node, int_const, keyword_id, make_def_elem};
 use crate::parser::ddl::set::string_const;
 use crate::parser::names::is_col_id;
 use crate::parser::{is_keyword, offset_i32, Parser};

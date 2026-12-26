@@ -42,18 +42,13 @@ mod table_tests;
 use super::super::expr::starts_no_expression;
 use super::super::names::{is_col_id, is_non_reserved_word};
 use super::super::{is_keyword, offset_i32, Parser};
-use super::common::{keyword_id, range_var_node};
+use super::common::{keyword_id, node_of, range_var_node};
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, CreateForeignTableStmt, CreateStmt, Integer, Node, OnCommitAction, PartitionBoundSpec,
+    node, CreateForeignTableStmt, CreateStmt, Node, OnCommitAction, PartitionBoundSpec,
     PartitionElem, PartitionSpec, PartitionStrategy, Token as PgToken, TypeName,
 };
-
-/// A `Node` of `inner`.
-pub(in crate::parser) fn node_of(inner: node::Node) -> Node {
-    Node { node: Some(inner) }
-}
 
 impl Parser<'_> {
     /// A table statement at the cursor (its first token, `CREATE` or
@@ -133,7 +128,7 @@ impl Parser<'_> {
             }
             _ if is_keyword(token, PgToken::Of) => {
                 self.bump();
-                let location = self.table_cursor_location()?;
+                let location = self.cursor_location()?;
                 let names = self.parse_any_name_nodes()?;
                 stmt.of_typename = Some(type_name_from_names(names, location));
                 stmt.table_elts = self.table_opt_typed_table_element_list()?;
@@ -208,12 +203,6 @@ impl Parser<'_> {
                 options,
             },
         )))
-    }
-
-    /// The byte offset of the cursor's token (or the end of input) as a
-    /// tree location.
-    pub(in crate::parser) fn table_cursor_location(&self) -> Result<i32> {
-        offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))
     }
 
     /// `OptInherit: INHERITS '(' qualified_name_list ')' | EMPTY` (gram.y
@@ -508,9 +497,4 @@ pub(in crate::parser) fn type_name_from_names(names: Vec<Node>, location: i32) -
         location,
         ..TypeName::default()
     }
-}
-
-/// An `Integer` as a `Node`.
-pub(in crate::parser) fn integer_node(ival: i32) -> Node {
-    node_of(node::Node::Integer(Integer { ival }))
 }

@@ -10,9 +10,6 @@
 //! CHARACTERISTICS`) are the utility family's
 //! ([`Parser::parse_set_special`]).
 
-// The M4a family slices call these; until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::super::names::{is_col_id, is_non_reserved_word};
 use super::super::{is_keyword, offset_i32, Parser};
 use super::common::{is_op, keyword_id};

@@ -46,7 +46,7 @@ fn deep_expressions_in_table_statements_are_bounded_on_a_small_stack() {
         ("ALTER TABLE t ALTER a TYPE int USING ", ""),
         ("ALTER TABLE t ADD CHECK (", ")"),
         // The DEFAULT that ends at the end of input or at COLLATE is read
-        // twice (table_column.rs, `table_default_b_expr`): both bounded.
+        // twice (common.rs, `parse_default_b_expr`): both bounded.
         ("ALTER TABLE t ADD a int DEFAULT ", ""),
         ("CREATE TABLE t (a text DEFAULT ", " COLLATE \"C\")"),
     ];

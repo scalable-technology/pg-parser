@@ -11,8 +11,10 @@
 
 use super::super::super::names::is_col_id;
 use super::super::super::{offset_i32, Parser};
-use super::super::common::{keyword_id, string_node};
-use super::{range_var_from_any_name, stmt_node, AlterTarget, ALL_FORMS};
+use super::super::common::{
+    keyword_id, node_of, range_var_from_any_name, rename_node, rename_stmt, string_node,
+    AlterTarget, ALL_FORMS,
+};
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
@@ -54,7 +56,7 @@ impl Parser<'_> {
         let (names, location, offset) = self.parse_any_name_located()?;
         let defnames: Vec<Node> = names.iter().cloned().map(string_node).collect();
         let define = |definition| {
-            stmt_node(node::Node::DefineStmt(DefineStmt {
+            node_of(node::Node::DefineStmt(DefineStmt {
                 kind: ObjectType::ObjectType.into(),
                 oldstyle: false,
                 defnames: defnames.clone(),
@@ -122,7 +124,7 @@ impl Parser<'_> {
             }
         };
         self.finish_stmt()?;
-        Ok(stmt_node(stmt))
+        Ok(node_of(stmt))
     }
 
     /// `TableFuncElement: ColId Typename opt_collate_clause` (gram.y
@@ -143,7 +145,7 @@ impl Parser<'_> {
             }
             _ => None,
         };
-        Ok(stmt_node(node::Node::ColumnDef(Box::new(ColumnDef {
+        Ok(node_of(node::Node::ColumnDef(Box::new(ColumnDef {
             colname,
             type_name: Some(type_name),
             is_local: true,
@@ -228,16 +230,13 @@ impl Parser<'_> {
                 let behavior = self.parse_opt_drop_behavior();
                 self.finish_stmt()?;
                 let relation = range_var_from_any_name(&names, location, offset)?;
-                return Ok(stmt_node(node::Node::RenameStmt(Box::new(RenameStmt {
-                    rename_type: ObjectType::ObjectAttribute.into(),
+                return Ok(rename_node(RenameStmt {
                     relation_type: ObjectType::ObjectType.into(),
                     relation: Some(relation),
-                    object: None,
                     subname,
-                    newname,
                     behavior: behavior.into(),
-                    missing_ok: false,
-                }))));
+                    ..rename_stmt(ObjectType::ObjectAttribute, newname)
+                }));
             }
             _ => {
                 let target = AlterTarget::AnyName(type_name());
@@ -245,7 +244,7 @@ impl Parser<'_> {
             }
         };
         self.finish_stmt()?;
-        Ok(stmt_node(stmt))
+        Ok(node_of(stmt))
     }
 
     /// `CreateDomainStmt: CREATE DOMAIN any_name opt_as Typename
@@ -280,7 +279,7 @@ impl Parser<'_> {
             }
             constraints.push(self.parse_domain_constraint()?);
         }
-        Ok(stmt_node(node::Node::CreateDomainStmt(Box::new(
+        Ok(node_of(node::Node::CreateDomainStmt(Box::new(
             CreateDomainStmt {
                 domainname,
                 type_name: Some(type_name),
@@ -376,7 +375,7 @@ impl Parser<'_> {
             constraint.location = offset_i32(token.span.start)?;
         }
         constraint.contype = contype.into();
-        Ok(stmt_node(node::Node::Constraint(Box::new(constraint))))
+        Ok(node_of(node::Node::Constraint(Box::new(constraint))))
     }
 
     /// `ALTER DOMAIN any_name` (the cursor past `DOMAIN`) and `RENAME TO`,

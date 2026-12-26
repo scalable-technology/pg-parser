@@ -16,9 +16,8 @@
 use super::super::super::names::{is_col_id, is_col_label, is_type_func_name_keyword};
 use super::super::super::{offset_i32, Parser};
 use super::super::common::{
-    def_elem_node, keyword_id, list_node, make_def_elem, role_spec_node, string_node,
+    boolean_node, def_elem_node, keyword_id, list_node, make_def_elem, role_spec_node, string_node,
 };
-use super::boolean_node;
 use crate::error::Result;
 use crate::lexer::TokenKind;
 use crate::protobuf::{
@@ -198,7 +197,7 @@ impl<'a> Parser<'a> {
         }
         self.eat_keyword(PgToken::Privileges);
         if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
-            let cols = self.parse_column_list_in_parens()?;
+            let cols = self.parse_column_list()?;
             return Ok((vec![access_priv_node(String::new(), cols)], true));
         }
         Ok((Vec::new(), true))
@@ -236,20 +235,11 @@ impl<'a> Parser<'a> {
             _ => return Err(self.syntax(Some(token))),
         };
         let cols = if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
-            self.parse_column_list_in_parens()?
+            self.parse_column_list()?
         } else {
             Vec::new()
         };
         Ok(access_priv_node(priv_name, cols))
-    }
-
-    /// `'(' columnList ')'` (gram.y 4126, `columnElem: ColId`): `String`
-    /// nodes.
-    fn parse_column_list_in_parens(&mut self) -> Result<Vec<Node>> {
-        self.expect_token(TokenKind::LParen)?;
-        let cols = self.parse_name_list()?;
-        self.expect_token(TokenKind::RParen)?;
-        Ok(cols)
     }
 
     /// `privilege_target` (gram.y 7696) at the cursor.

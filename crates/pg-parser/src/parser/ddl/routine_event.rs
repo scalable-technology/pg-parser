@@ -10,15 +10,22 @@
 use crate::error::Result;
 use crate::lexer::TokenKind;
 use crate::parser::ddl::common::{
-    def_elem_node, keyword_id, list_node, make_def_elem, string_node,
+    def_elem_node, keyword_id, list_node, make_def_elem, string_node, AlterForms, AlterTarget,
 };
 use crate::parser::{offset_i32, Parser};
 use crate::protobuf::{
-    node, AlterEventTrigStmt, AlterOwnerStmt, CreateEventTrigStmt, Node, ObjectType,
-    Token as PgToken,
+    node, AlterEventTrigStmt, CreateEventTrigStmt, Node, ObjectType, Token as PgToken,
 };
 
-use super::rename_stmt;
+/// `RENAME TO name` or `OWNER TO RoleSpec`, and no other form: an event
+/// trigger's and a language's ([`Parser::parse_alter_forms`]; anything
+/// else after the name is a syntax error there).
+const RENAME_OWNER: AlterForms = AlterForms {
+    rename: true,
+    owner: true,
+    set_schema: false,
+    only: true,
+};
 
 impl<'a> Parser<'a> {
     /// `CreateEventTrigStmt` (gram.y 6145) with the cursor at `EVENT`:
@@ -113,7 +120,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 "D"
             }
-            _ => return self.parse_rename_or_owner(ObjectType::ObjectEventTrigger, trigname),
+            _ => {
+                return self.parse_alter_forms(
+                    ObjectType::ObjectEventTrigger,
+                    AlterTarget::Name(trigname),
+                    RENAME_OWNER,
+                )
+            }
         };
         self.finish_stmt()?;
         Ok(Node {
@@ -131,43 +144,10 @@ impl<'a> Parser<'a> {
         self.eat_keyword(PgToken::Procedural);
         self.expect_kw(PgToken::Language)?;
         let name = self.parse_col_id()?;
-        self.parse_rename_or_owner(ObjectType::ObjectLanguage, name)
-    }
-
-    /// `RENAME TO name` (a `RenameStmt`) or `OWNER TO RoleSpec` (an
-    /// `AlterOwnerStmt`) of the object named `name`, its `object` a
-    /// `String`, then the end of the statement. Anything else is a syntax
-    /// error at it.
-    fn parse_rename_or_owner(&mut self, objtype: ObjectType, name: String) -> Result<Node> {
-        let stmt = match keyword_id(self.peek()) {
-            Some(PgToken::Rename) => {
-                self.bump();
-                self.expect_kw(PgToken::To)?;
-                let newname = self.parse_col_id()?;
-                rename_stmt(
-                    objtype,
-                    None,
-                    Some(string_node(name)),
-                    String::new(),
-                    newname,
-                )
-            }
-            Some(PgToken::Owner) => {
-                self.bump();
-                self.expect_kw(PgToken::To)?;
-                let newowner = self.parse_role_spec()?;
-                Node {
-                    node: Some(node::Node::AlterOwnerStmt(Box::new(AlterOwnerStmt {
-                        object_type: objtype.into(),
-                        relation: None,
-                        object: Some(Box::new(string_node(name))),
-                        newowner: Some(newowner),
-                    }))),
-                }
-            }
-            _ => return Err(self.syntax(self.peek())),
-        };
-        self.finish_stmt()?;
-        Ok(stmt)
+        self.parse_alter_forms(
+            ObjectType::ObjectLanguage,
+            AlterTarget::Name(name),
+            RENAME_OWNER,
+        )
     }
 }

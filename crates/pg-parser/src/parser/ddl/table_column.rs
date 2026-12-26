@@ -12,24 +12,15 @@
 use super::super::super::names::{is_col_id, is_col_label};
 use super::super::super::{is_keyword, offset_i32, Parser};
 use super::super::common::{
-    def_elem_node, keyword_id, make_def_elem, make_def_elem_extended, starts_col_constraint,
-    string_node,
+    def_elem_node, keyword_id, make_def_elem, make_def_elem_extended, node_of,
+    starts_col_constraint, string_node, CasTakes,
 };
-use super::node_of;
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
     node, CollateClause, ColumnDef, ConstrType, Constraint, DefElemAction, Node, TableLikeClause,
     Token as PgToken,
 };
-
-/// `CAS_*` bits of `ConstraintAttributeSpec` (gram.y 6098).
-const CAS_NOT_DEFERRABLE: u32 = 1 << 0;
-const CAS_DEFERRABLE: u32 = 1 << 1;
-const CAS_INITIALLY_IMMEDIATE: u32 = 1 << 2;
-const CAS_INITIALLY_DEFERRED: u32 = 1 << 3;
-const CAS_NOT_VALID: u32 = 1 << 4;
-const CAS_NO_INHERIT: u32 = 1 << 5;
 
 /// `CREATE_TABLE_LIKE_ALL` (`PG_INT32_MAX`).
 const LIKE_ALL: u32 = 0x7FFF_FFFF;
@@ -52,59 +43,6 @@ pub(in crate::parser) fn constraint_node(c: Constraint) -> Node {
 /// A `ColumnDef` as a `Node`.
 pub(in crate::parser) fn column_def_node(c: ColumnDef) -> Node {
     node_of(node::Node::ColumnDef(Box::new(c)))
-}
-
-/// What a `ConstraintAttributeSpec` held: its bits and the location of
-/// its first element (`@N`), for `processCASbits`' errors.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::parser) struct CasBits {
-    bits: u32,
-    offset: usize,
-}
-
-/// Which flags a constraint takes from its `ConstraintAttributeSpec`
-/// (`processCASbits`, gram.y 19273: `NULL` for a flag it does not take).
-#[derive(Debug, Clone, Copy)]
-pub(in crate::parser) struct CasTakes {
-    /// The name in the error (`CHECK`, `UNIQUE`, `PRIMARY KEY`, ...).
-    pub(in crate::parser) what: &'static str,
-    pub(in crate::parser) deferrable: bool,
-    pub(in crate::parser) not_valid: bool,
-    pub(in crate::parser) no_inherit: bool,
-}
-
-impl CasBits {
-    /// `processCASbits(bits, @N, what, ...)` into `c`: each flag it takes
-    /// set from the bits (`initdeferred` with `deferrable`), and the
-    /// action's error at the spec for a bit it does not take.
-    pub(in crate::parser) fn apply(self, c: &mut Constraint, takes: CasTakes) -> Result<()> {
-        let error = |verb: &str| Error::Syntax {
-            message: format!("{} constraints cannot be marked {verb}", takes.what),
-            offset: self.offset,
-        };
-        if self.bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0 {
-            if !takes.deferrable {
-                return Err(error("DEFERRABLE"));
-            }
-            c.deferrable = true;
-        }
-        if self.bits & CAS_INITIALLY_DEFERRED != 0 {
-            c.initdeferred = true;
-        }
-        if self.bits & CAS_NOT_VALID != 0 {
-            if !takes.not_valid {
-                return Err(error("NOT VALID"));
-            }
-            c.skip_validation = true;
-        }
-        if self.bits & CAS_NO_INHERIT != 0 {
-            if !takes.no_inherit {
-                return Err(error("NO INHERIT"));
-            }
-            c.is_no_inherit = true;
-        }
-        Ok(())
-    }
 }
 
 impl Parser<'_> {
@@ -248,7 +186,7 @@ impl Parser<'_> {
     /// name; `is_local` true, the `COLLATE` clause out of the constraint
     /// list (`SplitColQualList`).
     pub(in crate::parser) fn table_column_def(&mut self) -> Result<ColumnDef> {
-        let location = self.table_cursor_location()?;
+        let location = self.cursor_location()?;
         let colname = self.parse_col_id()?;
         let type_name = self.parse_typename()?;
         let storage_name = self.table_opt_storage_like(PgToken::Storage)?;
@@ -272,7 +210,7 @@ impl Parser<'_> {
     /// `columnOptions` (gram.y 3794): `ColId ColQualList` or `ColId WITH
     /// OPTIONS ColQualList`, a `ColumnDef` with no type.
     fn table_column_options(&mut self) -> Result<Node> {
-        let location = self.table_cursor_location()?;
+        let location = self.cursor_location()?;
         let colname = self.parse_col_id()?;
         if self.at_keyword(PgToken::With)
             && self
@@ -415,7 +353,7 @@ impl Parser<'_> {
                 self.bump();
                 let mut c = constraint(ConstrType::ConstrUnique, location);
                 c.nulls_not_distinct = self.table_opt_unique_null_treatment()?;
-                c.options = self.table_opt_definition()?;
+                c.options = self.parse_opt_definition()?;
                 c.indexspace = self.table_opt_cons_table_space()?;
                 Ok(c)
             }
@@ -423,7 +361,7 @@ impl Parser<'_> {
                 self.bump();
                 self.expect_kw(PgToken::Key)?;
                 let mut c = constraint(ConstrType::ConstrPrimary, location);
-                c.options = self.table_opt_definition()?;
+                c.options = self.parse_opt_definition()?;
                 c.indexspace = self.table_opt_cons_table_space()?;
                 Ok(c)
             }
@@ -472,7 +410,7 @@ impl Parser<'_> {
                 self.bump();
                 let mut c = constraint(ConstrType::ConstrForeign, location);
                 c.pktable = Some(self.parse_qualified_name()?);
-                c.pk_attrs = self.table_opt_column_list()?;
+                c.pk_attrs = self.parse_opt_column_list()?;
                 self.table_fk_tail(&mut c)?;
                 c.initially_valid = true;
                 Ok(c)
@@ -519,14 +457,6 @@ impl Parser<'_> {
         Ok(not)
     }
 
-    /// `opt_definition: WITH definition | EMPTY` (gram.y 8777).
-    fn table_opt_definition(&mut self) -> Result<Vec<Node>> {
-        if self.eat_keyword(PgToken::With) {
-            return self.parse_definition();
-        }
-        Ok(Vec::new())
-    }
-
     /// `OptConsTableSpace: USING INDEX TABLESPACE name | EMPTY` (gram.y
     /// 4570).
     fn table_opt_cons_table_space(&mut self) -> Result<String> {
@@ -537,23 +467,6 @@ impl Parser<'_> {
         self.expect_kw(PgToken::Index)?;
         self.expect_kw(PgToken::Tablespace)?;
         self.parse_col_id()
-    }
-
-    /// `opt_column_list: '(' columnList ')' | EMPTY` (gram.y 4312):
-    /// `String` nodes.
-    fn table_opt_column_list(&mut self) -> Result<Vec<Node>> {
-        if !self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
-            return Ok(Vec::new());
-        }
-        self.table_column_list()
-    }
-
-    /// `'(' columnList ')'` (gram.y 4317): `String` nodes.
-    fn table_column_list(&mut self) -> Result<Vec<Node>> {
-        self.expect_token(TokenKind::LParen)?;
-        let list = self.parse_name_list()?;
-        self.expect_token(TokenKind::RParen)?;
-        Ok(list)
     }
 
     /// `key_match key_actions` (gram.y 4339, 4376) into `c`:
@@ -636,7 +549,7 @@ impl Parser<'_> {
                     _ => return Err(self.syntax(self.peek())),
                 };
                 self.bump();
-                return Ok((action, self.table_opt_column_list()?));
+                return Ok((action, self.parse_opt_column_list()?));
             }
             _ => return Err(self.syntax(self.peek())),
         };
@@ -691,7 +604,7 @@ impl Parser<'_> {
                 self.bump();
                 let mut c = constraint(ConstrType::ConstrCheck, location);
                 c.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
-                let cas = self.table_constraint_attribute_spec()?;
+                let cas = self.parse_constraint_attribute_spec()?;
                 cas.apply(
                     &mut c,
                     CasTakes {
@@ -713,7 +626,7 @@ impl Parser<'_> {
                     c.nulls_not_distinct = self.table_opt_unique_null_treatment()?;
                     self.table_index_constraint_body(&mut c)?;
                 }
-                let cas = self.table_constraint_attribute_spec()?;
+                let cas = self.parse_constraint_attribute_spec()?;
                 cas.apply(&mut c, index_takes("UNIQUE"))?;
                 Ok(c)
             }
@@ -726,7 +639,7 @@ impl Parser<'_> {
                 } else {
                     self.table_index_constraint_body(&mut c)?;
                 }
-                let cas = self.table_constraint_attribute_spec()?;
+                let cas = self.parse_constraint_attribute_spec()?;
                 cas.apply(&mut c, index_takes("PRIMARY KEY"))?;
                 Ok(c)
             }
@@ -734,12 +647,12 @@ impl Parser<'_> {
                 self.bump();
                 self.expect_kw(PgToken::Key)?;
                 let mut c = constraint(ConstrType::ConstrForeign, location);
-                c.fk_attrs = self.table_column_list()?;
+                c.fk_attrs = self.parse_column_list()?;
                 self.expect_kw(PgToken::References)?;
                 c.pktable = Some(self.parse_qualified_name()?);
-                c.pk_attrs = self.table_opt_column_list()?;
+                c.pk_attrs = self.parse_opt_column_list()?;
                 self.table_fk_tail(&mut c)?;
-                let cas = self.table_constraint_attribute_spec()?;
+                let cas = self.parse_constraint_attribute_spec()?;
                 cas.apply(
                     &mut c,
                     CasTakes {
@@ -760,11 +673,11 @@ impl Parser<'_> {
     /// `'(' columnList ')' opt_c_include opt_definition OptConsTableSpace`
     /// of a table `UNIQUE` or `PRIMARY KEY` into `c`.
     fn table_index_constraint_body(&mut self, c: &mut Constraint) -> Result<()> {
-        c.keys = self.table_column_list()?;
+        c.keys = self.parse_column_list()?;
         if self.eat_keyword(PgToken::Include) {
-            c.including = self.table_column_list()?;
+            c.including = self.parse_column_list()?;
         }
-        c.options = self.table_opt_definition()?;
+        c.options = self.parse_opt_definition()?;
         c.indexspace = self.table_opt_cons_table_space()?;
         Ok(())
     }
@@ -774,59 +687,6 @@ impl Parser<'_> {
         self.expect_kw(PgToken::Using)?;
         self.expect_kw(PgToken::Index)?;
         self.parse_col_id()
-    }
-
-    /// `ConstraintAttributeSpec` (gram.y 6098): `ConstraintAttributeElem`s
-    /// (`NOT DEFERRABLE`, `DEFERRABLE`, `INITIALLY IMMEDIATE`, `INITIALLY
-    /// DEFERRED`, `NOT VALID`, `NO INHERIT`) until a token that starts
-    /// none, each checked against the bits before it (the action's errors
-    /// at the element: `INITIALLY DEFERRED` with `NOT DEFERRABLE`, and the
-    /// conflicting pairs). `NO` and `NOT` must go on with their second
-    /// keyword.
-    pub(in crate::parser) fn table_constraint_attribute_spec(&mut self) -> Result<CasBits> {
-        let offset = self.peek().map_or(self.sql.len(), |t| t.span.start);
-        let mut bits = 0;
-        while let Some(token) = self.peek() {
-            let next = keyword_id(self.peek_nth(1));
-            let bit = match keyword_id(Some(token)) {
-                Some(PgToken::Deferrable) => CAS_DEFERRABLE,
-                Some(PgToken::Not) => match next {
-                    Some(PgToken::Deferrable) => CAS_NOT_DEFERRABLE,
-                    Some(PgToken::Valid) => CAS_NOT_VALID,
-                    _ => return Err(self.syntax(self.peek_nth(1))),
-                },
-                Some(PgToken::Initially) => match next {
-                    Some(PgToken::Immediate) => CAS_INITIALLY_IMMEDIATE,
-                    Some(PgToken::Deferred) => CAS_INITIALLY_DEFERRED,
-                    _ => return Err(self.syntax(self.peek_nth(1))),
-                },
-                Some(PgToken::No) => match next {
-                    Some(PgToken::Inherit) => CAS_NO_INHERIT,
-                    _ => return Err(self.syntax(self.peek_nth(1))),
-                },
-                _ => break,
-            };
-            self.pos += if bit == CAS_DEFERRABLE { 1 } else { 2 };
-            let spec = bits | bit;
-            let both = |a: u32, b: u32| spec & (a | b) == (a | b);
-            let message = if both(CAS_NOT_DEFERRABLE, CAS_INITIALLY_DEFERRED) {
-                Some("constraint declared INITIALLY DEFERRED must be DEFERRABLE")
-            } else if both(CAS_NOT_DEFERRABLE, CAS_DEFERRABLE)
-                || both(CAS_INITIALLY_IMMEDIATE, CAS_INITIALLY_DEFERRED)
-            {
-                Some("conflicting constraint properties")
-            } else {
-                None
-            };
-            if let Some(message) = message {
-                return Err(Error::Syntax {
-                    message: message.into(),
-                    offset: token.span.start,
-                });
-            }
-            bits = spec;
-        }
-        Ok(CasBits { bits, offset })
     }
 
     // ---- generic options -----------------------------------------------
@@ -856,7 +716,7 @@ impl Parser<'_> {
     /// `generic_option_elem: generic_option_name generic_option_arg`
     /// (gram.y 5445): `ColLabel Sconst`.
     fn table_generic_option_elem(&mut self) -> Result<crate::protobuf::DefElem> {
-        let location = self.table_cursor_location()?;
+        let location = self.cursor_location()?;
         let name = self.parse_col_label()?;
         let (value, _) = self.parse_sconst()?;
         Ok(make_def_elem(name, Some(string_node(value)), location))
@@ -886,7 +746,7 @@ impl Parser<'_> {
                 self.bump();
             }
             let elem = if action == DefElemAction::DefelemDrop {
-                let location = self.table_cursor_location()?;
+                let location = self.cursor_location()?;
                 let name = self.parse_col_label()?;
                 make_def_elem_extended(String::new(), name, None, action, location)
             } else {

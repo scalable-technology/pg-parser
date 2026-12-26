@@ -15,16 +15,18 @@
 use super::super::super::names::is_col_id;
 use super::super::super::{is_keyword, offset_i32, Parser};
 use super::super::common::{
-    def_elem_node, keyword_id, list_node, make_def_elem, range_var_node, string_node, NumericValue,
+    def_elem_node, integer_node, keyword_id, list_node, make_def_elem, node_of, range_var_node,
+    rename_node, rename_stmt, string_node, CasTakes, NumericValue,
 };
-use super::table_column::{column_def_node, constraint, constraint_node, CasTakes};
-use super::{integer_node, node_of, type_name_from_names};
+use super::super::seqopt::starts_seq_opt_elem;
+use super::table_column::{column_def_node, constraint, constraint_node};
+use super::type_name_from_names;
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, AlterObjectDependsStmt, AlterObjectSchemaStmt, AlterTableCmd, AlterTableStmt,
-    AlterTableType as At, CollateClause, ColumnDef, ConstrType, DropBehavior, Node, ObjectType,
-    PartitionCmd, RangeVar, RenameStmt, ReplicaIdentityStmt, String as PgString, Token as PgToken,
+    node, AlterObjectSchemaStmt, AlterTableCmd, AlterTableStmt, AlterTableType as At,
+    CollateClause, ColumnDef, ConstrType, DropBehavior, Node, ObjectType, PartitionCmd, RangeVar,
+    RenameStmt, ReplicaIdentityStmt, Token as PgToken,
 };
 
 /// An `AlterTableCmd` of `subtype`, every other field empty (`makeNode`:
@@ -51,29 +53,6 @@ fn with_def(subtype: At, def: Node) -> AlterTableCmd {
         def: Some(Box::new(def)),
         ..cmd(subtype)
     }
-}
-
-/// Whether `id` starts a `SeqOptElem` (gram.y 4891): what may follow
-/// `SET` in `alter_identity_column_option`.
-fn starts_seq_opt_elem(id: Option<PgToken>) -> bool {
-    matches!(
-        id,
-        Some(
-            PgToken::As
-                | PgToken::Cache
-                | PgToken::Cycle
-                | PgToken::No
-                | PgToken::Increment
-                | PgToken::Logged
-                | PgToken::Maxvalue
-                | PgToken::Minvalue
-                | PgToken::Owned
-                | PgToken::Sequence
-                | PgToken::Start
-                | PgToken::Restart
-                | PgToken::Unlogged
-        )
-    )
 }
 
 impl Parser<'_> {
@@ -153,7 +132,7 @@ impl Parser<'_> {
                     && !missing_ok
                     && (is_keyword(token, PgToken::Depends) || next == Some(PgToken::Depends)) =>
             {
-                self.table_depends_tail(objtype, relation)?
+                self.parse_depends_on_extension(objtype, Some(relation), None)?
             }
             Some(PgToken::Attach | PgToken::Detach) => {
                 let partition_cmd = match objtype {
@@ -217,12 +196,9 @@ impl Parser<'_> {
     ) -> Result<Node> {
         self.bump();
         let mut stmt = RenameStmt {
-            rename_type: objtype.into(),
-            relation_type: ObjectType::ObjectAccessMethod.into(),
             relation: Some(relation),
-            behavior: DropBehavior::DropRestrict.into(),
             missing_ok,
-            ..RenameStmt::default()
+            ..rename_stmt(objtype, String::new())
         };
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
@@ -248,27 +224,7 @@ impl Parser<'_> {
         } else {
             return Err(self.syntax(Some(token)));
         }
-        Ok(node_of(node::Node::RenameStmt(Box::new(stmt))))
-    }
-
-    /// `opt_no DEPENDS ON EXTENSION name` (gram.y 9922, 9932) after `ALTER
-    /// INDEX` or `ALTER MATERIALIZED VIEW` and the name: an
-    /// `AlterObjectDependsStmt` with `remove` for `NO`.
-    fn table_depends_tail(&mut self, objtype: ObjectType, relation: RangeVar) -> Result<Node> {
-        let remove = self.eat_keyword(PgToken::No);
-        self.expect_kw(PgToken::Depends)?;
-        self.expect_kw(PgToken::On)?;
-        self.expect_kw(PgToken::Extension)?;
-        let extname = self.parse_col_id()?;
-        Ok(node_of(node::Node::AlterObjectDependsStmt(Box::new(
-            AlterObjectDependsStmt {
-                object_type: objtype.into(),
-                relation: Some(relation),
-                object: None,
-                extname: Some(PgString { sval: extname }),
-                remove,
-            },
-        ))))
+        Ok(rename_node(stmt))
     }
 
     /// `partition_cmd` (gram.y 2311) at `ATTACH` or `DETACH`: `ATTACH
@@ -389,7 +345,7 @@ impl Parser<'_> {
             }
             Some(PgToken::Of) => {
                 self.bump();
-                let location = self.table_cursor_location()?;
+                let location = self.cursor_location()?;
                 let names = self.parse_any_name_nodes()?;
                 let type_name = type_name_from_names(names, location);
                 Ok(with_def(
@@ -481,7 +437,7 @@ impl Parser<'_> {
     /// INHERIT` are the action's errors), at no location.
     fn table_alter_constraint_cmd(&mut self) -> Result<AlterTableCmd> {
         let conname = self.parse_col_id()?;
-        let cas = self.table_constraint_attribute_spec()?;
+        let cas = self.parse_constraint_attribute_spec()?;
         let mut c = constraint(ConstrType::ConstrForeign, 0);
         c.conname = conname;
         cas.apply(
@@ -581,7 +537,7 @@ impl Parser<'_> {
         location: i32,
         next: Option<PgToken>,
     ) -> Result<AlterTableCmd> {
-        if next == Some(PgToken::Generated) || starts_seq_opt_elem(next) {
+        if next == Some(PgToken::Generated) || starts_seq_opt_elem(self.peek_nth(1)) {
             return self.table_identity_options(name);
         }
         if next == Some(PgToken::DataP) {
@@ -762,7 +718,7 @@ impl Parser<'_> {
                         location,
                     )));
                 }
-                Some(PgToken::Set) if starts_seq_opt_elem(next) => {
+                Some(PgToken::Set) if starts_seq_opt_elem(self.peek_nth(1)) => {
                     self.bump();
                     let elem_at = self.peek().map_or(self.sql.len(), |t| t.span.start);
                     let elem = self.parse_seq_opt_elem()?;

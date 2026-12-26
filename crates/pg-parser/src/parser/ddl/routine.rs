@@ -41,57 +41,14 @@ mod trigger;
 
 use super::super::names::is_col_id;
 use super::super::Parser;
-use super::common::{keyword_id, list_node, string_node};
+use super::common::{drop_stmt, keyword_id, list_node, rename_node, rename_stmt, string_node};
 use super::signature::object_with_args_node;
 use crate::error::Result;
 use crate::lexer::Token;
 use crate::protobuf::{
-    node, AlterFunctionStmt, AlterObjectDependsStmt, AlterObjectSchemaStmt, AlterOwnerStmt,
-    DropBehavior, DropStmt, Node, ObjectType, ObjectWithArgs, RangeVar, RenameStmt,
-    String as PgString, Token as PgToken,
+    node, AlterFunctionStmt, AlterObjectSchemaStmt, AlterOwnerStmt, Node, ObjectType,
+    ObjectWithArgs, RenameStmt, Token as PgToken,
 };
-
-/// A `DropStmt` node, never `CONCURRENTLY`.
-fn drop_stmt(
-    remove_type: ObjectType,
-    objects: Vec<Node>,
-    behavior: DropBehavior,
-    missing_ok: bool,
-) -> Node {
-    Node {
-        node: Some(node::Node::DropStmt(DropStmt {
-            objects,
-            remove_type: remove_type.into(),
-            behavior: behavior.into(),
-            missing_ok,
-            concurrent: false,
-        })),
-    }
-}
-
-/// A `RenameStmt` node as `makeNode` leaves the fields gram.y does not
-/// set: `relationType` `OBJECT_ACCESS_METHOD` and `behavior`
-/// `DROP_RESTRICT` (both C's 0; the oracle prints them).
-fn rename_stmt(
-    rename_type: ObjectType,
-    relation: Option<RangeVar>,
-    object: Option<Node>,
-    subname: String,
-    newname: String,
-) -> Node {
-    Node {
-        node: Some(node::Node::RenameStmt(Box::new(RenameStmt {
-            rename_type: rename_type.into(),
-            relation_type: ObjectType::ObjectAccessMethod.into(),
-            relation,
-            object: object.map(Box::new),
-            subname,
-            newname,
-            behavior: DropBehavior::DropRestrict.into(),
-            missing_ok: false,
-        }))),
-    }
-}
 
 impl<'a> Parser<'a> {
     /// A routine statement at the cursor (its first token): the entry the
@@ -135,38 +92,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `func_name: type_function_name | ColId indirection` (gram.y 17178),
-    /// for `CREATE FUNCTION` and a trigger's `EXECUTE FUNCTION`: its
-    /// `String` nodes ([`Parser::func_name_end`]: `check_func_name` takes
-    /// only `.attr_name` parts, so a `.*` or `[` after the name is left
-    /// for the caller, which needs `(` there). A col_name keyword alone is
-    /// no `func_name`: the syntax error is at the token after it (the
-    /// oracle, `CREATE FUNCTION int()` at the `(`); any other token that
-    /// starts none, at it.
-    fn parse_func_name(&mut self) -> Result<Vec<Node>> {
-        let Some(first) = self.peek() else {
-            return Err(self.syntax(None));
-        };
-        let Some(end) = self.func_name_end() else {
-            let at = if is_col_id(&first.kind) {
-                self.peek_nth(1)
-            } else {
-                Some(first)
-            };
-            return Err(self.syntax(at));
-        };
-        let mut names = Vec::new();
-        let mut at = self.pos;
-        while at < end {
-            if let Some(t) = self.tokens.get(at) {
-                names.push(string_node(self.name_value(t)?));
-            }
-            at += 2;
-        }
-        self.pos = end;
-        Ok(names)
-    }
-
     // ---- DROP ----------------------------------------------------------
 
     /// `DROP <object>` at `first`:
@@ -198,7 +123,7 @@ impl<'a> Parser<'a> {
         let objects = self.parse_function_with_argtypes_list()?;
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
-        Ok(drop_stmt(remove_type, objects, behavior, missing_ok))
+        Ok(drop_stmt(remove_type, objects, behavior, missing_ok, false))
     }
 
     /// `DROP drop_type_name [IF EXISTS] name_list opt_drop_behavior`
@@ -220,7 +145,7 @@ impl<'a> Parser<'a> {
         let objects = self.parse_name_list()?;
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
-        Ok(drop_stmt(remove_type, objects, behavior, missing_ok))
+        Ok(drop_stmt(remove_type, objects, behavior, missing_ok, false))
     }
 
     /// `DROP TRIGGER|RULE [IF EXISTS] name ON any_name opt_drop_behavior`
@@ -239,6 +164,7 @@ impl<'a> Parser<'a> {
             vec![list_node(names)],
             behavior,
             missing_ok,
+            false,
         ))
     }
 
@@ -279,13 +205,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.expect_kw(PgToken::To)?;
                 let newname = self.parse_col_id()?;
-                rename_stmt(
-                    objtype,
-                    None,
-                    Some(object_with_args_node(func)),
-                    String::new(),
-                    newname,
-                )
+                rename_node(RenameStmt {
+                    object: object(func),
+                    ..rename_stmt(objtype, newname)
+                })
             }
             Some(PgToken::Owner) => {
                 self.bump();
@@ -319,7 +242,7 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(PgToken::No | PgToken::Depends) => {
-                self.parse_depends_on_extension(objtype, None, object_with_args_node(func))?
+                self.parse_depends_on_extension(objtype, None, Some(object_with_args_node(func)))?
             }
             _ => {
                 let mut actions = Vec::new();
@@ -359,43 +282,20 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.expect_kw(PgToken::To)?;
                 let newname = self.parse_col_id()?;
-                rename_stmt(objtype, Some(relation), None, subname, newname)
+                rename_node(RenameStmt {
+                    relation: Some(relation),
+                    subname,
+                    ..rename_stmt(objtype, newname)
+                })
             }
             Some(PgToken::No | PgToken::Depends) if objtype == ObjectType::ObjectTrigger => {
                 let object = list_node(vec![string_node(subname)]);
-                self.parse_depends_on_extension(objtype, Some(relation), object)?
+                self.parse_depends_on_extension(objtype, Some(relation), Some(object))?
             }
             _ => return Err(self.syntax(self.peek())),
         };
         self.finish_stmt()?;
         Ok(stmt)
-    }
-
-    /// `opt_no DEPENDS ON EXTENSION name` (gram.y 9880, `opt_no` 9944) at
-    /// the cursor (`NO` or `DEPENDS`): an `AlterObjectDependsStmt`,
-    /// `remove` for `NO`. After `NO` only `DEPENDS` may follow.
-    fn parse_depends_on_extension(
-        &mut self,
-        objtype: ObjectType,
-        relation: Option<RangeVar>,
-        object: Node,
-    ) -> Result<Node> {
-        let remove = self.eat_keyword(PgToken::No);
-        self.expect_kw(PgToken::Depends)?;
-        self.expect_kw(PgToken::On)?;
-        self.expect_kw(PgToken::Extension)?;
-        let extname = self.parse_col_id()?;
-        Ok(Node {
-            node: Some(node::Node::AlterObjectDependsStmt(Box::new(
-                AlterObjectDependsStmt {
-                    object_type: objtype.into(),
-                    relation,
-                    object: Some(Box::new(object)),
-                    extname: Some(PgString { sval: extname }),
-                    remove,
-                },
-            ))),
-        })
     }
 }
 

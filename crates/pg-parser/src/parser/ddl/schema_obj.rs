@@ -36,64 +36,17 @@ mod index;
 mod types;
 
 use super::super::{offset_i32, Parser};
-use super::common::{def_elem_node, keyword_id, list_node, make_def_elem, string_node, CreateHead};
+use super::common::{
+    boolean_node, def_elem_node, keyword_id, list_node, make_def_elem, node_of, rename_stmt,
+    string_node, AlterForms, AlterTarget, CreateHead, ALL_FORMS,
+};
 use super::seqopt::starts_seq_opt_elem;
 use crate::error::{Error, Result};
 use crate::lexer::Token;
 use crate::protobuf::{
-    node, AlterExtensionStmt, AlterObjectSchemaStmt, AlterOwnerStmt, AlterSeqStmt, Boolean,
-    CreateExtensionStmt, CreateSchemaStmt, CreateSeqStmt, CreateSubscriptionStmt, DropBehavior,
-    Node, ObjectType, RangeVar, RefreshMatViewStmt, RenameStmt, Token as PgToken,
-};
-
-/// A node of `stmt`.
-pub(in crate::parser) fn stmt_node(stmt: node::Node) -> Node {
-    Node { node: Some(stmt) }
-}
-
-/// The object an `ALTER ... RENAME TO | OWNER TO | SET SCHEMA` names, as
-/// gram.y's `RenameStmt`, `AlterOwnerStmt` and `AlterObjectSchemaStmt`
-/// put it in the tree.
-#[derive(Debug, Clone)]
-pub(in crate::parser) enum AlterTarget {
-    /// An `any_name` (`TYPE`, `DOMAIN`, `COLLATION`, `CONVERSION`,
-    /// `STATISTICS`, `TEXT SEARCH ...`): `object` is a `List` of `String`s.
-    AnyName(Vec<Node>),
-    /// A `name` (`SERVER`, `PUBLICATION`, `SUBSCRIPTION`, `FOREIGN DATA
-    /// WRAPPER`, `EXTENSION`): `object` is a `String`.
-    Name(String),
-    /// A `name` that `RenameStmt` holds in `subname` (`SCHEMA`,
-    /// `TABLESPACE`); `AlterOwnerStmt` holds it as a `String` `object`.
-    SubName(String),
-}
-
-impl AlterTarget {
-    fn object(&self) -> Node {
-        match self {
-            AlterTarget::AnyName(names) => list_node(names.clone()),
-            AlterTarget::Name(name) | AlterTarget::SubName(name) => string_node(name.clone()),
-        }
-    }
-}
-
-/// Which of `RENAME TO`, `OWNER TO` and `SET SCHEMA` an object takes.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::parser) struct AlterForms {
-    pub(in crate::parser) rename: bool,
-    pub(in crate::parser) owner: bool,
-    pub(in crate::parser) set_schema: bool,
-    /// The object has no other `ALTER` form (`SCHEMA`), so any other
-    /// token after its name is a syntax error, not Unsupported.
-    pub(in crate::parser) only: bool,
-}
-
-/// `RENAME TO`, `OWNER TO` and `SET SCHEMA` (a `TYPE`, `DOMAIN`,
-/// `COLLATION`, `CONVERSION`, `STATISTICS`).
-pub(in crate::parser) const ALL_FORMS: AlterForms = AlterForms {
-    rename: true,
-    owner: true,
-    set_schema: true,
-    only: false,
+    node, AlterExtensionStmt, AlterObjectSchemaStmt, AlterSeqStmt, CreateExtensionStmt,
+    CreateSchemaStmt, CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RefreshMatViewStmt,
+    RenameStmt, Token as PgToken,
 };
 
 impl Parser<'_> {
@@ -277,90 +230,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Unsupported at the cursor (or the end of input).
-    pub(in crate::parser) fn unsupported_here(&self, context: &str) -> Error {
-        match self.peek() {
-            Some(t) => self.unsupported(t, context),
-            None => self.syntax(None),
-        }
-    }
-
     /// Whether `IF EXISTS` is at the cursor.
     fn at_if_exists(&self) -> bool {
         keyword_id(self.peek()) == Some(PgToken::IfP)
             && keyword_id(self.peek_nth(1)) == Some(PgToken::Exists)
-    }
-
-    /// After `ALTER <object> <name>`: `RENAME TO name` (gram.y 9278,
-    /// `RenameStmt`), `OWNER TO RoleSpec` (gram.y 10290, `AlterOwnerStmt`)
-    /// or `SET SCHEMA name` (gram.y 9954, `AlterObjectSchemaStmt`), each
-    /// only if `forms` names it, and then the end of the statement. Any
-    /// other token there may start an `ALTER` form not built here (`ALTER
-    /// TYPE a ADD ATTRIBUTE`, `ALTER SERVER s OPTIONS (...)`), so it is
-    /// Unsupported, and so is a form the object does not take.
-    ///
-    /// The oracle (`ALTER SCHEMA a RENAME TO b`, `ALTER SERVER a RENAME TO
-    /// b`, `ALTER TYPE a OWNER TO r`): `RenameStmt` holds the name in
-    /// `subname` for `SCHEMA` and `TABLESPACE`, else as `object`;
-    /// `relation_type` is `OBJECT_ACCESS_METHOD` (the zero of the C enum)
-    /// and `behavior` `DROP_RESTRICT`.
-    pub(in crate::parser) fn parse_alter_forms(
-        &mut self,
-        kind: ObjectType,
-        target: AlterTarget,
-        forms: AlterForms,
-    ) -> Result<Node> {
-        let first = keyword_id(self.peek());
-        let second = keyword_id(self.peek_nth(1));
-        let stmt = match (first, second) {
-            (Some(PgToken::Rename), Some(PgToken::To)) if forms.rename => {
-                self.pos += 2;
-                let newname = self.parse_col_id()?;
-                let (object, subname) = match &target {
-                    AlterTarget::SubName(name) => (None, name.clone()),
-                    _ => (Some(Box::new(target.object())), String::new()),
-                };
-                node::Node::RenameStmt(Box::new(RenameStmt {
-                    rename_type: kind.into(),
-                    relation_type: ObjectType::ObjectAccessMethod.into(),
-                    relation: None,
-                    object,
-                    subname,
-                    newname,
-                    behavior: DropBehavior::DropRestrict.into(),
-                    missing_ok: false,
-                }))
-            }
-            (Some(PgToken::Owner), _) if forms.owner => {
-                self.bump();
-                self.expect_kw(PgToken::To)?;
-                let newowner = self.parse_role_spec()?;
-                node::Node::AlterOwnerStmt(Box::new(AlterOwnerStmt {
-                    object_type: kind.into(),
-                    relation: None,
-                    object: Some(Box::new(target.object())),
-                    newowner: Some(newowner),
-                }))
-            }
-            (Some(PgToken::Set), Some(PgToken::Schema)) if forms.set_schema => {
-                self.pos += 2;
-                let newschema = self.parse_col_id()?;
-                node::Node::AlterObjectSchemaStmt(Box::new(AlterObjectSchemaStmt {
-                    object_type: kind.into(),
-                    relation: None,
-                    object: Some(Box::new(target.object())),
-                    newschema,
-                    missing_ok: false,
-                }))
-            }
-            (Some(PgToken::Rename | PgToken::Set), _) if forms.only => {
-                return Err(self.syntax(self.peek_nth(1)))
-            }
-            _ if forms.only => return Err(self.syntax(self.peek())),
-            _ => return Err(self.unsupported_here("ALTER form")),
-        };
-        self.finish_stmt()?;
-        Ok(stmt_node(stmt))
     }
 
     // ---- schemas -------------------------------------------------------
@@ -395,7 +268,7 @@ impl Parser<'_> {
             return Err(self.unsupported_here("schema element"));
         }
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateSchemaStmt(CreateSchemaStmt {
+        Ok(node_of(node::Node::CreateSchemaStmt(CreateSchemaStmt {
             schemaname,
             authrole,
             schema_elts: Vec::new(),
@@ -420,7 +293,7 @@ impl Parser<'_> {
             self.parse_seq_opt_list()?
         };
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateSeqStmt(CreateSeqStmt {
+        Ok(node_of(node::Node::CreateSeqStmt(CreateSeqStmt {
             sequence: Some(sequence),
             options,
             owner_id: 0,
@@ -467,14 +340,9 @@ impl Parser<'_> {
             self.pos += 2;
             let newname = self.parse_col_id()?;
             node::Node::RenameStmt(Box::new(RenameStmt {
-                rename_type: ObjectType::ObjectSequence.into(),
-                relation_type: ObjectType::ObjectAccessMethod.into(),
                 relation: Some(sequence),
-                object: None,
-                subname: String::new(),
-                newname,
-                behavior: DropBehavior::DropRestrict.into(),
                 missing_ok,
+                ..rename_stmt(ObjectType::ObjectSequence, newname)
             }))
         } else if first == Some(PgToken::Set) && second == Some(PgToken::Schema) {
             self.pos += 2;
@@ -496,7 +364,7 @@ impl Parser<'_> {
             return Ok(stmt);
         };
         self.finish_stmt()?;
-        Ok(stmt_node(stmt))
+        Ok(node_of(stmt))
     }
 
     // ---- extensions ----------------------------------------------------
@@ -529,10 +397,7 @@ impl Parser<'_> {
                 }
                 Some(PgToken::Cascade) => {
                     self.bump();
-                    (
-                        "cascade",
-                        stmt_node(node::Node::Boolean(Boolean { boolval: true })),
-                    )
+                    ("cascade", boolean_node(true))
                 }
                 Some(PgToken::From) => {
                     self.bump();
@@ -551,7 +416,7 @@ impl Parser<'_> {
             )));
         }
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateExtensionStmt(
+        Ok(node_of(node::Node::CreateExtensionStmt(
             CreateExtensionStmt {
                 extname,
                 if_not_exists,
@@ -594,7 +459,7 @@ impl Parser<'_> {
             )));
         }
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::AlterExtensionStmt(
+        Ok(node_of(node::Node::AlterExtensionStmt(
             AlterExtensionStmt { extname, options },
         )))
     }
@@ -613,7 +478,7 @@ impl Parser<'_> {
         let publication = self.parse_name_list()?;
         let options = self.parse_opt_definition()?;
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateSubscriptionStmt(
+        Ok(node_of(node::Node::CreateSubscriptionStmt(
             CreateSubscriptionStmt {
                 subname,
                 conninfo,
@@ -621,16 +486,6 @@ impl Parser<'_> {
                 options,
             },
         )))
-    }
-
-    /// `opt_definition: WITH definition | EMPTY` (gram.y 4171). Only `WITH`
-    /// is the clause (`WITH_LA` is `WITH` before `TIME` or `ORDINALITY`,
-    /// which no `(` follows).
-    pub(in crate::parser) fn parse_opt_definition(&mut self) -> Result<Vec<Node>> {
-        if self.eat_keyword(PgToken::With) {
-            return self.parse_definition();
-        }
-        Ok(Vec::new())
     }
 
     /// `AlterSubscriptionStmt` (gram.y 10734) after `ALTER SUBSCRIPTION
@@ -652,7 +507,7 @@ impl Parser<'_> {
         let enabled = |boolval: bool| -> Result<Vec<Node>> {
             Ok(vec![def_elem_node(make_def_elem(
                 "enabled".into(),
-                Some(stmt_node(node::Node::Boolean(Boolean { boolval }))),
+                Some(boolean_node(boolval)),
                 offset_i32(alter.span.start)?,
             ))])
         };
@@ -718,7 +573,7 @@ impl Parser<'_> {
         };
         stmt.kind = kind.into();
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::AlterSubscriptionStmt(stmt)))
+        Ok(node_of(node::Node::AlterSubscriptionStmt(stmt)))
     }
 
     // ---- collations, conversions, text search, access methods --------
@@ -730,7 +585,7 @@ impl Parser<'_> {
         definition: Vec<Node>,
         if_not_exists: bool,
     ) -> Node {
-        stmt_node(node::Node::DefineStmt(crate::protobuf::DefineStmt {
+        node_of(node::Node::DefineStmt(crate::protobuf::DefineStmt {
             kind: kind.into(),
             oldstyle: false,
             defnames,
@@ -784,7 +639,7 @@ impl Parser<'_> {
         self.expect_kw(PgToken::From)?;
         let func_name = self.parse_any_name_nodes()?;
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateConversionStmt(
+        Ok(node_of(node::Node::CreateConversionStmt(
             crate::protobuf::CreateConversionStmt {
                 conversion_name,
                 for_encoding_name,
@@ -833,7 +688,7 @@ impl Parser<'_> {
         self.expect_kw(PgToken::Handler)?;
         let handler_name = self.parse_any_name_nodes()?;
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::CreateAmStmt(
+        Ok(node_of(node::Node::CreateAmStmt(
             crate::protobuf::CreateAmStmt {
                 amname,
                 handler_name,
@@ -860,7 +715,7 @@ impl Parser<'_> {
             self.expect_kw(PgToken::DataP)?;
         }
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::RefreshMatViewStmt(
+        Ok(node_of(node::Node::RefreshMatViewStmt(
             RefreshMatViewStmt {
                 concurrent,
                 skip_data,
@@ -868,44 +723,4 @@ impl Parser<'_> {
             },
         )))
     }
-}
-
-/// `makeRangeVarFromAnyName` (gram.y 19198) of `names` at `location`:
-/// `relname`, `schemaname`, `catalogname` from the last name back, `inh`
-/// false, `relpersistence` `"p"`. More than three names is the action's
-/// error at `offset` ("improper qualified name (too many dotted names):
-/// a.b.c.d").
-pub(in crate::parser) fn range_var_from_any_name(
-    names: &[String],
-    location: i32,
-    offset: usize,
-) -> Result<RangeVar> {
-    let mut range_var = RangeVar {
-        inh: false,
-        relpersistence: "p".into(),
-        location,
-        ..RangeVar::default()
-    };
-    match names {
-        [rel] => range_var.relname = rel.clone(),
-        [schema, rel] => {
-            range_var.schemaname = schema.clone();
-            range_var.relname = rel.clone();
-        }
-        [catalog, schema, rel] => {
-            range_var.catalogname = catalog.clone();
-            range_var.schemaname = schema.clone();
-            range_var.relname = rel.clone();
-        }
-        _ => {
-            return Err(Error::Syntax {
-                message: format!(
-                    "improper qualified name (too many dotted names): {}",
-                    names.join(".")
-                ),
-                offset,
-            })
-        }
-    }
-    Ok(range_var)
 }

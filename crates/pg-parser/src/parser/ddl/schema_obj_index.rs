@@ -26,7 +26,7 @@
 use super::super::super::names::{is_col_id, is_type_function_name};
 use super::super::super::Parser;
 use super::super::common::keyword_id;
-use super::stmt_node;
+use super::super::common::node_of;
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{node, IndexElem, IndexStmt, Node, SortByDir, SortByNulls, Token as PgToken};
@@ -86,7 +86,7 @@ const COMMON_SUBEXPR_RESERVED: [PgToken; 13] = [
 
 /// An `IndexElem` node.
 fn index_elem_node(elem: IndexElem) -> Node {
-    stmt_node(node::Node::IndexElem(Box::new(elem)))
+    node_of(node::Node::IndexElem(Box::new(elem)))
 }
 
 impl Parser<'_> {
@@ -136,7 +136,7 @@ impl Parser<'_> {
             None
         };
         self.finish_stmt()?;
-        Ok(stmt_node(node::Node::IndexStmt(Box::new(IndexStmt {
+        Ok(node_of(node::Node::IndexStmt(Box::new(IndexStmt {
             idxname,
             relation: Some(relation),
             access_method,
