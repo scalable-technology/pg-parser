@@ -232,9 +232,7 @@ impl Parser<'_> {
                     Some(T::Publication) => {
                         (ObjectType::ObjectPublication, AlterTarget::Name(name))
                     }
-                    Some(T::Subscription) => {
-                        (ObjectType::ObjectSubscription, AlterTarget::Name(name))
-                    }
+                    Some(T::Subscription) => return self.parse_alter_subscription(first, name),
                     _ => (ObjectType::ObjectTablespace, AlterTarget::SubName(name)),
                 };
                 self.parse_alter_forms(
@@ -616,6 +614,94 @@ impl Parser<'_> {
             return self.parse_definition();
         }
         Ok(Vec::new())
+    }
+
+    /// `AlterSubscriptionStmt` (gram.y 10734) after `ALTER SUBSCRIPTION
+    /// name` (`alter` is the `ALTER` token): `SET definition`
+    /// (`ALTER_SUBSCRIPTION_OPTIONS`), `CONNECTION Sconst`, `REFRESH
+    /// PUBLICATION opt_definition`, `ADD|DROP|SET PUBLICATION name_list
+    /// opt_definition`, `ENABLE` / `DISABLE` (an `enabled` `DefElem` at
+    /// the `ALTER`, `@1`), `SKIP definition`; or `RENAME TO` / `OWNER TO`
+    /// ([`Parser::parse_alter_forms`]). These are all of `ALTER
+    /// SUBSCRIPTION`, so any other token is a syntax error.
+    fn parse_alter_subscription(&mut self, alter: &Token, subname: String) -> Result<Node> {
+        use crate::protobuf::{AlterSubscriptionStmt, AlterSubscriptionType as K};
+        let first = keyword_id(self.peek());
+        let second = keyword_id(self.peek_nth(1));
+        let mut stmt = AlterSubscriptionStmt {
+            subname,
+            ..AlterSubscriptionStmt::default()
+        };
+        let enabled = |boolval: bool| -> Result<Vec<Node>> {
+            Ok(vec![def_elem_node(make_def_elem(
+                "enabled".into(),
+                Some(stmt_node(node::Node::Boolean(Boolean { boolval }))),
+                offset_i32(alter.span.start)?,
+            ))])
+        };
+        let kind = match (first, second) {
+            (Some(PgToken::Rename | PgToken::Owner), _) => {
+                let name = std::mem::take(&mut stmt.subname);
+                return self.parse_alter_forms(
+                    ObjectType::ObjectSubscription,
+                    AlterTarget::Name(name),
+                    AlterForms {
+                        rename: true,
+                        owner: true,
+                        set_schema: false,
+                        only: true,
+                    },
+                );
+            }
+            (Some(PgToken::Set), Some(PgToken::Publication))
+            | (Some(PgToken::AddP | PgToken::Drop), _) => {
+                let kind = match first {
+                    Some(PgToken::Set) => K::AlterSubscriptionSetPublication,
+                    Some(PgToken::AddP) => K::AlterSubscriptionAddPublication,
+                    _ => K::AlterSubscriptionDropPublication,
+                };
+                self.bump();
+                self.expect_kw(PgToken::Publication)?;
+                stmt.publication = self.parse_name_list()?;
+                stmt.options = self.parse_opt_definition()?;
+                kind
+            }
+            (Some(PgToken::Set), _) => {
+                self.bump();
+                stmt.options = self.parse_definition()?;
+                K::AlterSubscriptionOptions
+            }
+            (Some(PgToken::Connection), _) => {
+                self.bump();
+                stmt.conninfo = self.parse_sconst()?.0;
+                K::AlterSubscriptionConnection
+            }
+            (Some(PgToken::Refresh), _) => {
+                self.bump();
+                self.expect_kw(PgToken::Publication)?;
+                stmt.options = self.parse_opt_definition()?;
+                K::AlterSubscriptionRefresh
+            }
+            (Some(PgToken::EnableP), _) => {
+                self.bump();
+                stmt.options = enabled(true)?;
+                K::AlterSubscriptionEnabled
+            }
+            (Some(PgToken::DisableP), _) => {
+                self.bump();
+                stmt.options = enabled(false)?;
+                K::AlterSubscriptionEnabled
+            }
+            (Some(PgToken::Skip), _) => {
+                self.bump();
+                stmt.options = self.parse_definition()?;
+                K::AlterSubscriptionSkip
+            }
+            _ => return Err(self.syntax(self.peek())),
+        };
+        stmt.kind = kind.into();
+        self.finish_stmt()?;
+        Ok(stmt_node(node::Node::AlterSubscriptionStmt(stmt)))
     }
 
     // ---- REFRESH -------------------------------------------------------

@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 134, "schema_obj corpus statements");
+    assert_eq!(total, 145, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
@@ -102,7 +102,7 @@ fn schema_obj_negatives_are_syntax_errors_in_both() {
         })
         .collect();
     files.sort();
-    assert!(files.len() >= 54, "found {}", files.len());
+    assert!(files.len() >= 59, "found {}", files.len());
     for path in files {
         let sql = fs::read_to_string(&path).expect("read negative");
         assert_both_reject(&sql);
