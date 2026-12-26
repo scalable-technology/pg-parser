@@ -1076,6 +1076,38 @@ mod tests {
         assert!(inner.where_clause.is_some() && inner.from_clause.len() == 1);
     }
 
+    /// `LATERAL` and an alias's column names reach the tree (the oracle's
+    /// trees are in corpus/sql/m3a/from.sql; this pins the two fields the
+    /// slice's mutants drop): `lateral` only on the item after `LATERAL`,
+    /// the names in order as `String`s.
+    #[test]
+    fn lateral_and_alias_columns_reach_the_tree() {
+        use crate::protobuf::node::Node as N;
+        let s = select("SELECT * FROM (SELECT 1) a, LATERAL (SELECT 2) AS b (x, y), t c (z)");
+        let [Some(N::RangeSubselect(a)), Some(N::RangeSubselect(b)), Some(N::RangeVar(c))] =
+            [0, 1, 2].map(|i| s.from_clause.get(i).and_then(|n| n.node.clone()))
+        else {
+            panic!("{:?}", s.from_clause);
+        };
+        assert!(!a.lateral && b.lateral);
+        let names = |alias: Option<&crate::protobuf::Alias>| -> Vec<String> {
+            alias
+                .map(|a| {
+                    a.colnames
+                        .iter()
+                        .filter_map(|n| match &n.node {
+                            Some(N::String(s)) => Some(s.sval.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(names(b.alias.as_ref()), ["x", "y"]);
+        assert_eq!(names(c.alias.as_ref()), ["z"]);
+        assert_eq!(c.alias.as_ref().map(|a| a.aliasname.as_str()), Some("c"));
+    }
+
     /// The rules at the FROM boundary (decision D-f), each the oracle's
     /// syntax error at the token named (`None`: the end of input), at top
     /// level, in a subquery and in `JSON_ARRAY(SELECT ...)`: FROM after
