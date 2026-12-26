@@ -239,6 +239,32 @@ fn unbuilt_table_shapes_are_unsupported() {
     }
 }
 
+/// tests/fixtures/ddl_table_probes.sql, one statement a line: hand-made
+/// edge cases of every clause, most of them invalid (a missing or doubled
+/// keyword, an expression form a `b_expr` lacks, a misplaced clause, an
+/// action's error). Each is equal (both reject, or the same tree) or
+/// Unsupported, never a mismatch or a fail-open; and nearly all are
+/// decided (at most 10 Unsupported).
+#[test]
+fn hand_probes_are_equal_or_unsupported() {
+    let text = include_str!("fixtures/ddl_table_probes.sql");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 300, "{} probes", lines.len());
+    let (mut equal, mut unsupported) = (0, 0);
+    for sql in lines {
+        let outcomes = check_parse_block(sql);
+        for outcome in outcomes {
+            match outcome {
+                Outcome::Equal => equal += 1,
+                Outcome::Unsupported => unsupported += 1,
+                other => panic!("{sql:?}: {other:?}"),
+            }
+        }
+    }
+    println!("probes: equal={equal} unsupported={unsupported}");
+    assert!(unsupported <= 10, "{unsupported} Unsupported probes");
+}
+
 /// The byte spans of `sql`'s tokens, from the oracle's scanner (comments
 /// included, so a mutation never splits one).
 fn token_spans(sql: &str) -> Vec<(usize, usize)> {

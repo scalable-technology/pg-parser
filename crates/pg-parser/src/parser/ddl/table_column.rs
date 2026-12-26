@@ -12,8 +12,10 @@
 use super::super::super::expr::ends_expression;
 use super::super::super::names::{is_col_id, is_col_label};
 use super::super::super::{continues_expression, is_keyword, offset_i32, Parser};
-use super::super::common::{def_elem_node, keyword_id, make_def_elem, make_def_elem_extended};
-use super::{node_of, string_def};
+use super::super::common::{
+    def_elem_node, keyword_id, make_def_elem, make_def_elem_extended, string_node,
+};
+use super::node_of;
 use crate::error::{Error, Result, Span};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -603,7 +605,8 @@ impl Parser<'_> {
     /// `,`, `)`, `;` or the end may follow (the callers check which).
     /// Else a syntax error where the oracle rejects after any `b_expr`
     /// (what [`ends_expression`] names, an `a_expr`-only keyword such as
-    /// `AND`, `IS` or `AT`: `b_expr` has neither boolean operators nor
+    /// `AND`, `IS` or `AT`, and `NOT_LA`, which only starts `NOT LIKE`,
+    /// `NOT IN` and their kin: `b_expr` has neither boolean operators nor
     /// `IS [NOT] NULL` nor `AT TIME ZONE`), and Unsupported for any other
     /// token (it may go on with an expression not built yet).
     fn table_after_default(&self) -> Result<()> {
@@ -618,7 +621,13 @@ impl Parser<'_> {
             {
                 Ok(())
             }
-            Some(t) if ends_expression(t) || continues_expression(t) => Err(self.syntax(Some(t))),
+            Some(t)
+                if ends_expression(t)
+                    || continues_expression(t)
+                    || is_keyword(t, PgToken::NotLa) =>
+            {
+                Err(self.syntax(Some(t)))
+            }
             Some(t) => Err(self.unsupported(t, "token after a column DEFAULT")),
         }
     }
@@ -1001,7 +1010,7 @@ impl Parser<'_> {
         let location = self.table_cursor_location()?;
         let name = self.parse_col_label()?;
         let (value, _) = self.parse_sconst()?;
-        Ok(make_def_elem(name, Some(string_def(value)), location))
+        Ok(make_def_elem(name, Some(string_node(value)), location))
     }
 
     /// `alter_generic_options: OPTIONS '(' alter_generic_option_list ')'`

@@ -39,14 +39,15 @@ mod table_column;
 #[path = "table_tests.rs"]
 mod table_tests;
 
+use super::super::expr::starts_no_expression;
 use super::super::names::{is_col_id, is_non_reserved_word};
 use super::super::{is_keyword, offset_i32, Parser};
-use super::common::{keyword_id, list_node, range_var_node, string_node};
+use super::common::{keyword_id, range_var_node};
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
     node, CreateForeignTableStmt, CreateStmt, Integer, Node, OnCommitAction, PartitionBoundSpec,
-    PartitionElem, PartitionSpec, PartitionStrategy, RangeVar, Token as PgToken, TypeName,
+    PartitionElem, PartitionSpec, PartitionStrategy, Token as PgToken, TypeName,
 };
 
 /// A `Node` of `inner`.
@@ -323,8 +324,9 @@ impl Parser<'_> {
     /// (`expr`, at the `(`). The third form, `func_expr_windowless
     /// opt_collate opt_qualified_name`, is Unsupported: a `ColId` followed
     /// by `(` or `.`, and every token that is neither a `ColId` nor `(`
-    /// (a function-like keyword such as `left` or `current_date`, or a
-    /// syntax error the oracle also gives).
+    /// (a function-like keyword such as `left` or `current_date`), but
+    /// what starts no expression at all (`,`, `)`, the end), the oracle's
+    /// syntax error there.
     fn table_part_elem(&mut self) -> Result<Node> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
@@ -342,6 +344,9 @@ impl Parser<'_> {
                 .is_some_and(|t| matches!(t.kind, TokenKind::LParen | TokenKind::Dot))
         {
             elem.name = self.take_name(token)?;
+        } else if starts_no_expression(Some(token)) {
+            // `,`, `)` and the like start no `part_elem` form.
+            return Err(self.syntax(Some(token)));
         } else {
             return Err(self.unsupported(token, "partition key expression"));
         }
@@ -503,21 +508,6 @@ pub(in crate::parser) fn type_name_from_names(names: Vec<Node>, location: i32) -
         location,
         ..TypeName::default()
     }
-}
-
-/// A `RangeVar` as a `Node` (a `def` of `INHERIT parent`).
-pub(in crate::parser) fn range_var_def(range_var: RangeVar) -> Node {
-    range_var_node(range_var)
-}
-
-/// A `List` of `items` as a `Node` (an `AlterTableCmd`'s `def` list).
-pub(in crate::parser) fn list_def(items: Vec<Node>) -> Node {
-    list_node(items)
-}
-
-/// A `String` as a `Node`.
-pub(in crate::parser) fn string_def(sval: String) -> Node {
-    string_node(sval)
 }
 
 /// An `Integer` as a `Node`.

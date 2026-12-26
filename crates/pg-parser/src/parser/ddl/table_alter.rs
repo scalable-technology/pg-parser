@@ -14,16 +14,17 @@
 
 use super::super::super::names::is_col_id;
 use super::super::super::{is_keyword, offset_i32, Parser};
-use super::super::common::{keyword_id, make_def_elem, NumericValue};
+use super::super::common::{
+    def_elem_node, keyword_id, list_node, make_def_elem, range_var_node, string_node, NumericValue,
+};
 use super::table_column::{column_def_node, constraint, constraint_node, CasTakes};
-use super::{integer_node, list_def, node_of, range_var_def, string_def, type_name_from_names};
+use super::{integer_node, node_of, type_name_from_names};
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
     node, AlterObjectDependsStmt, AlterObjectSchemaStmt, AlterTableCmd, AlterTableStmt,
-    AlterTableType as At, CollateClause, ColumnDef, ConstrType, DefElem, DropBehavior, Node,
-    ObjectType, PartitionCmd, RangeVar, RenameStmt, ReplicaIdentityStmt, String as PgString,
-    Token as PgToken,
+    AlterTableType as At, CollateClause, ColumnDef, ConstrType, DropBehavior, Node, ObjectType,
+    PartitionCmd, RangeVar, RenameStmt, ReplicaIdentityStmt, String as PgString, Token as PgToken,
 };
 
 /// An `AlterTableCmd` of `subtype`, every other field empty (`makeNode`:
@@ -332,7 +333,7 @@ impl Parser<'_> {
                 self.bump();
                 Ok(with_def(
                     At::AtResetRelOptions,
-                    list_def(self.parse_reloptions()?),
+                    list_node(self.parse_reloptions()?),
                 ))
             }
             Some(PgToken::Cluster) => {
@@ -362,12 +363,12 @@ impl Parser<'_> {
                 self.bump();
                 self.expect_kw(PgToken::Inherit)?;
                 let parent = self.parse_qualified_name()?;
-                Ok(with_def(At::AtDropInherit, range_var_def(parent)))
+                Ok(with_def(At::AtDropInherit, range_var_node(parent)))
             }
             Some(PgToken::Inherit) => {
                 self.bump();
                 let parent = self.parse_qualified_name()?;
-                Ok(with_def(At::AtAddInherit, range_var_def(parent)))
+                Ok(with_def(At::AtAddInherit, range_var_node(parent)))
             }
             Some(PgToken::Of) => {
                 self.bump();
@@ -402,7 +403,7 @@ impl Parser<'_> {
                 self.bump();
                 Ok(with_def(
                     At::AtGenericOptions,
-                    list_def(self.table_alter_generic_options()?),
+                    list_node(self.table_alter_generic_options()?),
                 ))
             }
             _ => Err(self.syntax(Some(token))),
@@ -517,7 +518,7 @@ impl Parser<'_> {
             Some(PgToken::Reset) => {
                 self.bump();
                 Ok(AlterTableCmd {
-                    def: Some(Box::new(list_def(self.parse_reloptions()?))),
+                    def: Some(Box::new(list_node(self.parse_reloptions()?))),
                     ..named(At::AtResetOptions, name)
                 })
             }
@@ -544,7 +545,7 @@ impl Parser<'_> {
             Some(PgToken::Options) => {
                 self.bump();
                 Ok(AlterTableCmd {
-                    def: Some(Box::new(list_def(self.table_alter_generic_options()?))),
+                    def: Some(Box::new(list_node(self.table_alter_generic_options()?))),
                     ..named(At::AtAlterColumnGenericOptions, name)
                 })
             }
@@ -576,7 +577,7 @@ impl Parser<'_> {
         };
         if token.kind == TokenKind::LParen {
             return Ok(AlterTableCmd {
-                def: Some(Box::new(list_def(self.parse_reloptions()?))),
+                def: Some(Box::new(list_node(self.parse_reloptions()?))),
                 ..named(At::AtSetOptions, name)
             });
         }
@@ -616,7 +617,7 @@ impl Parser<'_> {
                 self.bump();
                 let storage = self.table_storage_name()?;
                 Ok(AlterTableCmd {
-                    def: Some(Box::new(string_def(storage))),
+                    def: Some(Box::new(string_node(storage))),
                     ..named(At::AtSetStorage, name)
                 })
             }
@@ -624,7 +625,7 @@ impl Parser<'_> {
                 self.bump();
                 let compression = self.table_storage_name()?;
                 Ok(AlterTableCmd {
-                    def: Some(Box::new(string_def(compression))),
+                    def: Some(Box::new(string_node(compression))),
                     ..named(At::AtSetCompression, name)
                 })
             }
@@ -728,13 +729,17 @@ impl Parser<'_> {
                     } else {
                         None
                     };
-                    list.push(def_node(make_def_elem("restart".into(), arg, location)));
+                    list.push(def_elem_node(make_def_elem(
+                        "restart".into(),
+                        arg,
+                        location,
+                    )));
                 }
                 Some(PgToken::Set) if next == Some(PgToken::Generated) => {
                     self.pos += 2;
                     let (when, _) = self.table_generated_when()?;
                     let value = i32::from(when.as_bytes().first().copied().unwrap_or_default());
-                    list.push(def_node(make_def_elem(
+                    list.push(def_elem_node(make_def_elem(
                         "generated".into(),
                         Some(integer_node(value)),
                         location,
@@ -768,7 +773,7 @@ impl Parser<'_> {
             return Err(self.syntax(None));
         }
         Ok(AlterTableCmd {
-            def: Some(Box::new(list_def(list))),
+            def: Some(Box::new(list_node(list))),
             ..named(At::AtSetIdentity, name)
         })
     }
@@ -795,7 +800,7 @@ impl Parser<'_> {
         if token.kind == TokenKind::LParen {
             return Ok(with_def(
                 At::AtSetRelOptions,
-                list_def(self.parse_reloptions()?),
+                list_node(self.parse_reloptions()?),
             ));
         }
         match keyword_id(Some(token)) {
@@ -975,9 +980,4 @@ fn cmd_node(c: AlterTableCmd) -> Node {
 /// A `PartitionCmd` node.
 fn partition_cmd_node(c: PartitionCmd) -> Node {
     node_of(node::Node::PartitionCmd(c))
-}
-
-/// A `DefElem` node.
-fn def_node(def: DefElem) -> Node {
-    super::super::common::def_elem_node(def)
 }
