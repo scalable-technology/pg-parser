@@ -1420,6 +1420,83 @@ impl NodeRef<'_> {
     }
 }
 
+/// Statement context carried by [NodeEnum::nodes].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    None,
+    Select,
+    DML,
+    DDL,
+    Call,
+}
+
+impl NodeEnum {
+    /// Walk this node and every descendant in breadth-first order.
+    ///
+    /// The tuple contains the node, its one-based depth, the enclosing
+    /// statement context, and whether the node is under a WHERE clause.
+    /// Child order follows the schema. The walk includes all node fields,
+    /// including those omitted by pg_query's helper.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        use std::collections::VecDeque;
+
+        let mut work = VecDeque::from([(self.to_ref(), 1_i32, Context::None, false)]);
+        let mut nodes = Vec::new();
+        while let Some((node, depth, context, filter)) = work.pop_front() {
+            nodes.push((node, depth, context, filter));
+            let (child_context, inherited_filter) = match node {
+                NodeRef::SelectStmt(_) => (Context::Select, false),
+                NodeRef::InsertStmt(_)
+                | NodeRef::UpdateStmt(_)
+                | NodeRef::DeleteStmt(_)
+                | NodeRef::MergeStmt(_)
+                | NodeRef::CopyStmt(_) => (Context::DML, false),
+                NodeRef::CallStmt(_) => (Context::Call, false),
+                NodeRef::AlterTableStmt(_)
+                | NodeRef::CreateStmt(_)
+                | NodeRef::CreateTableAsStmt(_)
+                | NodeRef::TruncateStmt(_)
+                | NodeRef::ViewStmt(_)
+                | NodeRef::IndexStmt(_)
+                | NodeRef::CreateTrigStmt(_)
+                | NodeRef::RuleStmt(_)
+                | NodeRef::VacuumStmt(_)
+                | NodeRef::RefreshMatViewStmt(_)
+                | NodeRef::GrantStmt(_)
+                | NodeRef::LockStmt(_) => (Context::DDL, false),
+                _ => (context, filter),
+            };
+            visit_children(node, |child, is_filter| {
+                work.push_back((
+                    child,
+                    depth.saturating_add(1),
+                    child_context,
+                    is_filter || inherited_filter,
+                ));
+            });
+        }
+        nodes
+    }
+}
+
+impl protobuf::ParseResult {
+    /// Walk the statement roots and their descendants in statement order.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        self.stmts
+            .iter()
+            .filter_map(|raw| raw.stmt.as_deref()?.node.as_ref())
+            .flat_map(NodeEnum::nodes)
+            .collect()
+    }
+}
+
+impl crate::parser::ParseResult {
+    /// Walk the nodes in the underlying raw parse tree.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        self.protobuf.nodes()
+    }
+}
+
 /// Push `node`'s direct children onto `out`, in schema field order.
 ///
 /// A child is every message value one step down: each `Node` field and list
@@ -1433,15 +1510,19 @@ impl NodeRef<'_> {
 /// so a new schema field fails to compile until it is visited. A field that
 /// is not visited goes to `leaf`, which compiles only for scalars, enums and
 /// lists of them.
-#[deny(unused_variables)]
 pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
+    visit_children(node, |child, _| out.push(child));
+}
+
+#[deny(unused_variables)]
+fn visit_children<'a>(node: NodeRef<'a>, mut out: impl FnMut(NodeRef<'a>, bool)) {
     match node {
         NodeRef::Alias(protobuf::Alias {
             aliasname,
             colnames,
         }) => {
             leaf(aliasname);
-            push_nodes(colnames, out);
+            push_nodes(colnames, &mut out);
         }
         NodeRef::RangeVar(protobuf::RangeVar {
             catalogname,
@@ -1458,7 +1539,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(inh);
             leaf(relpersistence);
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             leaf(location);
         }
@@ -1482,25 +1563,25 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(functype);
-            push_nodes(ns_uris, out);
-            push_nodes(ns_names, out);
+            push_nodes(ns_uris, &mut out);
+            push_nodes(ns_names, &mut out);
             if let Some(n) = docexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rowexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(colnames, out);
-            push_nodes(coltypes, out);
-            push_nodes(coltypmods, out);
-            push_nodes(colcollations, out);
-            push_nodes(colexprs, out);
-            push_nodes(coldefexprs, out);
-            push_nodes(colvalexprs, out);
-            push_nodes(passingvalexprs, out);
+            push_nodes(colnames, &mut out);
+            push_nodes(coltypes, &mut out);
+            push_nodes(coltypmods, &mut out);
+            push_nodes(colcollations, &mut out);
+            push_nodes(colexprs, &mut out);
+            push_nodes(coldefexprs, &mut out);
+            push_nodes(colvalexprs, &mut out);
+            push_nodes(passingvalexprs, &mut out);
             leaf(notnulls);
             if let Some(n) = plan {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(ordinalitycol);
             leaf(location);
@@ -1516,15 +1597,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             skip_data,
         }) => {
             if let Some(n) = rel {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(col_names, out);
+            push_nodes(col_names, &mut out);
             leaf(access_method);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(on_commit);
             leaf(table_space_name);
             if let Some(n) = view_query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(skip_data);
         }
@@ -1540,7 +1621,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(varno);
             leaf(varattno);
@@ -1561,7 +1642,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(paramkind);
             leaf(paramid);
@@ -1592,19 +1673,19 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(aggfnoid);
             leaf(aggtype);
             leaf(aggcollid);
             leaf(inputcollid);
-            push_nodes(aggargtypes, out);
-            push_nodes(aggdirectargs, out);
-            push_nodes(args, out);
-            push_nodes(aggorder, out);
-            push_nodes(aggdistinct, out);
+            push_nodes(aggargtypes, &mut out);
+            push_nodes(aggdirectargs, &mut out);
+            push_nodes(args, &mut out);
+            push_nodes(aggorder, &mut out);
+            push_nodes(aggdistinct, &mut out);
             if let Some(n) = aggfilter {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(aggstar);
             leaf(aggvariadic);
@@ -1623,10 +1704,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(args, out);
-            push_nodes(refs, out);
+            push_nodes(args, &mut out);
+            push_nodes(refs, &mut out);
             leaf(agglevelsup);
             leaf(location);
         }
@@ -1645,17 +1726,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(winfnoid);
             leaf(wintype);
             leaf(wincollid);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             if let Some(n) = aggfilter {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(run_condition, out);
+            push_nodes(run_condition, &mut out);
             leaf(winref);
             leaf(winstar);
             leaf(winagg);
@@ -1669,13 +1750,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             arg,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(opno);
             leaf(inputcollid);
             leaf(wfunc_left);
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::MergeSupportFunc(protobuf::MergeSupportFunc {
@@ -1685,7 +1766,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(msftype);
             leaf(msfcollid);
@@ -1704,20 +1785,20 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             refassgnexpr,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(refcontainertype);
             leaf(refelemtype);
             leaf(refrestype);
             leaf(reftypmod);
             leaf(refcollid);
-            push_nodes(refupperindexpr, out);
-            push_nodes(reflowerindexpr, out);
+            push_nodes(refupperindexpr, &mut out);
+            push_nodes(reflowerindexpr, &mut out);
             if let Some(n) = refexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = refassgnexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::FuncExpr(protobuf::FuncExpr {
@@ -1733,7 +1814,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(funcid);
             leaf(funcresulttype);
@@ -1742,7 +1823,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(funcformat);
             leaf(funccollid);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::NamedArgExpr(protobuf::NamedArgExpr {
@@ -1753,10 +1834,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(name);
             leaf(argnumber);
@@ -1773,14 +1854,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(opno);
             leaf(opresulttype);
             leaf(opretset);
             leaf(opcollid);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::DistinctExpr(protobuf::DistinctExpr {
@@ -1794,14 +1875,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(opno);
             leaf(opresulttype);
             leaf(opretset);
             leaf(opcollid);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::NullIfExpr(protobuf::NullIfExpr {
@@ -1815,14 +1896,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(opno);
             leaf(opresulttype);
             leaf(opretset);
             leaf(opcollid);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::ScalarArrayOpExpr(protobuf::ScalarArrayOpExpr {
@@ -1834,12 +1915,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(opno);
             leaf(use_or);
             leaf(inputcollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::BoolExpr(protobuf::BoolExpr {
@@ -1849,10 +1930,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(boolop);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::SubLink(protobuf::SubLink {
@@ -1865,16 +1946,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(sub_link_type);
             leaf(sub_link_id);
             if let Some(n) = testexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(oper_name, out);
+            push_nodes(oper_name, &mut out);
             if let Some(n) = subselect {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -1898,13 +1979,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             per_call_cost,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(sub_link_type);
             if let Some(n) = testexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(param_ids, out);
+            push_nodes(param_ids, &mut out);
             leaf(plan_id);
             leaf(plan_name);
             leaf(first_col_type);
@@ -1913,17 +1994,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(use_hash_table);
             leaf(unknown_eq_false);
             leaf(parallel_safe);
-            push_nodes(set_param, out);
-            push_nodes(par_param, out);
-            push_nodes(args, out);
+            push_nodes(set_param, &mut out);
+            push_nodes(par_param, &mut out);
+            push_nodes(args, &mut out);
             leaf(startup_cost);
             leaf(per_call_cost);
         }
         NodeRef::AlternativeSubPlan(protobuf::AlternativeSubPlan { xpr, subplans }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(subplans, out);
+            push_nodes(subplans, &mut out);
         }
         NodeRef::FieldSelect(protobuf::FieldSelect {
             xpr,
@@ -1934,10 +2015,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             resultcollid,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(fieldnum);
             leaf(resulttype);
@@ -1952,13 +2033,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             resulttype,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(newvals, out);
-            push_nodes(fieldnums, out);
+            push_nodes(newvals, &mut out);
+            push_nodes(fieldnums, &mut out);
             leaf(resulttype);
         }
         NodeRef::RelabelType(protobuf::RelabelType {
@@ -1971,10 +2052,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resulttype);
             leaf(resulttypmod);
@@ -1991,10 +2072,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resulttype);
             leaf(resultcollid);
@@ -2012,13 +2093,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = elemexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resulttype);
             leaf(resulttypmod);
@@ -2034,10 +2115,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resulttype);
             leaf(convertformat);
@@ -2050,10 +2131,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(coll_oid);
             leaf(location);
@@ -2068,16 +2149,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(casetype);
             leaf(casecollid);
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             if let Some(n) = defresult {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -2088,13 +2169,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = result {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -2105,7 +2186,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             collation,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(type_id);
             leaf(type_mod);
@@ -2121,12 +2202,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(array_typeid);
             leaf(array_collid);
             leaf(element_typeid);
-            push_nodes(elements, out);
+            push_nodes(elements, &mut out);
             leaf(multidims);
             leaf(location);
         }
@@ -2139,12 +2220,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(row_typeid);
             leaf(row_format);
-            push_nodes(colnames, out);
+            push_nodes(colnames, &mut out);
             leaf(location);
         }
         NodeRef::RowCompareExpr(protobuf::RowCompareExpr {
@@ -2157,14 +2238,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             rargs,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(rctype);
-            push_nodes(opnos, out);
-            push_nodes(opfamilies, out);
-            push_nodes(inputcollids, out);
-            push_nodes(largs, out);
-            push_nodes(rargs, out);
+            push_nodes(opnos, &mut out);
+            push_nodes(opfamilies, &mut out);
+            push_nodes(inputcollids, &mut out);
+            push_nodes(largs, &mut out);
+            push_nodes(rargs, &mut out);
         }
         NodeRef::CoalesceExpr(protobuf::CoalesceExpr {
             xpr,
@@ -2174,11 +2255,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(coalescetype);
             leaf(coalescecollid);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::MinMaxExpr(protobuf::MinMaxExpr {
@@ -2191,13 +2272,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(minmaxtype);
             leaf(minmaxcollid);
             leaf(inputcollid);
             leaf(op);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(location);
         }
         NodeRef::SqlvalueFunction(protobuf::SqlValueFunction {
@@ -2208,7 +2289,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(op);
             leaf(r#type);
@@ -2229,13 +2310,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(op);
             leaf(name);
-            push_nodes(named_args, out);
-            push_nodes(arg_names, out);
-            push_nodes(args, out);
+            push_nodes(named_args, &mut out);
+            push_nodes(arg_names, &mut out);
+            push_nodes(args, &mut out);
             leaf(xmloption);
             leaf(indent);
             leaf(r#type);
@@ -2257,7 +2338,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             typmod,
         }) => {
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
             leaf(typid);
             leaf(typmod);
@@ -2268,13 +2349,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             format,
         }) => {
             if let Some(n) = raw_expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = formatted_expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
         }
         NodeRef::JsonConstructorExpr(protobuf::JsonConstructorExpr {
@@ -2289,18 +2370,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(r#type);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             if let Some(n) = func {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = coercion {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = returning {
-                out.push(NodeRef::JsonReturning(n));
+                out(NodeRef::JsonReturning(n), false);
             }
             leaf(absent_on_null);
             leaf(unique);
@@ -2314,10 +2395,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
             leaf(item_type);
             leaf(unique_keys);
@@ -2331,7 +2412,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(btype);
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(coerce);
             leaf(location);
@@ -2356,29 +2437,29 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(op);
             leaf(column_name);
             if let Some(n) = formatted_expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
             if let Some(n) = path_spec {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = returning {
-                out.push(NodeRef::JsonReturning(n));
+                out(NodeRef::JsonReturning(n), false);
             }
-            push_nodes(passing_names, out);
-            push_nodes(passing_values, out);
+            push_nodes(passing_names, &mut out);
+            push_nodes(passing_values, &mut out);
             if let Some(n) = on_empty {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             if let Some(n) = on_error {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             leaf(use_io_coercion);
             leaf(use_json_coercion);
@@ -2399,27 +2480,27 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             col_max,
         }) => {
             if let Some(n) = plan {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = path {
-                out.push(NodeRef::JsonTablePath(n));
+                out(NodeRef::JsonTablePath(n), false);
             }
             leaf(error_on_error);
             if let Some(n) = child {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(col_min);
             leaf(col_max);
         }
         NodeRef::JsonTableSiblingJoin(protobuf::JsonTableSiblingJoin { plan, lplan, rplan }) => {
             if let Some(n) = plan {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = lplan {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rplan {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::NullTest(protobuf::NullTest {
@@ -2430,10 +2511,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(nulltesttype);
             leaf(argisrow);
@@ -2446,10 +2527,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(booltesttype);
             leaf(location);
@@ -2466,10 +2547,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(command_type);
             leaf(r#override);
             if let Some(n) = qual {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(target_list, out);
-            push_nodes(update_colnos, out);
+            push_nodes(target_list, &mut out);
+            push_nodes(update_colnos, &mut out);
         }
         NodeRef::CoerceToDomain(protobuf::CoerceToDomain {
             xpr,
@@ -2481,10 +2562,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resulttype);
             leaf(resulttypmod);
@@ -2500,7 +2581,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(type_id);
             leaf(type_mod);
@@ -2515,7 +2596,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(type_id);
             leaf(type_mod);
@@ -2529,7 +2610,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             cursor_param,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(cvarno);
             leaf(cursor_name);
@@ -2541,7 +2622,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             type_id,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(seqid);
             leaf(type_id);
@@ -2553,10 +2634,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             inferopclass,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(infercollid);
             leaf(inferopclass);
@@ -2572,10 +2653,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             resjunk,
         }) => {
             if let Some(n) = xpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(resno);
             leaf(resname);
@@ -2601,27 +2682,27 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(jointype);
             leaf(is_natural);
             if let Some(n) = larg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rarg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(using_clause, out);
+            push_nodes(using_clause, &mut out);
             if let Some(n) = join_using_alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             if let Some(n) = quals {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             leaf(rtindex);
         }
         NodeRef::FromExpr(protobuf::FromExpr { fromlist, quals }) => {
-            push_nodes(fromlist, out);
+            push_nodes(fromlist, &mut out);
             if let Some(n) = quals {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::OnConflictExpr(protobuf::OnConflictExpr {
@@ -2635,17 +2716,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             excl_rel_tlist,
         }) => {
             leaf(action);
-            push_nodes(arbiter_elems, out);
+            push_nodes(arbiter_elems, &mut out);
             if let Some(n) = arbiter_where {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(constraint);
-            push_nodes(on_conflict_set, out);
+            push_nodes(on_conflict_set, &mut out);
             if let Some(n) = on_conflict_where {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(excl_rel_index);
-            push_nodes(excl_rel_tlist, out);
+            push_nodes(excl_rel_tlist, &mut out);
         }
         NodeRef::Query(protobuf::Query {
             command_type,
@@ -2695,7 +2776,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(query_source);
             leaf(can_set_tag);
             if let Some(n) = utility_stmt {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(result_relation);
             leaf(has_aggs);
@@ -2708,45 +2789,45 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(has_for_update);
             leaf(has_row_security);
             leaf(is_return);
-            push_nodes(cte_list, out);
-            push_nodes(rtable, out);
-            push_nodes(rteperminfos, out);
+            push_nodes(cte_list, &mut out);
+            push_nodes(rtable, &mut out);
+            push_nodes(rteperminfos, &mut out);
             if let Some(n) = jointree {
-                out.push(NodeRef::FromExpr(n));
+                out(NodeRef::FromExpr(n), false);
             }
-            push_nodes(merge_action_list, out);
+            push_nodes(merge_action_list, &mut out);
             leaf(merge_target_relation);
             if let Some(n) = merge_join_condition {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(target_list, out);
+            push_nodes(target_list, &mut out);
             leaf(r#override);
             if let Some(n) = on_conflict {
-                out.push(NodeRef::OnConflictExpr(n));
+                out(NodeRef::OnConflictExpr(n), false);
             }
-            push_nodes(returning_list, out);
-            push_nodes(group_clause, out);
+            push_nodes(returning_list, &mut out);
+            push_nodes(group_clause, &mut out);
             leaf(group_distinct);
-            push_nodes(grouping_sets, out);
+            push_nodes(grouping_sets, &mut out);
             if let Some(n) = having_qual {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(window_clause, out);
-            push_nodes(distinct_clause, out);
-            push_nodes(sort_clause, out);
+            push_nodes(window_clause, &mut out);
+            push_nodes(distinct_clause, &mut out);
+            push_nodes(sort_clause, &mut out);
             if let Some(n) = limit_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = limit_count {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(limit_option);
-            push_nodes(row_marks, out);
+            push_nodes(row_marks, &mut out);
             if let Some(n) = set_operations {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(constraint_deps, out);
-            push_nodes(with_check_options, out);
+            push_nodes(constraint_deps, &mut out);
+            push_nodes(with_check_options, &mut out);
             leaf(stmt_location);
             leaf(stmt_len);
         }
@@ -2760,17 +2841,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             array_bounds,
             location,
         }) => {
-            push_nodes(names, out);
+            push_nodes(names, &mut out);
             leaf(type_oid);
             leaf(setof);
             leaf(pct_type);
-            push_nodes(typmods, out);
+            push_nodes(typmods, &mut out);
             leaf(typemod);
-            push_nodes(array_bounds, out);
+            push_nodes(array_bounds, &mut out);
             leaf(location);
         }
         NodeRef::ColumnRef(protobuf::ColumnRef { fields, location }) => {
-            push_nodes(fields, out);
+            push_nodes(fields, &mut out);
             leaf(location);
         }
         NodeRef::ParamRef(protobuf::ParamRef { number, location }) => {
@@ -2785,12 +2866,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(kind);
-            push_nodes(name, out);
+            push_nodes(name, &mut out);
             if let Some(n) = lexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -2800,10 +2881,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(location);
         }
@@ -2813,9 +2894,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(collname, out);
+            push_nodes(collname, &mut out);
             leaf(location);
         }
         NodeRef::RoleSpec(protobuf::RoleSpec {
@@ -2840,14 +2921,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             funcformat,
             location,
         }) => {
-            push_nodes(funcname, out);
-            push_nodes(args, out);
-            push_nodes(agg_order, out);
+            push_nodes(funcname, &mut out);
+            push_nodes(args, &mut out);
+            push_nodes(agg_order, &mut out);
             if let Some(n) = agg_filter {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = over {
-                out.push(NodeRef::WindowDef(n));
+                out(NodeRef::WindowDef(n), false);
             }
             leaf(agg_within_group);
             leaf(agg_star);
@@ -2864,20 +2945,20 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(is_slice);
             if let Some(n) = lidx {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = uidx {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::AIndirection(protobuf::AIndirection { arg, indirection }) => {
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(indirection, out);
+            push_nodes(indirection, &mut out);
         }
         NodeRef::AArrayExpr(protobuf::AArrayExpr { elements, location }) => {
-            push_nodes(elements, out);
+            push_nodes(elements, &mut out);
             leaf(location);
         }
         NodeRef::ResTarget(protobuf::ResTarget {
@@ -2887,9 +2968,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(name);
-            push_nodes(indirection, out);
+            push_nodes(indirection, &mut out);
             if let Some(n) = val {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -2899,7 +2980,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             ncolumns,
         }) => {
             if let Some(n) = source {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(colno);
             leaf(ncolumns);
@@ -2912,11 +2993,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = node {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(sortby_dir);
             leaf(sortby_nulls);
-            push_nodes(use_op, out);
+            push_nodes(use_op, &mut out);
             leaf(location);
         }
         NodeRef::WindowDef(protobuf::WindowDef {
@@ -2931,14 +3012,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(name);
             leaf(refname);
-            push_nodes(partition_clause, out);
-            push_nodes(order_clause, out);
+            push_nodes(partition_clause, &mut out);
+            push_nodes(order_clause, &mut out);
             leaf(frame_options);
             if let Some(n) = start_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = end_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -2949,10 +3030,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(lateral);
             if let Some(n) = subquery {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
         }
         NodeRef::RangeFunction(protobuf::RangeFunction {
@@ -2966,11 +3047,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(lateral);
             leaf(ordinality);
             leaf(is_rowsfrom);
-            push_nodes(functions, out);
+            push_nodes(functions, &mut out);
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
-            push_nodes(coldeflist, out);
+            push_nodes(coldeflist, &mut out);
         }
         NodeRef::RangeTableFunc(protobuf::RangeTableFunc {
             lateral,
@@ -2983,15 +3064,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(lateral);
             if let Some(n) = docexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rowexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(namespaces, out);
-            push_nodes(columns, out);
+            push_nodes(namespaces, &mut out);
+            push_nodes(columns, &mut out);
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             leaf(location);
         }
@@ -3006,15 +3087,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(colname);
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(for_ordinality);
             leaf(is_not_null);
             if let Some(n) = colexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = coldefexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -3026,12 +3107,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = relation {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(method, out);
-            push_nodes(args, out);
+            push_nodes(method, &mut out);
+            push_nodes(args, &mut out);
             if let Some(n) = repeatable {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -3058,7 +3139,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(colname);
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(compression);
             leaf(inhcount);
@@ -3068,22 +3149,22 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(storage);
             leaf(storage_name);
             if let Some(n) = raw_default {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = cooked_default {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(identity);
             if let Some(n) = identity_sequence {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(generated);
             if let Some(n) = coll_clause {
-                out.push(NodeRef::CollateClause(n));
+                out(NodeRef::CollateClause(n), false);
             }
             leaf(coll_oid);
-            push_nodes(constraints, out);
-            push_nodes(fdwoptions, out);
+            push_nodes(constraints, &mut out);
+            push_nodes(fdwoptions, &mut out);
             leaf(location);
         }
         NodeRef::TableLikeClause(protobuf::TableLikeClause {
@@ -3092,7 +3173,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             relation_oid,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(options);
             leaf(relation_oid);
@@ -3109,12 +3190,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(name);
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(indexcolname);
-            push_nodes(collation, out);
-            push_nodes(opclass, out);
-            push_nodes(opclassopts, out);
+            push_nodes(collation, &mut out);
+            push_nodes(opclass, &mut out);
+            push_nodes(opclassopts, &mut out);
             leaf(ordering);
             leaf(nulls_ordering);
         }
@@ -3128,7 +3209,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(defnamespace);
             leaf(defname);
             if let Some(n) = arg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(defaction);
             leaf(location);
@@ -3138,7 +3219,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             strength,
             wait_policy,
         }) => {
-            push_nodes(locked_rels, out);
+            push_nodes(locked_rels, &mut out);
             leaf(strength);
             leaf(wait_policy);
         }
@@ -3151,10 +3232,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(xmloption);
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(indent);
             leaf(location);
@@ -3168,10 +3249,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(name);
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(collation, out);
-            push_nodes(opclass, out);
+            push_nodes(collation, &mut out);
+            push_nodes(opclass, &mut out);
             leaf(location);
         }
         NodeRef::PartitionSpec(protobuf::PartitionSpec {
@@ -3180,7 +3261,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(strategy);
-            push_nodes(part_params, out);
+            push_nodes(part_params, &mut out);
             leaf(location);
         }
         NodeRef::PartitionBoundSpec(protobuf::PartitionBoundSpec {
@@ -3197,9 +3278,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(is_default);
             leaf(modulus);
             leaf(remainder);
-            push_nodes(listdatums, out);
-            push_nodes(lowerdatums, out);
-            push_nodes(upperdatums, out);
+            push_nodes(listdatums, &mut out);
+            push_nodes(lowerdatums, &mut out);
+            push_nodes(upperdatums, &mut out);
             leaf(location);
         }
         NodeRef::PartitionRangeDatum(protobuf::PartitionRangeDatum {
@@ -3209,7 +3290,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(kind);
             if let Some(n) = value {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(location);
         }
@@ -3220,10 +3301,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             concurrent,
         }) => {
             if let Some(n) = name {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = bound {
-                out.push(NodeRef::PartitionBoundSpec(n));
+                out(NodeRef::PartitionBoundSpec(n), false);
             }
             leaf(concurrent);
         }
@@ -3262,10 +3343,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             security_quals,
         }) => {
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             if let Some(n) = eref {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             leaf(rtekind);
             leaf(relid);
@@ -3274,37 +3355,37 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(rellockmode);
             leaf(perminfoindex);
             if let Some(n) = tablesample {
-                out.push(NodeRef::TableSampleClause(n));
+                out(NodeRef::TableSampleClause(n), false);
             }
             if let Some(n) = subquery {
-                out.push(NodeRef::Query(n));
+                out(NodeRef::Query(n), false);
             }
             leaf(security_barrier);
             leaf(jointype);
             leaf(joinmergedcols);
-            push_nodes(joinaliasvars, out);
-            push_nodes(joinleftcols, out);
-            push_nodes(joinrightcols, out);
+            push_nodes(joinaliasvars, &mut out);
+            push_nodes(joinleftcols, &mut out);
+            push_nodes(joinrightcols, &mut out);
             if let Some(n) = join_using_alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
-            push_nodes(functions, out);
+            push_nodes(functions, &mut out);
             leaf(funcordinality);
             if let Some(n) = tablefunc {
-                out.push(NodeRef::TableFunc(n));
+                out(NodeRef::TableFunc(n), false);
             }
-            push_nodes(values_lists, out);
+            push_nodes(values_lists, &mut out);
             leaf(ctename);
             leaf(ctelevelsup);
             leaf(self_reference);
-            push_nodes(coltypes, out);
-            push_nodes(coltypmods, out);
-            push_nodes(colcollations, out);
+            push_nodes(coltypes, &mut out);
+            push_nodes(coltypmods, &mut out);
+            push_nodes(colcollations, &mut out);
             leaf(enrname);
             leaf(enrtuples);
             leaf(lateral);
             leaf(in_from_cl);
-            push_nodes(security_quals, out);
+            push_nodes(security_quals, &mut out);
         }
         NodeRef::RtepermissionInfo(protobuf::RtePermissionInfo {
             relid,
@@ -3333,13 +3414,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             funcparams,
         }) => {
             if let Some(n) = funcexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(funccolcount);
-            push_nodes(funccolnames, out);
-            push_nodes(funccoltypes, out);
-            push_nodes(funccoltypmods, out);
-            push_nodes(funccolcollations, out);
+            push_nodes(funccolnames, &mut out);
+            push_nodes(funccoltypes, &mut out);
+            push_nodes(funccoltypmods, &mut out);
+            push_nodes(funccolcollations, &mut out);
             leaf(funcparams);
         }
         NodeRef::TableSampleClause(protobuf::TableSampleClause {
@@ -3348,9 +3429,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             repeatable,
         }) => {
             leaf(tsmhandler);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             if let Some(n) = repeatable {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::WithCheckOption(protobuf::WithCheckOption {
@@ -3364,7 +3445,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(relname);
             leaf(polname);
             if let Some(n) = qual {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(cascaded);
         }
@@ -3387,7 +3468,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(kind);
-            push_nodes(content, out);
+            push_nodes(content, &mut out);
             leaf(location);
         }
         NodeRef::WindowClause(protobuf::WindowClause {
@@ -3408,14 +3489,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(name);
             leaf(refname);
-            push_nodes(partition_clause, out);
-            push_nodes(order_clause, out);
+            push_nodes(partition_clause, &mut out);
+            push_nodes(order_clause, &mut out);
             leaf(frame_options);
             if let Some(n) = start_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = end_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(start_in_range_func);
             leaf(end_in_range_func);
@@ -3441,7 +3522,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             recursive,
             location,
         }) => {
-            push_nodes(ctes, out);
+            push_nodes(ctes, &mut out);
             leaf(recursive);
             leaf(location);
         }
@@ -3451,9 +3532,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             conname,
             location,
         }) => {
-            push_nodes(index_elems, out);
+            push_nodes(index_elems, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
             leaf(conname);
             leaf(location);
@@ -3467,11 +3548,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(action);
             if let Some(n) = infer {
-                out.push(NodeRef::InferClause(n));
+                out(NodeRef::InferClause(n), false);
             }
-            push_nodes(target_list, out);
+            push_nodes(target_list, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
             leaf(location);
         }
@@ -3481,7 +3562,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             search_seq_column,
             location,
         }) => {
-            push_nodes(search_col_list, out);
+            push_nodes(search_col_list, &mut out);
             leaf(search_breadth_first);
             leaf(search_seq_column);
             leaf(location);
@@ -3498,13 +3579,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             cycle_mark_collation,
             cycle_mark_neop,
         }) => {
-            push_nodes(cycle_col_list, out);
+            push_nodes(cycle_col_list, &mut out);
             leaf(cycle_mark_column);
             if let Some(n) = cycle_mark_value {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = cycle_mark_default {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(cycle_path_column);
             leaf(location);
@@ -3529,24 +3610,24 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             ctecolcollations,
         }) => {
             leaf(ctename);
-            push_nodes(aliascolnames, out);
+            push_nodes(aliascolnames, &mut out);
             leaf(ctematerialized);
             if let Some(n) = ctequery {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = search_clause {
-                out.push(NodeRef::CtesearchClause(n));
+                out(NodeRef::CtesearchClause(n), false);
             }
             if let Some(n) = cycle_clause {
-                out.push(NodeRef::CtecycleClause(n));
+                out(NodeRef::CtecycleClause(n), false);
             }
             leaf(location);
             leaf(cterecursive);
             leaf(cterefcount);
-            push_nodes(ctecolnames, out);
-            push_nodes(ctecoltypes, out);
-            push_nodes(ctecoltypmods, out);
-            push_nodes(ctecolcollations, out);
+            push_nodes(ctecolnames, &mut out);
+            push_nodes(ctecoltypes, &mut out);
+            push_nodes(ctecoltypmods, &mut out);
+            push_nodes(ctecolcollations, &mut out);
         }
         NodeRef::MergeWhenClause(protobuf::MergeWhenClause {
             match_kind,
@@ -3560,10 +3641,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(command_type);
             leaf(r#override);
             if let Some(n) = condition {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(target_list, out);
-            push_nodes(values, out);
+            push_nodes(target_list, &mut out);
+            push_nodes(values, &mut out);
         }
         NodeRef::TriggerTransition(protobuf::TriggerTransition {
             name,
@@ -3579,15 +3660,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             returning,
         }) => {
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             if let Some(n) = returning {
-                out.push(NodeRef::JsonReturning(n));
+                out(NodeRef::JsonReturning(n), false);
             }
         }
         NodeRef::JsonArgument(protobuf::JsonArgument { val, name }) => {
             if let Some(n) = val {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             leaf(name);
         }
@@ -3607,20 +3688,20 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(op);
             leaf(column_name);
             if let Some(n) = context_item {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             if let Some(n) = pathspec {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(passing, out);
+            push_nodes(passing, &mut out);
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             if let Some(n) = on_empty {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             if let Some(n) = on_error {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             leaf(wrapper);
             leaf(quotes);
@@ -3633,7 +3714,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = string {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(name);
             leaf(name_location);
@@ -3650,18 +3731,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = context_item {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             if let Some(n) = pathspec {
-                out.push(NodeRef::JsonTablePathSpec(n));
+                out(NodeRef::JsonTablePathSpec(n), false);
             }
-            push_nodes(passing, out);
-            push_nodes(columns, out);
+            push_nodes(passing, &mut out);
+            push_nodes(columns, &mut out);
             if let Some(n) = on_error {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             if let Some(n) = alias {
-                out.push(NodeRef::Alias(n));
+                out(NodeRef::Alias(n), false);
             }
             leaf(lateral);
             leaf(location);
@@ -3682,31 +3763,31 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(coltype);
             leaf(name);
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             if let Some(n) = pathspec {
-                out.push(NodeRef::JsonTablePathSpec(n));
+                out(NodeRef::JsonTablePathSpec(n), false);
             }
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
             leaf(wrapper);
             leaf(quotes);
-            push_nodes(columns, out);
+            push_nodes(columns, &mut out);
             if let Some(n) = on_empty {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             if let Some(n) = on_error {
-                out.push(NodeRef::JsonBehavior(n));
+                out(NodeRef::JsonBehavior(n), false);
             }
             leaf(location);
         }
         NodeRef::JsonKeyValue(protobuf::JsonKeyValue { key, value }) => {
             if let Some(n) = key {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = value {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
         }
         NodeRef::JsonParseExpr(protobuf::JsonParseExpr {
@@ -3716,10 +3797,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = expr {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             leaf(unique_keys);
             leaf(location);
@@ -3730,10 +3811,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             leaf(location);
         }
@@ -3743,10 +3824,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = expr {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             leaf(location);
         }
@@ -3757,9 +3838,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             unique,
             location,
         }) => {
-            push_nodes(exprs, out);
+            push_nodes(exprs, &mut out);
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             leaf(absent_on_null);
             leaf(unique);
@@ -3771,9 +3852,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             absent_on_null,
             location,
         }) => {
-            push_nodes(exprs, out);
+            push_nodes(exprs, &mut out);
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             leaf(absent_on_null);
             leaf(location);
@@ -3786,13 +3867,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             if let Some(n) = format {
-                out.push(NodeRef::JsonFormat(n));
+                out(NodeRef::JsonFormat(n), false);
             }
             leaf(absent_on_null);
             leaf(location);
@@ -3805,14 +3886,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             if let Some(n) = output {
-                out.push(NodeRef::JsonOutput(n));
+                out(NodeRef::JsonOutput(n), false);
             }
             if let Some(n) = agg_filter {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(agg_order, out);
+            push_nodes(agg_order, &mut out);
             if let Some(n) = over {
-                out.push(NodeRef::WindowDef(n));
+                out(NodeRef::WindowDef(n), false);
             }
             leaf(location);
         }
@@ -3823,10 +3904,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             unique,
         }) => {
             if let Some(n) = constructor {
-                out.push(NodeRef::JsonAggConstructor(n));
+                out(NodeRef::JsonAggConstructor(n), false);
             }
             if let Some(n) = arg {
-                out.push(NodeRef::JsonKeyValue(n));
+                out(NodeRef::JsonKeyValue(n), false);
             }
             leaf(absent_on_null);
             leaf(unique);
@@ -3837,10 +3918,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             absent_on_null,
         }) => {
             if let Some(n) = constructor {
-                out.push(NodeRef::JsonAggConstructor(n));
+                out(NodeRef::JsonAggConstructor(n), false);
             }
             if let Some(n) = arg {
-                out.push(NodeRef::JsonValueExpr(n));
+                out(NodeRef::JsonValueExpr(n), false);
             }
             leaf(absent_on_null);
         }
@@ -3850,7 +3931,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             stmt_len,
         }) => {
             if let Some(n) = stmt {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(stmt_location);
             leaf(stmt_len);
@@ -3865,18 +3946,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             r#override,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(cols, out);
+            push_nodes(cols, &mut out);
             if let Some(n) = select_stmt {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = on_conflict_clause {
-                out.push(NodeRef::OnConflictClause(n));
+                out(NodeRef::OnConflictClause(n), false);
             }
-            push_nodes(returning_list, out);
+            push_nodes(returning_list, &mut out);
             if let Some(n) = with_clause {
-                out.push(NodeRef::WithClause(n));
+                out(NodeRef::WithClause(n), false);
             }
             leaf(r#override);
         }
@@ -3888,15 +3969,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             with_clause,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(using_clause, out);
+            push_nodes(using_clause, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
-            push_nodes(returning_list, out);
+            push_nodes(returning_list, &mut out);
             if let Some(n) = with_clause {
-                out.push(NodeRef::WithClause(n));
+                out(NodeRef::WithClause(n), false);
             }
         }
         NodeRef::UpdateStmt(protobuf::UpdateStmt {
@@ -3908,16 +3989,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             with_clause,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(target_list, out);
+            push_nodes(target_list, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
-            push_nodes(from_clause, out);
-            push_nodes(returning_list, out);
+            push_nodes(from_clause, &mut out);
+            push_nodes(returning_list, &mut out);
             if let Some(n) = with_clause {
-                out.push(NodeRef::WithClause(n));
+                out(NodeRef::WithClause(n), false);
             }
         }
         NodeRef::MergeStmt(protobuf::MergeStmt {
@@ -3929,18 +4010,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             with_clause,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = source_relation {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = join_condition {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(merge_when_clauses, out);
-            push_nodes(returning_list, out);
+            push_nodes(merge_when_clauses, &mut out);
+            push_nodes(returning_list, &mut out);
             if let Some(n) = with_clause {
-                out.push(NodeRef::WithClause(n));
+                out(NodeRef::WithClause(n), false);
             }
         }
         NodeRef::SelectStmt(protobuf::SelectStmt {
@@ -3965,41 +4046,41 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             larg,
             rarg,
         }) => {
-            push_nodes(distinct_clause, out);
+            push_nodes(distinct_clause, &mut out);
             if let Some(n) = into_clause {
-                out.push(NodeRef::IntoClause(n));
+                out(NodeRef::IntoClause(n), false);
             }
-            push_nodes(target_list, out);
-            push_nodes(from_clause, out);
+            push_nodes(target_list, &mut out);
+            push_nodes(from_clause, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
-            push_nodes(group_clause, out);
+            push_nodes(group_clause, &mut out);
             leaf(group_distinct);
             if let Some(n) = having_clause {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(window_clause, out);
-            push_nodes(values_lists, out);
-            push_nodes(sort_clause, out);
+            push_nodes(window_clause, &mut out);
+            push_nodes(values_lists, &mut out);
+            push_nodes(sort_clause, &mut out);
             if let Some(n) = limit_offset {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = limit_count {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(limit_option);
-            push_nodes(locking_clause, out);
+            push_nodes(locking_clause, &mut out);
             if let Some(n) = with_clause {
-                out.push(NodeRef::WithClause(n));
+                out(NodeRef::WithClause(n), false);
             }
             leaf(op);
             leaf(all);
             if let Some(n) = larg {
-                out.push(NodeRef::SelectStmt(n));
+                out(NodeRef::SelectStmt(n), false);
             }
             if let Some(n) = rarg {
-                out.push(NodeRef::SelectStmt(n));
+                out(NodeRef::SelectStmt(n), false);
             }
         }
         NodeRef::SetOperationStmt(protobuf::SetOperationStmt {
@@ -4015,19 +4096,19 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(op);
             leaf(all);
             if let Some(n) = larg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = rarg {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(col_types, out);
-            push_nodes(col_typmods, out);
-            push_nodes(col_collations, out);
-            push_nodes(group_clauses, out);
+            push_nodes(col_types, &mut out);
+            push_nodes(col_typmods, &mut out);
+            push_nodes(col_collations, &mut out);
+            push_nodes(group_clauses, &mut out);
         }
         NodeRef::ReturnStmt(protobuf::ReturnStmt { returnval }) => {
             if let Some(n) = returnval {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::PlassignStmt(protobuf::PlAssignStmt {
@@ -4038,10 +4119,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(name);
-            push_nodes(indirection, out);
+            push_nodes(indirection, &mut out);
             leaf(nnames);
             if let Some(n) = val {
-                out.push(NodeRef::SelectStmt(n));
+                out(NodeRef::SelectStmt(n), false);
             }
             leaf(location);
         }
@@ -4053,9 +4134,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(schemaname);
             if let Some(n) = authrole {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
-            push_nodes(schema_elts, out);
+            push_nodes(schema_elts, &mut out);
             leaf(if_not_exists);
         }
         NodeRef::AlterTableStmt(protobuf::AlterTableStmt {
@@ -4065,9 +4146,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(cmds, out);
+            push_nodes(cmds, &mut out);
             leaf(objtype);
             leaf(missing_ok);
         }
@@ -4092,17 +4173,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(name);
             leaf(num);
             if let Some(n) = newowner {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             if let Some(n) = def {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(behavior);
             leaf(missing_ok);
             leaf(recurse);
         }
         NodeRef::AlterCollationStmt(protobuf::AlterCollationStmt { collname }) => {
-            push_nodes(collname, out);
+            push_nodes(collname, &mut out);
         }
         NodeRef::AlterDomainStmt(protobuf::AlterDomainStmt {
             subtype,
@@ -4113,10 +4194,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
         }) => {
             leaf(subtype);
-            push_nodes(type_name, out);
+            push_nodes(type_name, &mut out);
             leaf(name);
             if let Some(n) = def {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(behavior);
             leaf(missing_ok);
@@ -4135,12 +4216,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(is_grant);
             leaf(targtype);
             leaf(objtype);
-            push_nodes(objects, out);
-            push_nodes(privileges, out);
-            push_nodes(grantees, out);
+            push_nodes(objects, &mut out);
+            push_nodes(privileges, &mut out);
+            push_nodes(grantees, &mut out);
             leaf(grant_option);
             if let Some(n) = grantor {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(behavior);
         }
@@ -4150,14 +4231,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             objfuncargs,
             args_unspecified,
         }) => {
-            push_nodes(objname, out);
-            push_nodes(objargs, out);
-            push_nodes(objfuncargs, out);
+            push_nodes(objname, &mut out);
+            push_nodes(objargs, &mut out);
+            push_nodes(objfuncargs, &mut out);
             leaf(args_unspecified);
         }
         NodeRef::AccessPriv(protobuf::AccessPriv { priv_name, cols }) => {
             leaf(priv_name);
-            push_nodes(cols, out);
+            push_nodes(cols, &mut out);
         }
         NodeRef::GrantRoleStmt(protobuf::GrantRoleStmt {
             granted_roles,
@@ -4167,12 +4248,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             grantor,
             behavior,
         }) => {
-            push_nodes(granted_roles, out);
-            push_nodes(grantee_roles, out);
+            push_nodes(granted_roles, &mut out);
+            push_nodes(grantee_roles, &mut out);
             leaf(is_grant);
-            push_nodes(opt, out);
+            push_nodes(opt, &mut out);
             if let Some(n) = grantor {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(behavior);
         }
@@ -4180,9 +4261,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
             action,
         }) => {
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             if let Some(n) = action {
-                out.push(NodeRef::GrantStmt(n));
+                out(NodeRef::GrantStmt(n), false);
             }
         }
         NodeRef::CopyStmt(protobuf::CopyStmt {
@@ -4196,18 +4277,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             where_clause,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(attlist, out);
+            push_nodes(attlist, &mut out);
             leaf(is_from);
             leaf(is_program);
             leaf(filename);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
         }
         NodeRef::VariableSetStmt(protobuf::VariableSetStmt {
@@ -4218,7 +4299,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(kind);
             leaf(name);
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
             leaf(is_local);
         }
         NodeRef::VariableShowStmt(protobuf::VariableShowStmt { name }) => {
@@ -4239,21 +4320,21 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             if_not_exists,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(table_elts, out);
-            push_nodes(inh_relations, out);
+            push_nodes(table_elts, &mut out);
+            push_nodes(inh_relations, &mut out);
             if let Some(n) = partbound {
-                out.push(NodeRef::PartitionBoundSpec(n));
+                out(NodeRef::PartitionBoundSpec(n), false);
             }
             if let Some(n) = partspec {
-                out.push(NodeRef::PartitionSpec(n));
+                out(NodeRef::PartitionSpec(n), false);
             }
             if let Some(n) = of_typename {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
-            push_nodes(constraints, out);
-            push_nodes(options, out);
+            push_nodes(constraints, &mut out);
+            push_nodes(options, &mut out);
             leaf(oncommit);
             leaf(tablespacename);
             leaf(access_method);
@@ -4300,33 +4381,33 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(initially_valid);
             leaf(is_no_inherit);
             if let Some(n) = raw_expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(cooked_expr);
             leaf(generated_when);
             leaf(inhcount);
             leaf(nulls_not_distinct);
-            push_nodes(keys, out);
-            push_nodes(including, out);
-            push_nodes(exclusions, out);
-            push_nodes(options, out);
+            push_nodes(keys, &mut out);
+            push_nodes(including, &mut out);
+            push_nodes(exclusions, &mut out);
+            push_nodes(options, &mut out);
             leaf(indexname);
             leaf(indexspace);
             leaf(reset_default_tblspc);
             leaf(access_method);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
             if let Some(n) = pktable {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(fk_attrs, out);
-            push_nodes(pk_attrs, out);
+            push_nodes(fk_attrs, &mut out);
+            push_nodes(pk_attrs, &mut out);
             leaf(fk_matchtype);
             leaf(fk_upd_action);
             leaf(fk_del_action);
-            push_nodes(fk_del_set_cols, out);
-            push_nodes(old_conpfeqop, out);
+            push_nodes(fk_del_set_cols, &mut out);
+            push_nodes(old_conpfeqop, &mut out);
             leaf(old_pktable_oid);
             leaf(location);
         }
@@ -4338,10 +4419,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(tablespacename);
             if let Some(n) = owner {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(location);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::DropTableSpaceStmt(protobuf::DropTableSpaceStmt {
             tablespacename,
@@ -4356,7 +4437,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             is_reset,
         }) => {
             leaf(tablespacename);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(is_reset);
         }
         NodeRef::AlterTableMoveAllStmt(protobuf::AlterTableMoveAllStmt {
@@ -4368,7 +4449,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(orig_tablespacename);
             leaf(objtype);
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             leaf(new_tablespacename);
             leaf(nowait);
         }
@@ -4379,11 +4460,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(extname);
             leaf(if_not_exists);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterExtensionStmt(protobuf::AlterExtensionStmt { extname, options }) => {
             leaf(extname);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterExtensionContentsStmt(protobuf::AlterExtensionContentsStmt {
             extname,
@@ -4395,7 +4476,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(action);
             leaf(objtype);
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::CreateFdwStmt(protobuf::CreateFdwStmt {
@@ -4404,8 +4485,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
         }) => {
             leaf(fdwname);
-            push_nodes(func_options, out);
-            push_nodes(options, out);
+            push_nodes(func_options, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterFdwStmt(protobuf::AlterFdwStmt {
             fdwname,
@@ -4413,8 +4494,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
         }) => {
             leaf(fdwname);
-            push_nodes(func_options, out);
-            push_nodes(options, out);
+            push_nodes(func_options, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::CreateForeignServerStmt(protobuf::CreateForeignServerStmt {
             servername,
@@ -4429,7 +4510,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(version);
             leaf(fdwname);
             leaf(if_not_exists);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterForeignServerStmt(protobuf::AlterForeignServerStmt {
             servername,
@@ -4439,7 +4520,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(servername);
             leaf(version);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(has_version);
         }
         NodeRef::CreateForeignTableStmt(protobuf::CreateForeignTableStmt {
@@ -4448,10 +4529,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
         }) => {
             if let Some(n) = base_stmt {
-                out.push(NodeRef::CreateStmt(n));
+                out(NodeRef::CreateStmt(n), false);
             }
             leaf(servername);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::CreateUserMappingStmt(protobuf::CreateUserMappingStmt {
             user,
@@ -4460,11 +4541,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
         }) => {
             if let Some(n) = user {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(servername);
             leaf(if_not_exists);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterUserMappingStmt(protobuf::AlterUserMappingStmt {
             user,
@@ -4472,10 +4553,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             options,
         }) => {
             if let Some(n) = user {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(servername);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::DropUserMappingStmt(protobuf::DropUserMappingStmt {
             user,
@@ -4483,7 +4564,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
         }) => {
             if let Some(n) = user {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(servername);
             leaf(missing_ok);
@@ -4500,8 +4581,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(remote_schema);
             leaf(local_schema);
             leaf(list_type);
-            push_nodes(table_list, out);
-            push_nodes(options, out);
+            push_nodes(table_list, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::CreatePolicyStmt(protobuf::CreatePolicyStmt {
             policy_name,
@@ -4514,16 +4595,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(policy_name);
             if let Some(n) = table {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(cmd_name);
             leaf(permissive);
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             if let Some(n) = qual {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = with_check {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::AlterPolicyStmt(protobuf::AlterPolicyStmt {
@@ -4535,14 +4616,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(policy_name);
             if let Some(n) = table {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             if let Some(n) = qual {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = with_check {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::CreateAmStmt(protobuf::CreateAmStmt {
@@ -4551,7 +4632,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             amtype,
         }) => {
             leaf(amname);
-            push_nodes(handler_name, out);
+            push_nodes(handler_name, &mut out);
             leaf(amtype);
         }
         NodeRef::CreateTrigStmt(protobuf::CreateTrigStmt {
@@ -4575,22 +4656,22 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(isconstraint);
             leaf(trigname);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(funcname, out);
-            push_nodes(args, out);
+            push_nodes(funcname, &mut out);
+            push_nodes(args, &mut out);
             leaf(row);
             leaf(timing);
             leaf(events);
-            push_nodes(columns, out);
+            push_nodes(columns, &mut out);
             if let Some(n) = when_clause {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(transition_rels, out);
+            push_nodes(transition_rels, &mut out);
             leaf(deferrable);
             leaf(initdeferred);
             if let Some(n) = constrrel {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
         }
         NodeRef::CreateEventTrigStmt(protobuf::CreateEventTrigStmt {
@@ -4601,8 +4682,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(trigname);
             leaf(eventname);
-            push_nodes(whenclause, out);
-            push_nodes(funcname, out);
+            push_nodes(whenclause, &mut out);
+            push_nodes(funcname, &mut out);
         }
         NodeRef::AlterEventTrigStmt(protobuf::AlterEventTrigStmt {
             trigname,
@@ -4621,9 +4702,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(replace);
             leaf(plname);
-            push_nodes(plhandler, out);
-            push_nodes(plinline, out);
-            push_nodes(plvalidator, out);
+            push_nodes(plhandler, &mut out);
+            push_nodes(plinline, &mut out);
+            push_nodes(plvalidator, &mut out);
             leaf(pltrusted);
         }
         NodeRef::CreateRoleStmt(protobuf::CreateRoleStmt {
@@ -4633,7 +4714,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(stmt_type);
             leaf(role);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterRoleStmt(protobuf::AlterRoleStmt {
             role,
@@ -4641,9 +4722,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             action,
         }) => {
             if let Some(n) = role {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(action);
         }
         NodeRef::AlterRoleSetStmt(protobuf::AlterRoleSetStmt {
@@ -4652,15 +4733,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             setstmt,
         }) => {
             if let Some(n) = role {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
             leaf(database);
             if let Some(n) = setstmt {
-                out.push(NodeRef::VariableSetStmt(n));
+                out(NodeRef::VariableSetStmt(n), false);
             }
         }
         NodeRef::DropRoleStmt(protobuf::DropRoleStmt { roles, missing_ok }) => {
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             leaf(missing_ok);
         }
         NodeRef::CreateSeqStmt(protobuf::CreateSeqStmt {
@@ -4671,9 +4752,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             if_not_exists,
         }) => {
             if let Some(n) = sequence {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(owner_id);
             leaf(for_identity);
             leaf(if_not_exists);
@@ -4685,9 +4766,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
         }) => {
             if let Some(n) = sequence {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(for_identity);
             leaf(missing_ok);
         }
@@ -4702,9 +4783,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(kind);
             leaf(oldstyle);
-            push_nodes(defnames, out);
-            push_nodes(args, out);
-            push_nodes(definition, out);
+            push_nodes(defnames, &mut out);
+            push_nodes(args, &mut out);
+            push_nodes(definition, &mut out);
             leaf(if_not_exists);
             leaf(replace);
         }
@@ -4714,14 +4795,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             coll_clause,
             constraints,
         }) => {
-            push_nodes(domainname, out);
+            push_nodes(domainname, &mut out);
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             if let Some(n) = coll_clause {
-                out.push(NodeRef::CollateClause(n));
+                out(NodeRef::CollateClause(n), false);
             }
-            push_nodes(constraints, out);
+            push_nodes(constraints, &mut out);
         }
         NodeRef::CreateOpClassStmt(protobuf::CreateOpClassStmt {
             opclassname,
@@ -4731,13 +4812,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             items,
             is_default,
         }) => {
-            push_nodes(opclassname, out);
-            push_nodes(opfamilyname, out);
+            push_nodes(opclassname, &mut out);
+            push_nodes(opfamilyname, &mut out);
             leaf(amname);
             if let Some(n) = datatype {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
-            push_nodes(items, out);
+            push_nodes(items, &mut out);
             leaf(is_default);
         }
         NodeRef::CreateOpClassItem(protobuf::CreateOpClassItem {
@@ -4750,20 +4831,20 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(itemtype);
             if let Some(n) = name {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
             leaf(number);
-            push_nodes(order_family, out);
-            push_nodes(class_args, out);
+            push_nodes(order_family, &mut out);
+            push_nodes(class_args, &mut out);
             if let Some(n) = storedtype {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
         }
         NodeRef::CreateOpFamilyStmt(protobuf::CreateOpFamilyStmt {
             opfamilyname,
             amname,
         }) => {
-            push_nodes(opfamilyname, out);
+            push_nodes(opfamilyname, &mut out);
             leaf(amname);
         }
         NodeRef::AlterOpFamilyStmt(protobuf::AlterOpFamilyStmt {
@@ -4772,10 +4853,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             is_drop,
             items,
         }) => {
-            push_nodes(opfamilyname, out);
+            push_nodes(opfamilyname, &mut out);
             leaf(amname);
             leaf(is_drop);
-            push_nodes(items, out);
+            push_nodes(items, &mut out);
         }
         NodeRef::DropStmt(protobuf::DropStmt {
             objects,
@@ -4784,7 +4865,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
             concurrent,
         }) => {
-            push_nodes(objects, out);
+            push_nodes(objects, &mut out);
             leaf(remove_type);
             leaf(behavior);
             leaf(missing_ok);
@@ -4795,7 +4876,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             restart_seqs,
             behavior,
         }) => {
-            push_nodes(relations, out);
+            push_nodes(relations, &mut out);
             leaf(restart_seqs);
             leaf(behavior);
         }
@@ -4806,7 +4887,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(objtype);
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(comment);
         }
@@ -4818,7 +4899,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(objtype);
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(provider);
             leaf(label);
@@ -4831,7 +4912,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(portalname);
             leaf(options);
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::ClosePortalStmt(protobuf::ClosePortalStmt { portalname }) => {
@@ -4876,17 +4957,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(idxname);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(access_method);
             leaf(table_space);
-            push_nodes(index_params, out);
-            push_nodes(index_including_params, out);
-            push_nodes(options, out);
+            push_nodes(index_params, &mut out);
+            push_nodes(index_including_params, &mut out);
+            push_nodes(options, &mut out);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
-            push_nodes(exclude_op_names, out);
+            push_nodes(exclude_op_names, &mut out);
             leaf(idxcomment);
             leaf(index_oid);
             leaf(old_number);
@@ -4912,10 +4993,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             transformed,
             if_not_exists,
         }) => {
-            push_nodes(defnames, out);
-            push_nodes(stat_types, out);
-            push_nodes(exprs, out);
-            push_nodes(relations, out);
+            push_nodes(defnames, &mut out);
+            push_nodes(stat_types, &mut out);
+            push_nodes(exprs, &mut out);
+            push_nodes(relations, &mut out);
             leaf(stxcomment);
             leaf(transformed);
             leaf(if_not_exists);
@@ -4923,7 +5004,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         NodeRef::StatsElem(protobuf::StatsElem { name, expr }) => {
             leaf(name);
             if let Some(n) = expr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::AlterStatsStmt(protobuf::AlterStatsStmt {
@@ -4931,9 +5012,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             stxstattarget,
             missing_ok,
         }) => {
-            push_nodes(defnames, out);
+            push_nodes(defnames, &mut out);
             if let Some(n) = stxstattarget {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(missing_ok);
         }
@@ -4948,14 +5029,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(is_procedure);
             leaf(replace);
-            push_nodes(funcname, out);
-            push_nodes(parameters, out);
+            push_nodes(funcname, &mut out);
+            push_nodes(parameters, &mut out);
             if let Some(n) = return_type {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             if let Some(n) = sql_body {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::FunctionParameter(protobuf::FunctionParameter {
@@ -4966,11 +5047,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(name);
             if let Some(n) = arg_type {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(mode);
             if let Some(n) = defexpr {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::AlterFunctionStmt(protobuf::AlterFunctionStmt {
@@ -4980,12 +5061,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(objtype);
             if let Some(n) = func {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
-            push_nodes(actions, out);
+            push_nodes(actions, &mut out);
         }
         NodeRef::DoStmt(protobuf::DoStmt { args }) => {
-            push_nodes(args, out);
+            push_nodes(args, &mut out);
         }
         NodeRef::InlineCodeBlock(protobuf::InlineCodeBlock {
             source_text,
@@ -5004,12 +5085,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             outargs,
         }) => {
             if let Some(n) = funccall {
-                out.push(NodeRef::FuncCall(n));
+                out(NodeRef::FuncCall(n), false);
             }
             if let Some(n) = funcexpr {
-                out.push(NodeRef::FuncExpr(n));
+                out(NodeRef::FuncExpr(n), false);
             }
-            push_nodes(outargs, out);
+            push_nodes(outargs, &mut out);
         }
         NodeRef::CallContext(protobuf::CallContext { atomic }) => {
             leaf(atomic);
@@ -5027,10 +5108,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(rename_type);
             leaf(relation_type);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(subname);
             leaf(newname);
@@ -5046,13 +5127,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(object_type);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = extname {
-                out.push(NodeRef::String(n));
+                out(NodeRef::String(n), false);
             }
             leaf(remove);
         }
@@ -5065,10 +5146,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(object_type);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(newschema);
             leaf(missing_ok);
@@ -5081,24 +5162,24 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(object_type);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = object {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = newowner {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
         }
         NodeRef::AlterOperatorStmt(protobuf::AlterOperatorStmt { opername, options }) => {
             if let Some(n) = opername {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterTypeStmt(protobuf::AlterTypeStmt { type_name, options }) => {
-            push_nodes(type_name, out);
-            push_nodes(options, out);
+            push_nodes(type_name, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::RuleStmt(protobuf::RuleStmt {
             relation,
@@ -5110,15 +5191,15 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             replace,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(rulename);
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
             leaf(event);
             leaf(instead);
-            push_nodes(actions, out);
+            push_nodes(actions, &mut out);
             leaf(replace);
         }
         NodeRef::NotifyStmt(protobuf::NotifyStmt {
@@ -5143,7 +5224,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             location,
         }) => {
             leaf(kind);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(savepoint_name);
             leaf(gid);
             leaf(chain);
@@ -5154,17 +5235,17 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             coldeflist,
         }) => {
             if let Some(n) = typevar {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(coldeflist, out);
+            push_nodes(coldeflist, &mut out);
         }
         NodeRef::CreateEnumStmt(protobuf::CreateEnumStmt { type_name, vals }) => {
-            push_nodes(type_name, out);
-            push_nodes(vals, out);
+            push_nodes(type_name, &mut out);
+            push_nodes(vals, &mut out);
         }
         NodeRef::CreateRangeStmt(protobuf::CreateRangeStmt { type_name, params }) => {
-            push_nodes(type_name, out);
-            push_nodes(params, out);
+            push_nodes(type_name, &mut out);
+            push_nodes(params, &mut out);
         }
         NodeRef::AlterEnumStmt(protobuf::AlterEnumStmt {
             type_name,
@@ -5174,7 +5255,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             new_val_is_after,
             skip_if_new_val_exists,
         }) => {
-            push_nodes(type_name, out);
+            push_nodes(type_name, &mut out);
             leaf(old_val);
             leaf(new_val);
             leaf(new_val_neighbor);
@@ -5190,14 +5271,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             with_check_option,
         }) => {
             if let Some(n) = view {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
-            push_nodes(aliases, out);
+            push_nodes(aliases, &mut out);
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             leaf(replace);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
             leaf(with_check_option);
         }
         NodeRef::LoadStmt(protobuf::LoadStmt { filename }) => {
@@ -5205,11 +5286,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }
         NodeRef::CreatedbStmt(protobuf::CreatedbStmt { dbname, options }) => {
             leaf(dbname);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterDatabaseStmt(protobuf::AlterDatabaseStmt { dbname, options }) => {
             leaf(dbname);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterDatabaseRefreshCollStmt(protobuf::AlterDatabaseRefreshCollStmt {
             dbname,
@@ -5219,7 +5300,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         NodeRef::AlterDatabaseSetStmt(protobuf::AlterDatabaseSetStmt { dbname, setstmt }) => {
             leaf(dbname);
             if let Some(n) = setstmt {
-                out.push(NodeRef::VariableSetStmt(n));
+                out(NodeRef::VariableSetStmt(n), false);
             }
         }
         NodeRef::DropdbStmt(protobuf::DropdbStmt {
@@ -5229,11 +5310,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(dbname);
             leaf(missing_ok);
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterSystemStmt(protobuf::AlterSystemStmt { setstmt }) => {
             if let Some(n) = setstmt {
-                out.push(NodeRef::VariableSetStmt(n));
+                out(NodeRef::VariableSetStmt(n), false);
             }
         }
         NodeRef::ClusterStmt(protobuf::ClusterStmt {
@@ -5242,18 +5323,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             params,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(indexname);
-            push_nodes(params, out);
+            push_nodes(params, &mut out);
         }
         NodeRef::VacuumStmt(protobuf::VacuumStmt {
             options,
             rels,
             is_vacuumcmd,
         }) => {
-            push_nodes(options, out);
-            push_nodes(rels, out);
+            push_nodes(options, &mut out);
+            push_nodes(rels, &mut out);
             leaf(is_vacuumcmd);
         }
         NodeRef::VacuumRelation(protobuf::VacuumRelation {
@@ -5262,16 +5343,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             va_cols,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(oid);
-            push_nodes(va_cols, out);
+            push_nodes(va_cols, &mut out);
         }
         NodeRef::ExplainStmt(protobuf::ExplainStmt { query, options }) => {
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
-            push_nodes(options, out);
+            push_nodes(options, &mut out);
         }
         NodeRef::CreateTableAsStmt(protobuf::CreateTableAsStmt {
             query,
@@ -5281,10 +5362,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             if_not_exists,
         }) => {
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
             if let Some(n) = into {
-                out.push(NodeRef::IntoClause(n));
+                out(NodeRef::IntoClause(n), false);
             }
             leaf(objtype);
             leaf(is_select_into);
@@ -5298,7 +5379,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(concurrent);
             leaf(skip_data);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
         }
         NodeRef::CheckPointStmt(protobuf::CheckPointStmt {}) => {}
@@ -5310,7 +5391,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             mode,
             nowait,
         }) => {
-            push_nodes(relations, out);
+            push_nodes(relations, &mut out);
             leaf(mode);
             leaf(nowait);
         }
@@ -5318,7 +5399,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             constraints,
             deferred,
         }) => {
-            push_nodes(constraints, out);
+            push_nodes(constraints, &mut out);
             leaf(deferred);
         }
         NodeRef::ReindexStmt(protobuf::ReindexStmt {
@@ -5329,10 +5410,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(kind);
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             leaf(name);
-            push_nodes(params, out);
+            push_nodes(params, &mut out);
         }
         NodeRef::CreateConversionStmt(protobuf::CreateConversionStmt {
             conversion_name,
@@ -5341,10 +5422,10 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             func_name,
             def,
         }) => {
-            push_nodes(conversion_name, out);
+            push_nodes(conversion_name, &mut out);
             leaf(for_encoding_name);
             leaf(to_encoding_name);
-            push_nodes(func_name, out);
+            push_nodes(func_name, &mut out);
             leaf(def);
         }
         NodeRef::CreateCastStmt(protobuf::CreateCastStmt {
@@ -5355,13 +5436,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             inout,
         }) => {
             if let Some(n) = sourcetype {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             if let Some(n) = targettype {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             if let Some(n) = func {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
             leaf(context);
             leaf(inout);
@@ -5375,14 +5456,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(replace);
             if let Some(n) = type_name {
-                out.push(NodeRef::TypeName(n));
+                out(NodeRef::TypeName(n), false);
             }
             leaf(lang);
             if let Some(n) = fromsql {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
             if let Some(n) = tosql {
-                out.push(NodeRef::ObjectWithArgs(n));
+                out(NodeRef::ObjectWithArgs(n), false);
             }
         }
         NodeRef::PrepareStmt(protobuf::PrepareStmt {
@@ -5391,14 +5472,14 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             query,
         }) => {
             leaf(name);
-            push_nodes(argtypes, out);
+            push_nodes(argtypes, &mut out);
             if let Some(n) = query {
-                push_node(n, out);
+                push_node(n, &mut out, false);
             }
         }
         NodeRef::ExecuteStmt(protobuf::ExecuteStmt { name, params }) => {
             leaf(name);
-            push_nodes(params, out);
+            push_nodes(params, &mut out);
         }
         NodeRef::DeallocateStmt(protobuf::DeallocateStmt {
             name,
@@ -5410,18 +5491,18 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(location);
         }
         NodeRef::DropOwnedStmt(protobuf::DropOwnedStmt { roles, behavior }) => {
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             leaf(behavior);
         }
         NodeRef::ReassignOwnedStmt(protobuf::ReassignOwnedStmt { roles, newrole }) => {
-            push_nodes(roles, out);
+            push_nodes(roles, &mut out);
             if let Some(n) = newrole {
-                out.push(NodeRef::RoleSpec(n));
+                out(NodeRef::RoleSpec(n), false);
             }
         }
         NodeRef::AlterTsdictionaryStmt(protobuf::AlterTsDictionaryStmt { dictname, options }) => {
-            push_nodes(dictname, out);
-            push_nodes(options, out);
+            push_nodes(dictname, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterTsconfigurationStmt(protobuf::AlterTsConfigurationStmt {
             kind,
@@ -5433,9 +5514,9 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             missing_ok,
         }) => {
             leaf(kind);
-            push_nodes(cfgname, out);
-            push_nodes(tokentype, out);
-            push_nodes(dicts, out);
+            push_nodes(cfgname, &mut out);
+            push_nodes(tokentype, &mut out);
+            push_nodes(dicts, &mut out);
             leaf(r#override);
             leaf(replace);
             leaf(missing_ok);
@@ -5446,12 +5527,12 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             columns,
         }) => {
             if let Some(n) = relation {
-                out.push(NodeRef::RangeVar(n));
+                out(NodeRef::RangeVar(n), false);
             }
             if let Some(n) = where_clause {
-                push_node(n, out);
+                push_node(n, &mut out, true);
             }
-            push_nodes(columns, out);
+            push_nodes(columns, &mut out);
         }
         NodeRef::PublicationObjSpec(protobuf::PublicationObjSpec {
             pubobjtype,
@@ -5462,7 +5543,7 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(pubobjtype);
             leaf(name);
             if let Some(n) = pubtable {
-                out.push(NodeRef::PublicationTable(n));
+                out(NodeRef::PublicationTable(n), false);
             }
             leaf(location);
         }
@@ -5473,8 +5554,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             for_all_tables,
         }) => {
             leaf(pubname);
-            push_nodes(options, out);
-            push_nodes(pubobjects, out);
+            push_nodes(options, &mut out);
+            push_nodes(pubobjects, &mut out);
             leaf(for_all_tables);
         }
         NodeRef::AlterPublicationStmt(protobuf::AlterPublicationStmt {
@@ -5485,8 +5566,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             action,
         }) => {
             leaf(pubname);
-            push_nodes(options, out);
-            push_nodes(pubobjects, out);
+            push_nodes(options, &mut out);
+            push_nodes(pubobjects, &mut out);
             leaf(for_all_tables);
             leaf(action);
         }
@@ -5498,8 +5579,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
         }) => {
             leaf(subname);
             leaf(conninfo);
-            push_nodes(publication, out);
-            push_nodes(options, out);
+            push_nodes(publication, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::AlterSubscriptionStmt(protobuf::AlterSubscriptionStmt {
             kind,
@@ -5511,8 +5592,8 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(kind);
             leaf(subname);
             leaf(conninfo);
-            push_nodes(publication, out);
-            push_nodes(options, out);
+            push_nodes(publication, &mut out);
+            push_nodes(options, &mut out);
         }
         NodeRef::DropSubscriptionStmt(protobuf::DropSubscriptionStmt {
             subname,
@@ -5539,13 +5620,13 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(bsval);
         }
         NodeRef::List(protobuf::List { items }) => {
-            push_nodes(items, out);
+            push_nodes(items, &mut out);
         }
         NodeRef::IntList(protobuf::IntList { items }) => {
-            push_nodes(items, out);
+            push_nodes(items, &mut out);
         }
         NodeRef::OidList(protobuf::OidList { items }) => {
-            push_nodes(items, out);
+            push_nodes(items, &mut out);
         }
         NodeRef::AConst(protobuf::AConst {
             isnull,
@@ -5556,11 +5637,11 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
             leaf(location);
             if let Some(v) = val {
                 match v {
-                    protobuf::a_const::Val::Ival(n) => out.push(NodeRef::Integer(n)),
-                    protobuf::a_const::Val::Fval(n) => out.push(NodeRef::Float(n)),
-                    protobuf::a_const::Val::Boolval(n) => out.push(NodeRef::Boolean(n)),
-                    protobuf::a_const::Val::Sval(n) => out.push(NodeRef::String(n)),
-                    protobuf::a_const::Val::Bsval(n) => out.push(NodeRef::BitString(n)),
+                    protobuf::a_const::Val::Ival(n) => out(NodeRef::Integer(n), false),
+                    protobuf::a_const::Val::Fval(n) => out(NodeRef::Float(n), false),
+                    protobuf::a_const::Val::Boolval(n) => out(NodeRef::Boolean(n), false),
+                    protobuf::a_const::Val::Sval(n) => out(NodeRef::String(n), false),
+                    protobuf::a_const::Val::Bsval(n) => out(NodeRef::BitString(n), false),
                 }
             }
         }
@@ -5568,16 +5649,16 @@ pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
 }
 
 /// The node inside a `Node`, if its oneof is set.
-fn push_node<'a>(node: &'a protobuf::Node, out: &mut Vec<NodeRef<'a>>) {
+fn push_node<'a>(node: &'a protobuf::Node, out: &mut impl FnMut(NodeRef<'a>, bool), filter: bool) {
     if let Some(n) = &node.node {
-        out.push(n.to_ref());
+        out(n.to_ref(), filter);
     }
 }
 
 /// The nodes inside a list of `Node`s.
-fn push_nodes<'a>(nodes: &'a [protobuf::Node], out: &mut Vec<NodeRef<'a>>) {
+fn push_nodes<'a>(nodes: &'a [protobuf::Node], out: &mut impl FnMut(NodeRef<'a>, bool)) {
     for n in nodes {
-        push_node(n, out);
+        push_node(n, out, false);
     }
 }
 
