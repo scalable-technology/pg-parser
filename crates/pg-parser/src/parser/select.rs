@@ -18,9 +18,11 @@
 //! seed `SELECT` (M2a to M2e), moved here from parser/mod.rs by M3a-0, which
 //! made the rest of this file a skeleton. mod.rs's `parse_stmt` routes
 //! `SELECT`, `VALUES`, `TABLE`, `WITH`, `WITH_LA` and `(` here
-//! ([`Parser::parse_select_stmt`]); a clause keyword after a target list is
-//! [`Parser::unbuilt_clause`]'s, which routes `FROM` to parser/from.rs and
-//! `WINDOW` to parser/window.rs.
+//! ([`Parser::parse_select_stmt`]); a `FROM` after a target list (or right
+//! after `SELECT`) ends it, and parser/from.rs reads the FROM clause
+//! ([`Parser::read_from_clause`], M3a-2); any other clause keyword after a
+//! target list is [`Parser::unbuilt_clause`]'s, which routes `WINDOW` to
+//! parser/window.rs.
 
 use super::expr::{self, ends_expression, Class};
 use super::indirection::is_star;
@@ -46,13 +48,37 @@ pub(super) struct Targets {
     done: bool,
     /// The error that ended the list, once one happened.
     pub(super) error: Option<Error>,
+    /// The `from_clause` after the list (parser/from.rs, M3a-2).
+    pub(super) from_clause: Vec<Node>,
+    /// The height of its tallest item.
+    pub(super) from_tallest: usize,
 }
 
-/// The `SelectStmt` of a seed `SELECT`: its target list, nothing else.
+impl Targets {
+    /// The height of the `SelectStmt` of this list and its FROM clause:
+    /// one higher than its tallest `ResTarget` (one higher than its value)
+    /// or FROM item, or a leaf (0) with neither.
+    pub(super) fn select_height(&self) -> usize {
+        let targets = (!self.list.is_empty()).then_some(self.tallest + 1);
+        let from = (!self.from_clause.is_empty()).then_some(self.from_tallest);
+        targets.max(from).map_or(0, |h| h + 1)
+    }
+
+    /// The `SelectStmt` of this list and its FROM clause, taken out.
+    pub(super) fn take_select(&mut self) -> Node {
+        select_stmt(
+            std::mem::take(&mut self.list),
+            std::mem::take(&mut self.from_clause),
+        )
+    }
+}
+
+/// The `SelectStmt` of a `SELECT`: its target list and FROM clause.
 #[inline(never)]
-pub(super) fn select_stmt(target_list: Vec<Node>) -> Node {
+pub(super) fn select_stmt(target_list: Vec<Node>, from_clause: Vec<Node>) -> Node {
     let select = SelectStmt {
         target_list,
+        from_clause,
         limit_option: LimitOption::Default.into(),
         op: SetOperation::SetopNone.into(),
         ..SelectStmt::default()
@@ -85,7 +111,7 @@ impl<'a> Parser<'a> {
         if let Some(e) = targets.error.take() {
             return Err(e);
         }
-        Ok(select_stmt(std::mem::take(&mut targets.list)))
+        Ok(targets.take_select())
     }
 
     /// A [`Parser::parse_select_stmt`] start that is not `SELECT`:
@@ -125,6 +151,9 @@ impl<'a> Parser<'a> {
             let val = self.parse_expr();
             self.push_target(&mut targets, val);
         }
+        if targets.error.is_none() && self.at_from_clause() {
+            self.read_from_clause(&mut targets);
+        }
         targets
     }
 
@@ -136,8 +165,10 @@ impl<'a> Parser<'a> {
             list: Vec::new(),
             location: 0,
             tallest: 0,
-            done: self.ends_target_list(self.peek()),
+            done: self.ends_target_list(self.peek()) || self.at_from_clause(),
             error: None,
+            from_clause: Vec::new(),
+            from_tallest: 0,
         })
     }
 
@@ -238,6 +269,10 @@ impl<'a> Parser<'a> {
                 Ok(())
             }
             t if self.ends_target_list(t) => {
+                targets.done = true;
+                Ok(())
+            }
+            Some(_) if self.at_from_clause() => {
                 targets.done = true;
                 Ok(())
             }
@@ -370,6 +405,7 @@ impl<'a> Parser<'a> {
             // The `)` of a subquery (`SELECT (SELECT *)`); the end and `;`
             // there are [`Parser::after_target_el`]'s errors.
             Some(t) if self.closes_subquery(t) => {}
+            Some(_) if self.at_from_clause() => {}
             Some(t) if is_keyword(t, PgToken::As) => return Err(self.syntax(Some(t))),
             Some(t) if matches!(t.kind, TokenKind::Keyword { .. }) => {
                 return Err(self.after_target(t, true))
@@ -492,17 +528,15 @@ impl<'a> Parser<'a> {
 
     /// The error for the clause keyword `token` (the cursor; one of
     /// [`SELECT_CLAUSES`]) after a whole target, with a token after it
-    /// ([`Parser::after_target`]). None is built yet, so each is
-    /// Unsupported at the keyword, as before M3a-0: `FROM`
-    /// ([`Parser::unbuilt_from_clause`], parser/from.rs, M3a-2) and `WINDOW`
-    /// ([`Parser::unbuilt_window_clause`], parser/window.rs, M3c-3) in their
-    /// modules; `INTO`, `WHERE`, `GROUP` and `HAVING` (M3a-1), `UNION`,
+    /// ([`Parser::after_target`]). `FROM` never gets here: M3a-2 built it,
+    /// and the target list ends at it ([`Parser::at_from_clause`],
+    /// parser/from.rs). None of the others is built yet, so each is
+    /// Unsupported at the keyword, as before M3a-0: `WINDOW`
+    /// ([`Parser::unbuilt_window_clause`], parser/window.rs, M3c-3) in its
+    /// module; `INTO`, `WHERE`, `GROUP` and `HAVING` (M3a-1), `UNION`,
     /// `INTERSECT` and `EXCEPT` (M3c-1), and `ORDER`, `LIMIT`, `OFFSET`,
     /// `FETCH` and `FOR` (M3c-2) here.
     fn unbuilt_clause(&self, token: &Token) -> Error {
-        if is_keyword(token, PgToken::From) {
-            return self.unbuilt_from_clause(token);
-        }
         if is_keyword(token, PgToken::Window) {
             return self.unbuilt_window_clause(token);
         }

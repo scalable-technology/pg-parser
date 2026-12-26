@@ -241,6 +241,7 @@
 //! | --- | --- | --- | --- |
 //! | `(` after a whole target, in a lower bound or in a list element | `SELECT a BETWEEN null(k) AND b`, `SELECT a IN (between(k), b)` | oracle rejects | after a keyword that is no function name; proving the syntax error needs the call grammar to know every keyword (every call the oracle accepts parses since M2e-11) |
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
+//! | `OPERATOR` after `SELECT from` (M3a-2 built FROM) | `SELECT from OPERATOR(pg_catalog.+) a` | no | `operator(` starts a function table (M3a-4), whose arguments the oracle rejects |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
 //! | `TABLE`, `VALUES` or `WITH` right after the `(` of a `List` form | `SELECT a IN (values(k))`, `SELECT a IN (table)` | both | a subquery that is no seed SELECT (M3; M2e-8 built `a IN (select)`) |
@@ -306,6 +307,13 @@ const AFTER_OPERAND: &str = "token after an operand";
 /// Every reason a case of this test may be Unsupported (M2d-10). A case
 /// that matches no row fails the test.
 const REASONS: &[Reason] = &[
+    Reason {
+        family: Family::Operands,
+        context: "function in FROM",
+        tokens: &["OPERATOR"],
+        oracle_ok: false,
+        label: "a function in FROM after an empty target list (M3a-4)",
+    },
     Reason {
         family: Family::Keywords,
         context: AFTER_TARGET,

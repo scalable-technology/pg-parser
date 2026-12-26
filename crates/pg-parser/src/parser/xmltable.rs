@@ -6,7 +6,7 @@
 //! (parser/from.rs) lead here.
 //!
 //! Lane: M3c-4. Not built yet (M3a-0 is the skeleton): parser/from.rs
-//! routes a first `table_ref` that starts with `XMLTABLE (` here
+//! (M3a-2) routes a `table_ref` that starts with `XMLTABLE (` here
 //! ([`Parser::unbuilt_xmltable`]).
 
 use super::Parser;
@@ -14,12 +14,12 @@ use crate::error::Error;
 use crate::lexer::Token;
 
 impl Parser<'_> {
-    /// The error for a `FROM` (`from`, the cursor) whose first `table_ref`
-    /// is `XMLTABLE (` ([`Parser::unbuilt_from_clause`]).
+    /// The error for a `table_ref` (or a `LATERAL` item) that starts with
+    /// `XMLTABLE (` at `item` (the cursor; parser/from.rs's
+    /// `function_item_error`).
     ///
-    /// Not built yet (M3c-4; the FROM clause itself is M3a-2): Unsupported
-    /// at the `FROM`, as before M3a-0.
-    pub(super) fn unbuilt_xmltable(&self, from: &Token) -> Error {
-        self.unsupported(from, "token after a target")
+    /// Not built yet (M3c-4): Unsupported at the `XMLTABLE`.
+    pub(super) fn unbuilt_xmltable(&self, item: &Token) -> Error {
+        self.unsupported(item, "table function in FROM")
     }
 }

@@ -3347,8 +3347,14 @@ mod tests {
         }
         // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
         // built the `'(' a_expr ')'` form these pinned first).
-        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1 FROM t)", 35);
-        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t)", 46);
+        unsupported_at(
+            "SELECT a OPERATOR(=) ANY (SELECT 1 FROM t JOIN u ON true)",
+            42,
+        );
+        unsupported_at(
+            "SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t JOIN u ON true)",
+            53,
+        );
     }
 
     /// `makeBoolExpr(boolop, args, location)`.
@@ -3593,10 +3599,10 @@ mod tests {
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a not in (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT NOT a NOT IN (SELECT b FROM t)", 30),
-            ("SELECT a AND b NOT IN (SELECT c FROM t)", 32),
+            ("SELECT a not in (SELECT b FROM t JOIN u ON true)", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t JOIN u ON true))", 34),
+            ("SELECT NOT a NOT IN (SELECT b FROM t JOIN u ON true)", 37),
+            ("SELECT a AND b NOT IN (SELECT c FROM t JOIN u ON true)", 39),
             ("SELECT a AND b IN (VALUES (c))", 19),
             ("SELECT NOT a IN (TABLE b)", 17),
             ("SELECT a and from t", 9),
@@ -4574,14 +4580,20 @@ mod tests {
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a LIKE ANY (SELECT b FROM t)", 28),
-            ("SELECT a NOT LIKE ALL (SELECT b FROM t)", 32),
-            ("SELECT a ILIKE SOME (SELECT b FROM t)", 30),
-            ("SELECT a NOT ILIKE ANY (SELECT b FROM t)", 33),
-            ("SELECT a < b LIKE ANY (SELECT c FROM t)", 32),
-            ("SELECT a NOT IN (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT a LIKE b AND c NOT IN (SELECT d FROM t)", 39),
+            ("SELECT a LIKE ANY (SELECT b FROM t JOIN u ON true)", 35),
+            ("SELECT a NOT LIKE ALL (SELECT b FROM t JOIN u ON true)", 39),
+            ("SELECT a ILIKE SOME (SELECT b FROM t JOIN u ON true)", 37),
+            (
+                "SELECT a NOT ILIKE ANY (SELECT b FROM t JOIN u ON true)",
+                40,
+            ),
+            ("SELECT a < b LIKE ANY (SELECT c FROM t JOIN u ON true)", 39),
+            ("SELECT a NOT IN (SELECT b FROM t JOIN u ON true)", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t JOIN u ON true))", 34),
+            (
+                "SELECT a LIKE b AND c NOT IN (SELECT d FROM t JOIN u ON true)",
+                46,
+            ),
             ("SELECT a like from t", 9),
         ] {
             unsupported_at(sql, offset);
@@ -5476,7 +5488,10 @@ mod tests {
     #[test]
     fn unbuilt_between_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a BETWEEN b AND c = ANY (SELECT d FROM t)", 41),
+            (
+                "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t JOIN u ON true)",
+                48,
+            ),
             ("SELECT a between from t", 9),
             ("SELECT a BETWEEN b(f(c) OVER ()) AND c", 24),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
@@ -5974,9 +5989,9 @@ mod tests {
             ("SELECT a IN (TABLE t)", 13),
             ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
             ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
-            ("SELECT a IN (SELECT 1 FROM t)", 22),
+            ("SELECT a IN (SELECT 1 FROM t JOIN u ON true)", 29),
             ("SELECT a = ANY ((SELECT 1 UNION SELECT 2))", 26),
-            ("SELECT a IN (1, (SELECT 1 FROM t))", 26),
+            ("SELECT a IN (1, (SELECT 1 FROM t JOIN u ON true))", 33),
         ] {
             unsupported_at(sql, offset);
         }
@@ -6509,14 +6524,14 @@ mod tests {
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b in (SELECT c FROM t)", 26),
-            ("SELECT a < b not in (SELECT c FROM t)", 30),
+            ("SELECT a < b in (SELECT c FROM t JOIN u ON true)", 33),
+            ("SELECT a < b not in (SELECT c FROM t JOIN u ON true)", 37),
             ("SELECT a < b in (VALUES (c))", 17),
             ("SELECT a < b operator", 13),
-            ("SELECT a = ANY (SELECT b FROM t)", 25),
+            ("SELECT a = ANY (SELECT b FROM t JOIN u ON true)", 32),
             ("SELECT a || some (TABLE b)", 18),
-            ("SELECT a < b not in ((SELECT c FROM t))", 31),
-            ("SELECT - 1 in (SELECT b FROM t)", 24),
+            ("SELECT a < b not in ((SELECT c FROM t JOIN u ON true))", 38),
+            ("SELECT - 1 in (SELECT b FROM t JOIN u ON true)", 31),
             // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
             // call in its operand is not (M3; M2e-7 built the `array[1]`
             // these had, M2e-9 the XML call after them).

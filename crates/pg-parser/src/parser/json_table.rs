@@ -8,7 +8,7 @@
 //! `ON ERROR`) are parser/json.rs's.
 //!
 //! Lane: M3c-5. Not built yet (M3a-0 is the skeleton): parser/from.rs
-//! routes a first `table_ref` that starts with `JSON_TABLE (` here
+//! (M3a-2) routes a `table_ref` that starts with `JSON_TABLE (` here
 //! ([`Parser::unbuilt_json_table`]).
 
 use super::Parser;
@@ -16,12 +16,12 @@ use crate::error::Error;
 use crate::lexer::Token;
 
 impl Parser<'_> {
-    /// The error for a `FROM` (`from`, the cursor) whose first `table_ref`
-    /// is `JSON_TABLE (` ([`Parser::unbuilt_from_clause`]).
+    /// The error for a `table_ref` (or a `LATERAL` item) that starts with
+    /// `JSON_TABLE (` at `item` (the cursor; parser/from.rs's
+    /// `function_item_error`).
     ///
-    /// Not built yet (M3c-5; the FROM clause itself is M3a-2): Unsupported
-    /// at the `FROM`, as before M3a-0.
-    pub(super) fn unbuilt_json_table(&self, from: &Token) -> Error {
-        self.unsupported(from, "token after a target")
+    /// Not built yet (M3c-5): Unsupported at the `JSON_TABLE`.
+    pub(super) fn unbuilt_json_table(&self, item: &Token) -> Error {
+        self.unsupported(item, "table function in FROM")
     }
 }
