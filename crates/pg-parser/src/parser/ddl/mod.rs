@@ -10,7 +10,7 @@
 //! | `utility.rs` | `SET`/`RESET`/`SHOW`, `DISCARD`, transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `COMMENT`, cursors, `REINDEX`, `CLUSTER`, `ALTER SYSTEM` |
 //! | `security.rs` | roles, users and groups, `GRANT`/`REVOKE`, policies, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`, `REASSIGN OWNED`, `DROP OWNED` |
 //! | `schema_obj.rs` | schemas, indexes, sequences, types, domains, extensions, the other catalog objects, and every generic `DROP` (`DropStmt`) |
-//! | `table.rs` | `CREATE TABLE` (no `AS`), `CREATE FOREIGN TABLE`, `ALTER [FOREIGN] TABLE` |
+//! | `table.rs` | `CREATE TABLE` (no `AS`), `CREATE FOREIGN TABLE`, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
 //! | `routine.rs` | functions, procedures, aggregates, operators, casts, transforms, triggers, event triggers, languages, rules |
 //!
 //! Shared helpers: `common.rs` (tokens, names, `RangeVar`, `RoleSpec`,
@@ -211,13 +211,17 @@ fn create_family(object: Option<PgToken>, next: Option<PgToken>) -> Option<Famil
 }
 
 /// `ALTER <object> <next>`: the family of the object keyword.
+///
+/// gram.y parses `ALTER INDEX`, `ALTER VIEW` and `ALTER MATERIALIZED VIEW`
+/// as `AlterTableStmt` (`alter_table_cmds`), so they are table's.
+/// `ALTER DATABASE` is security's: it owns `AlterDatabaseSetStmt`.
 fn alter_family(object: PgToken, next: Option<PgToken>) -> Option<Family> {
     use PgToken as T;
     Some(match object {
-        T::Table => Family::Table,
+        T::Table | T::Index | T::View | T::Materialized => Family::Table,
         T::Foreign if next == Some(T::Table) => Family::Table,
         T::Foreign => Family::SchemaObj,
-        T::Role | T::User | T::GroupP | T::Policy | T::Default => Family::Security,
+        T::Role | T::User | T::GroupP | T::Policy | T::Default | T::Database => Family::Security,
         T::Function
         | T::Procedure
         | T::Routine
@@ -230,10 +234,7 @@ fn alter_family(object: PgToken, next: Option<PgToken>) -> Option<Family> {
         | T::Rule => Family::Routine,
         T::SystemP => Family::Utility,
         T::Schema
-        | T::Index
         | T::Sequence
-        | T::View
-        | T::Materialized
         | T::TypeP
         | T::DomainP
         | T::Extension
@@ -245,7 +246,6 @@ fn alter_family(object: PgToken, next: Option<PgToken>) -> Option<Family> {
         | T::Publication
         | T::Subscription
         | T::Tablespace
-        | T::Database
         | T::LargeP => Family::SchemaObj,
         _ => return None,
     })
