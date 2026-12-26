@@ -6,7 +6,8 @@
 //! `relation_expr_opt_alias` (13811), `tablesample_clause` (13836) with
 //! `opt_repeatable_clause` (13850), and `func_table` (13867) with
 //! `rowsfrom_item`, `rowsfrom_list`, `opt_col_def_list` and
-//! `opt_ordinality` (13891 to 13904). The `xmltable` and `json_table` FROM
+//! `opt_ordinality` (13891 to 13904), and `TableFuncElementList` and
+//! `TableFuncElement` (13935, 13946). The `xmltable` and `json_table` FROM
 //! items are parser/xmltable.rs's and parser/json_table.rs's.
 //!
 //! Lane: M3a-2 (relations, aliases, TABLESAMPLE, subqueries, LATERAL),
@@ -76,10 +77,30 @@
 //! JOIN b ON x) y)` at the `)`; `(values)` at the `)`, `(1)` at the `1`,
 //! `()` at the `)`).
 //!
-//! **Not built (Unsupported, never Ok).** Function tables
-//! (M3a-4): a name followed by `(`, `ROWS FROM`, the SQL value functions
-//! (`CURRENT_DATE`, `USER`, ...), `CAST`, `LATERAL` before any of them.
-//! `XMLTABLE (` and `JSON_TABLE (` route to their stubs
+//! **Built (M3a-4): function tables.** `[LATERAL] func_table
+//! func_alias_clause`, a `RangeFunction` (`lateral`, `ordinality`,
+//! `is_rowsfrom`, `functions`, `alias`, `coldeflist`), as dump-ast prints
+//! it. `func_table` is `func_expr_windowless opt_ordinality` or `ROWS FROM
+//! '(' rowsfrom_list ')' opt_ordinality`; each of `functions` is a `List`
+//! of the function and its `opt_col_def_list` (`AS '('
+//! TableFuncElementList ')'` in ROWS FROM: a `List` of `ColumnDef`s; NIL,
+//! a `Node` with no node, otherwise). A function starts at
+//! [`Parser::at_function_table`]: a `func_name` and `(` (a call, with
+//! every decoration of its arguments), `CAST (`, `COLLATION FOR`, a SQL
+//! value function, and the SQL-syntax, XML and SQL/JSON forms of
+//! [`COMMON_SUBEXPR`] before `(` (the JSON aggregates too). It is one
+//! operand ([`Parser::read_windowless`]) that ends at its `)`: after it
+//! `WITHIN`, `FILTER` and `OVER` are aliases (`FROM f() over (w)`), and a
+//! cast, a typed-literal value, `.`, `[` or an operator is a syntax error
+//! at it. `opt_ordinality` is `WITH_LA ORDINALITY` (lookahead.rs's).
+//! `func_alias_clause` is `alias_clause`, or column definitions after
+//! `AS`, `AS ColId` or `ColId` (`ColumnDef`: `colname`, `type_name`,
+//! `is_local`, `coll_clause` a `CollateClause` with no `arg`, `location`
+//! the name's). No action of these rules raises an error: every
+//! rejection is the grammar's (`tests::invalid_function_tables_are_syntax_errors`).
+//!
+//! **Not built (Unsupported, never Ok).** `XMLTABLE (` and `JSON_TABLE (`
+//! route to their stubs
 //! ([`Parser::unbuilt_xmltable`], [`Parser::unbuilt_json_table`]). `t.*`
 //! and `t[1]` (gram.y's `check_qualified_name` rejects them once the name
 //! is reduced, at a later token). A set operation or a clause of
@@ -135,6 +156,17 @@
 //! `JoinExpr` at its first keyword (decision D-h: a join chain of any
 //! length is read with no recursion, and stops at its height).
 //!
+//! A function table opens a nesting level at its first token (decision
+//! D-c, measured below), and `ROWS FROM`'s `(` one more; its functions
+//! open theirs (a call's `(`, ...), and a column definition's type
+//! modifiers' `(` one, as a cast's does; column definition lists and
+//! alias column lists open none. A `RangeFunction` is one higher than its
+//! tallest function `List` or `ColumnDef` (RecursionLimit at its first
+//! token past `max_depth`); a function `List` one higher than its function
+//! and its column definitions' `List`, which is one higher than its
+//! tallest `ColumnDef`; a `ColumnDef` one higher than its tallest type
+//! modifier (0 with none).
+//!
 //! **Stack.** One level of `FROM (SELECT ... FROM (SELECT ...))` is
 //! [`Parser::parse_subquery_operand`], [`Parser::read_simple_select`] and
 //! parser/select.rs's `read_from_subquery`, which holds the subquery's
@@ -167,6 +199,21 @@
 //! drop's only); 278 of a FROM subquery on a join's right side (942 bytes,
 //! one level each: D-c). The bound stops them at 256, 256, 256 and 85
 //! levels (`tests::deep_from_nesting_fails_closed_on_a_small_stack`).
+//!
+//! Function tables (M3a-4): parser/select.rs's loop reads each function
+//! (its subquery arm, [`Step::Function`], [`Parser::read_function_part`])
+//! and each type modifier of a column definition ([`Step::Expr`]);
+//! [`Parser::func_step`] reads the rest from the heap ([`FromList::func`]).
+//! Re-measured at M3a-4 (debug, aarch64 macOS, this machine's toolchain,
+//! which gives 300 levels of `FROM (SELECT ...)` at dc06f9b, not 301):
+//! every shape above is unchanged on it (300, 141, 249, 943, 278 levels;
+//! parser/sublink.rs's scalar subquery 270); 115 levels of `FROM
+//! f((SELECT * FROM f(...)))`, of it in `ROWS FROM (...)` and after
+//! `LATERAL` (2279 bytes a level: more than the two levels of the call's
+//! `(` and the subquery's allow, so the function table opens a third, 760
+//! bytes a level), and 178 of a subquery in a column definition's type
+//! modifier (1472 bytes, three levels). The tree bound
+//! stops them at 51, 51, 51 and 63 levels at `max_depth` 256.
 
 use super::indirection::is_star;
 use super::names::{is_col_id, is_col_label, is_type_function_name};
@@ -176,8 +223,8 @@ use super::{is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, Alias, JoinExpr, JoinType, Node, RangeSubselect, RangeTableSample, RangeVar,
-    String as PgString, Token as PgToken,
+    node, Alias, CollateClause, ColumnDef, JoinExpr, JoinType, List, Node, RangeFunction,
+    RangeSubselect, RangeTableSample, RangeVar, String as PgString, Token as PgToken, TypeName,
 };
 
 /// The keywords that start a join after a `table_ref` (`joined_table`,
@@ -195,7 +242,9 @@ const JOIN_KEYWORDS: [PgToken; 7] = [
 /// The reserved (and one `type_func_name`) keywords that are a whole
 /// `func_expr_common_subexpr` with no parentheses: a function table
 /// (M3a-4) as a `table_ref`. The oracle accepts `SELECT * FROM <kw>` for
-/// exactly these of the reserved and `type_func_name` keywords.
+/// exactly these of the reserved and `type_func_name` keywords
+/// (`CURRENT_TIME` and the others with a precision take `'(' Iconst ')'`,
+/// parser/special.rs).
 const VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::CurrentCatalog,
     PgToken::CurrentDate,
@@ -210,6 +259,105 @@ const VALUE_FUNCTIONS: [PgToken; 12] = [
     PgToken::SystemUser,
     PgToken::User,
 ];
+
+/// The col_name keywords that start a `func_expr_common_subexpr` or a
+/// `json_aggregate_func` before `(`: a function table (M3a-4). Without
+/// the `(` each is a relation name (`FROM coalesce`). The other c_expr
+/// starts are no `func_expr_windowless`: the oracle rejects `FROM row(1)`,
+/// `FROM grouping(a)`, `FROM exists(SELECT 1)` at the `(`, `FROM case` and
+/// `FROM array[1]` at the keyword. (`COLLATION FOR` and `CAST` are
+/// [`Parser::at_function_table`]'s own.)
+const COMMON_SUBEXPR: [PgToken; 30] = [
+    PgToken::Coalesce,
+    PgToken::Nullif,
+    PgToken::Greatest,
+    PgToken::Least,
+    PgToken::MergeAction,
+    PgToken::Extract,
+    PgToken::Normalize,
+    PgToken::Overlay,
+    PgToken::Position,
+    PgToken::Substring,
+    PgToken::Treat,
+    PgToken::Trim,
+    PgToken::Xmlconcat,
+    PgToken::Xmlelement,
+    PgToken::Xmlexists,
+    PgToken::Xmlforest,
+    PgToken::Xmlparse,
+    PgToken::Xmlpi,
+    PgToken::Xmlroot,
+    PgToken::Xmlserialize,
+    PgToken::Json,
+    PgToken::JsonArray,
+    PgToken::JsonArrayagg,
+    PgToken::JsonExists,
+    PgToken::JsonObject,
+    PgToken::JsonObjectagg,
+    PgToken::JsonQuery,
+    PgToken::JsonScalar,
+    PgToken::JsonSerialize,
+    PgToken::JsonValue,
+];
+
+/// A function table being read (M3a-4), on the heap: in a subquery its
+/// state is on the recursion.
+struct FuncTable {
+    lateral: bool,
+    /// `ROWS FROM '(' rowsfrom_list ')'`.
+    rowsfrom: bool,
+    /// The byte offset of its first token (after `LATERAL`).
+    at: usize,
+    /// What [`Parser::func_step`] reads next.
+    stage: FuncStage,
+    /// Its `functions`: each a `List` of the function and its
+    /// `opt_col_def_list` (a `List` of `ColumnDef`s, or NIL).
+    functions: Vec<Node>,
+    /// The height of the tallest of them.
+    tallest: usize,
+    /// The function just read and its height, before its column
+    /// definitions (a `ROWS FROM` item's) are.
+    func: Option<(Box<Node>, usize)>,
+    ordinality: bool,
+    alias: Option<Alias>,
+    /// The whole item's column definitions (`func_alias_clause`'s) and the
+    /// height of the tallest.
+    alias_defs: Option<(Vec<Node>, usize)>,
+    /// The column definitions being read and the height of the tallest.
+    defs: Option<(Vec<Node>, usize)>,
+    /// The column definition being read.
+    coldef: Option<Box<Coldef>>,
+}
+
+/// Where [`Parser::func_step`] is in a [`FuncTable`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FuncStage {
+    /// A function is next (parser/select.rs's loop reads it).
+    Function,
+    /// A function was read: its `ROWS FROM` column definitions, `,` or
+    /// `)` next ([`Parser::after_function`]).
+    AfterFunction,
+    /// In column definitions ([`Parser::coldefs_step`]).
+    Defs,
+    /// A type modifier is next (parser/select.rs's loop reads it).
+    Typmod,
+    /// The functions were read: `opt_ordinality` and `func_alias_clause`
+    /// next ([`Parser::func_table_tail`]).
+    Tail,
+    /// Whole: the `RangeFunction` is built.
+    Done,
+}
+
+/// A `TableFuncElement` being read.
+struct Coldef {
+    colname: String,
+    location: i32,
+    type_name: Box<TypeName>,
+    /// One higher than its tallest type modifier so far (0 with none).
+    height: usize,
+    /// In its type's modifiers' `(`: a modifier or `,` or `)` is next.
+    in_typmods: bool,
+}
 
 /// The FROM list parser/select.rs's loop is reading (its `SimpleSelect`
 /// holds it). On the heap: in a subquery that state is on the recursion.
@@ -231,6 +379,8 @@ pub(super) struct FromList {
     sub: Option<SubItem>,
     /// The TABLESAMPLE clause whose expressions the caller reads.
     sample: Option<Box<Sample>>,
+    /// The function table whose next function the caller reads.
+    func: Option<Box<FuncTable>>,
     /// The list ended.
     done: bool,
     /// The error that ended the list, once one happened.
@@ -244,6 +394,12 @@ impl FromList {
         self.done
     }
 
+    /// The caller reads a function of its function table next
+    /// ([`Step::Function`]), not a subquery item's SELECT.
+    pub(super) fn wants_function(&self) -> bool {
+        self.func.is_some()
+    }
+
     /// Its items and the height of the tallest, taken out.
     pub(super) fn take_items(&mut self) -> (Vec<Node>, Option<usize>) {
         (std::mem::take(&mut self.items), self.tallest.take())
@@ -255,6 +411,9 @@ impl FromList {
 pub(super) enum Step {
     /// A subquery item's `select_with_parens` ([`FromList::sub`]).
     Subquery,
+    /// A function of the function table [`FromList::func`]
+    /// ([`Parser::read_function_part`]).
+    Function,
     /// A TABLESAMPLE or REPEATABLE expression ([`FromList::sample`]), or a
     /// join's ON condition ([`FromList::on`]).
     Expr,
@@ -370,6 +529,7 @@ impl Parser<'_> {
             on: false,
             sub: None,
             sample: None,
+            func: None,
             done: false,
             error: None,
         })
@@ -387,6 +547,9 @@ impl Parser<'_> {
         }
         if from.sample.is_some() {
             return self.sample_step(from);
+        }
+        if from.func.is_some() {
+            return self.func_step(from);
         }
         match from.want {
             Want::TableRef => self.table_ref(from),
@@ -410,11 +573,15 @@ impl Parser<'_> {
             self.bump();
             return match self.peek() {
                 Some(open) if open.kind == TokenKind::LParen => self.lateral_subquery(from),
+                Some(_) if self.at_function_table(false) => self.function_table(from, true),
                 next => Err(self.lateral_error(next)),
             };
         }
         if first.kind == TokenKind::LParen {
             return self.paren_start(from);
+        }
+        if self.at_function_table(false) {
+            return self.function_table(from, false);
         }
         let rangevar = self.read_relation(first)?;
         if self
@@ -882,12 +1049,11 @@ impl Parser<'_> {
         self.piece_done(from, piece)
     }
 
-    /// The error after `LATERAL` when no `(` follows (`next`): a function
-    /// table (M3a-4: a name and `(`, `ROWS FROM`, a SQL value function,
-    /// `CAST`), `XMLTABLE (` or `JSON_TABLE (`; any other token is the
-    /// oracle's syntax error at it, and a name without `(` after it (and
-    /// its `.attr_name` parts) a syntax error at the token after it
-    /// (`LATERAL t x` at `x`, `LATERAL t` at the end, `LATERAL 1` at `1`).
+    /// The error after `LATERAL` when neither `(` nor a function table
+    /// follows (`next`): `XMLTABLE (` or `JSON_TABLE (` (their stubs); a
+    /// name ([`Parser::after_name_error`]: `LATERAL t x` at `x`, `LATERAL
+    /// t` at the end, `LATERAL row(1)` at the `(`); any other token is the
+    /// oracle's syntax error at it (`LATERAL 1` at `1`).
     #[cold]
     #[inline(never)]
     fn lateral_error(&self, next: Option<&Token>) -> Error {
@@ -900,6 +1066,23 @@ impl Parser<'_> {
         if !is_col_id(&t.kind) {
             return self.syntax(Some(t));
         }
+        self.after_name_error()
+    }
+
+    /// The error at a name at the cursor (a `ColId` or a `type_func_name`
+    /// keyword) where a function table must start and none does
+    /// ([`Parser::at_function_table`]): no `func_name` and `(` follow. A
+    /// syntax error at the token after the name and its `.attr_name`
+    /// parts (`ROWS FROM (t)` and `ROWS FROM (s.t)` at the `)`, `ROWS FROM
+    /// (row(1))` at the `(`: a col_name keyword alone is no `func_name`),
+    /// or after a `.` at the token after it.
+    #[cold]
+    #[inline(never)]
+    fn after_name_error(&self) -> Error {
+        let first = self.peek();
+        if !first.is_some_and(|t| is_col_id(&t.kind)) {
+            return self.syntax(self.tokens.get(self.pos + 1));
+        }
         let mut i = self.pos + 1;
         while let (Some(dot), Some(attr)) = (self.tokens.get(i), self.tokens.get(i + 1)) {
             if dot.kind != TokenKind::Dot || !is_col_label(&attr.kind) {
@@ -908,23 +1091,20 @@ impl Parser<'_> {
             i += 2;
         }
         match self.tokens.get(i) {
-            Some(open) if open.kind == TokenKind::LParen => self.unsupported(t, "function in FROM"),
             Some(dot) if dot.kind == TokenKind::Dot => self.syntax(self.tokens.get(i + 1)),
             after => self.syntax(after),
         }
     }
 
     /// The error for a `table_ref` (or `LATERAL` item) that starts at `t`
-    /// (the cursor) and is no relation, if it is one: `XMLTABLE (` and
-    /// `JSON_TABLE (` (their stubs); `ROWS FROM`, a SQL value function
-    /// ([`VALUE_FUNCTIONS`]), `CAST`, or a `type_func_name` keyword and
-    /// `(`, a function table (M3a-4); any other reserved or
+    /// (the cursor) and is neither a relation nor a function table
+    /// ([`Parser::at_function_table`] read those), if it is one:
+    /// `XMLTABLE (` and `JSON_TABLE (` (their stubs); any other reserved or
     /// `type_func_name` keyword is a syntax error at it, or (`CAST` and a
     /// `type_func_name` keyword, which only a `(` may follow) at the token
     /// after it. The oracle: `FROM select`, `FROM where` at the keyword;
     /// `FROM left`, `FROM cast` at the end, `FROM left x` at `x`. `None`
-    /// for a `ColId` that is no function start, and a token that is no
-    /// keyword.
+    /// for a `ColId`, and a token that is no keyword.
     fn function_item_error(&self, t: &Token) -> Option<Error> {
         let next = self.tokens.get(self.pos + 1);
         let paren = next.is_some_and(|n| n.kind == TokenKind::LParen);
@@ -934,20 +1114,465 @@ impl Parser<'_> {
         match id {
             PgToken::Xmltable if paren => Some(self.unbuilt_xmltable(t)),
             PgToken::JsonTable if paren => Some(self.unbuilt_json_table(t)),
-            PgToken::Rows if next.is_some_and(|n| is_keyword(n, PgToken::From)) => {
-                Some(self.unsupported(t, "function in FROM"))
-            }
-            _ if VALUE_FUNCTIONS.contains(&id) => Some(self.unsupported(t, "function in FROM")),
             _ if is_col_id(&t.kind) => None,
-            _ if id == PgToken::Cast || is_type_function_name(&t.kind) => {
-                if paren {
-                    Some(self.unsupported(t, "function in FROM"))
-                } else {
-                    Some(self.syntax(next))
-                }
-            }
+            _ if id == PgToken::Cast || is_type_function_name(&t.kind) => Some(self.syntax(next)),
             _ => Some(self.syntax(Some(t))),
         }
+    }
+
+    /// Whether a function table (M3a-4, gram.y's `func_table`) starts at
+    /// the cursor: `ROWS FROM` (not as a `rowsfrom_item`: `ROWS FROM (ROWS
+    /// FROM ...` is the call `rows` with no `(`, the oracle's error at the
+    /// second `FROM`), a SQL value function ([`VALUE_FUNCTIONS`]), `CAST
+    /// (`, `COLLATION FOR`, a col_name keyword of [`COMMON_SUBEXPR`] and
+    /// `(`, or a `func_name` and `(` ([`Parser::func_name_end`]: `f(`,
+    /// `s.f(`, `a.b.c.d(`, `left(`, `rows(`, `operator(`).
+    fn at_function_table(&self, rowsfrom_item: bool) -> bool {
+        let Some(t) = self.peek() else {
+            return false;
+        };
+        let next = self.tokens.get(self.pos + 1);
+        let paren = next.is_some_and(|n| n.kind == TokenKind::LParen);
+        if let TokenKind::Keyword { token: id, .. } = t.kind {
+            match id {
+                PgToken::Rows
+                    if !rowsfrom_item && next.is_some_and(|n| is_keyword(n, PgToken::From)) =>
+                {
+                    return true
+                }
+                _ if VALUE_FUNCTIONS.contains(&id) => return true,
+                PgToken::Cast => return paren,
+                PgToken::Collation if next.is_some_and(|n| is_keyword(n, PgToken::For)) => {
+                    return true
+                }
+                _ if COMMON_SUBEXPR.contains(&id) => return paren,
+                _ => {}
+            }
+        }
+        self.func_name_end()
+            .and_then(|end| self.tokens.get(end))
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    /// The function table at the cursor ([`Parser::at_function_table`]),
+    /// after `LATERAL` if `lateral`: `func_table func_alias_clause`, a
+    /// `RangeFunction`. Read up to its first function: parser/select.rs's
+    /// loop reads each function ([`Step::Function`],
+    /// [`Parser::read_function_part`]) and each type modifier of a column
+    /// definition ([`Step::Expr`], [`Parser::place_from_expr`]), and
+    /// [`Parser::func_step`] reads the rest, so one level of a function
+    /// table in a function's argument or a type modifier is that loop's
+    /// frame and the expression's recursion, as a FROM subquery's is; the
+    /// state is on the heap ([`FromList::func`]).
+    fn function_table(&mut self, from: &mut FromList, lateral: bool) -> Result<Option<Step>> {
+        from.func = Some(self.open_func_table(lateral)?);
+        Ok(Some(Step::Function))
+    }
+
+    /// The next function of the function table `from` reads
+    /// ([`FromList::func`]), at the cursor, for parser/select.rs's loop
+    /// ([`Step::Function`]): [`Parser::read_windowless`], kept in the table
+    /// with its height ([`Parser::height`]). An error waits in the list.
+    #[inline(never)]
+    pub(super) fn read_function_part(&mut self, from: &mut FromList) {
+        let rowsfrom = from.func.as_ref().is_some_and(|f| f.rowsfrom);
+        let func = self.read_windowless(rowsfrom);
+        self.push_function(from, func);
+    }
+
+    /// Keep `func` ([`Parser::height`] high), or its error, in the function
+    /// table of `from`. Off the recursion.
+    #[inline(never)]
+    fn push_function(&mut self, from: &mut FromList, func: Result<Box<Node>>) {
+        let error = match (func, from.func.as_mut()) {
+            (Ok(func), Some(table)) => {
+                table.func = Some((func, self.height));
+                table.stage = FuncStage::AfterFunction;
+                return;
+            }
+            (Ok(_), None) => super::internal(self.sql.len(), "a FROM function with no table"),
+            (Err(e), _) => e,
+        };
+        from.error = Some(error);
+    }
+
+    /// The state of the function table at the cursor, its first token one
+    /// nesting level deeper (decision D-c: one level of a function table
+    /// in a function's argument, 2279 bytes, is more than the 2 x 1000
+    /// bytes the call's `(` and the subquery's `(` allow, the module docs), past
+    /// `ROWS FROM (` (one more level, closed at its `)`) if it starts so. The oracle: `ROWS FROM` at the end, `ROWS FROM f()` at
+    /// `f`.
+    #[inline(never)]
+    fn open_func_table(&mut self, lateral: bool) -> Result<Box<FuncTable>> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        self.enter(first)?;
+        let rowsfrom = is_keyword(first, PgToken::Rows)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| is_keyword(t, PgToken::From));
+        if rowsfrom {
+            self.pos += 2;
+            match self.peek() {
+                Some(open) if open.kind == TokenKind::LParen => {
+                    self.enter(open)?;
+                    self.bump();
+                }
+                other => return Err(self.syntax(other)),
+            }
+        }
+        Ok(Box::new(FuncTable {
+            lateral,
+            rowsfrom,
+            at: first.span.start,
+            stage: FuncStage::Function,
+            functions: Vec::new(),
+            tallest: 0,
+            func: None,
+            ordinality: false,
+            alias: None,
+            alias_defs: None,
+            defs: None,
+            coldef: None,
+        }))
+    }
+
+    /// gram.y's `func_expr_windowless` at the cursor: one operand
+    /// ([`Parser::parse_operand`]) that ends at its call's `)`. With
+    /// [`Parser::c_expr_at`] at this depth no `::` cast follows it
+    /// (`FROM f()::int` is the oracle's syntax error at the `::`); with
+    /// [`Parser::windowless`] at its first token no typed-literal value,
+    /// WITHIN GROUP, FILTER or OVER does (`FROM f(1) 'x'` at `'x'`; `FROM
+    /// f() over (w)` is the alias `over`). `.`, `[` and `(` after it are
+    /// the call's syntax errors (`FROM f().a` at the `.`). In `ROWS FROM`
+    /// (`rowsfrom`) a function table must start here, else the error
+    /// ([`Parser::rowsfrom_item_error`]).
+    ///
+    /// **Stack.** On the recursion: it holds the saved fields only.
+    #[allow(clippy::question_mark)]
+    #[inline(never)]
+    fn read_windowless(&mut self, rowsfrom: bool) -> Result<Box<Node>> {
+        if rowsfrom && !self.at_function_table(true) {
+            return Err(self.rowsfrom_item_error());
+        }
+        let c_expr_at = self.c_expr_at.replace(self.depth);
+        let windowless = self.windowless.replace(self.pos);
+        let func = self.parse_operand();
+        self.c_expr_at = c_expr_at;
+        self.windowless = windowless;
+        func
+    }
+
+    /// The error where a `rowsfrom_item` must start and no function table
+    /// does: a name is [`Parser::after_name_error`]'s, any other token a
+    /// syntax error at it (the oracle: `ROWS FROM ()` at the `)`, `ROWS
+    /// FROM (1)` at `1`, `ROWS FROM ((f()))` at the second `(`, `ROWS FROM
+    /// (xmltable(...))` at its `(`).
+    #[cold]
+    #[inline(never)]
+    fn rowsfrom_item_error(&self) -> Error {
+        match self.peek() {
+            Some(t) if is_col_id(&t.kind) || is_type_function_name(&t.kind) => {
+                self.after_name_error()
+            }
+            other => self.syntax(other),
+        }
+    }
+
+    /// One step of the function table of `from` ([`FromList::func`]) at
+    /// the cursor: the part parser/select.rs's loop reads next (a function,
+    /// [`Step::Function`], or a type modifier, [`Step::Expr`]), or `None`
+    /// once the `RangeFunction` is whole (then the piece on top).
+    #[inline(never)]
+    fn func_step(&mut self, from: &mut FromList) -> Result<Option<Step>> {
+        let Some(mut table) = from.func.take() else {
+            return Err(super::internal(self.sql.len(), "a FROM step with no table"));
+        };
+        loop {
+            match table.stage {
+                FuncStage::Function => {
+                    from.func = Some(table);
+                    return Ok(Some(Step::Function));
+                }
+                FuncStage::AfterFunction => self.after_function(&mut table)?,
+                FuncStage::Defs => {
+                    if self.coldefs_step(&mut table)? {
+                        table.stage = FuncStage::Typmod;
+                        from.func = Some(table);
+                        return Ok(Some(Step::Expr));
+                    }
+                    self.defs_done(&mut table)?;
+                }
+                FuncStage::Typmod => {
+                    return Err(super::internal(self.sql.len(), "a type modifier not read"))
+                }
+                FuncStage::Tail => self.func_table_tail(&mut table)?,
+                FuncStage::Done => {
+                    let piece = range_function(*table, self.max_depth)?;
+                    self.leave();
+                    self.piece_done(from, piece)?;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// After a function ([`FuncTable::func`]): in `ROWS FROM` its
+    /// `opt_col_def_list` (`AS '(' TableFuncElementList ')'`,
+    /// [`FuncStage::Defs`]), else the function is whole
+    /// ([`Parser::function_done`]). The oracle: `ROWS FROM (f() AS x)` at
+    /// `x`.
+    fn after_function(&mut self, table: &mut FuncTable) -> Result<()> {
+        if table.rowsfrom && self.peek().is_some_and(|t| is_keyword(t, PgToken::As)) {
+            self.bump();
+            match self.peek() {
+                Some(open) if open.kind == TokenKind::LParen => {
+                    self.bump();
+                    table.defs = Some((Vec::new(), 0));
+                    table.stage = FuncStage::Defs;
+                    return Ok(());
+                }
+                other => return Err(self.syntax(other)),
+            }
+        }
+        self.function_done(table, None)
+    }
+
+    /// The function [`FuncTable::func`] is whole, with its column
+    /// definitions `defs` (a `ROWS FROM` item's): into the table's
+    /// `functions`, then in `ROWS FROM` `,` (another function) or the `)`,
+    /// else the tail ([`FuncStage::Tail`]). The oracle: `(f() x)` at `x`,
+    /// `(f() over)` at `over` (no alias here), `(f() WITH ORDINALITY)` at
+    /// `WITH`, `(f(),)` at the `)`, `(f()` at the end.
+    fn function_done(
+        &mut self,
+        table: &mut FuncTable,
+        defs: Option<(Vec<Node>, usize)>,
+    ) -> Result<()> {
+        let Some((func, height)) = table.func.take() else {
+            return Err(super::internal(self.sql.len(), "a FROM function lost"));
+        };
+        let (item, item_height) = func_item(func, height, defs);
+        table.tallest = table.tallest.max(item_height);
+        table.functions.push(item);
+        table.stage = FuncStage::Tail;
+        if !table.rowsfrom {
+            return Ok(());
+        }
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::Comma => {
+                self.bump();
+                table.stage = FuncStage::Function;
+                Ok(())
+            }
+            Some(t) if t.kind == TokenKind::RParen => {
+                self.bump();
+                self.leave();
+                Ok(())
+            }
+            other => Err(self.syntax(other)),
+        }
+    }
+
+    /// After the functions: `opt_ordinality`, then `func_alias_clause`.
+    /// gram.y: `alias_clause` (`[AS] ColId ['(' name_list ')']`), `AS '('
+    /// TableFuncElementList ')'`, `[AS] ColId '(' TableFuncElementList
+    /// ')'`, or nothing. After `ColId (` a `ColId` and `,` or `)` is a
+    /// `name_list` (Bison reduces it to a `name` there), anything else a
+    /// `TableFuncElementList` ([`FuncStage::Defs`]). The oracle: `f() x
+    /// (a, b int)` at `int`, `f() x (a int, b)` at the `)`, `f() AS ()`
+    /// and `f() x ()` at the `)`, `f() (a int)` at the `(` (the caller's),
+    /// `f() AS x (a int) (b)` at the second `(` and `y` after it at `y`.
+    fn func_table_tail(&mut self, table: &mut FuncTable) -> Result<()> {
+        table.ordinality = self.opt_ordinality()?;
+        table.stage = FuncStage::Done;
+        let as_paren = self.peek().is_some_and(|t| is_keyword(t, PgToken::As))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen);
+        if as_paren {
+            self.pos += 2;
+            table.defs = Some((Vec::new(), 0));
+            table.stage = FuncStage::Defs;
+            return Ok(());
+        }
+        let Some(aliasname) = self.alias_name()? else {
+            return Ok(());
+        };
+        let mut alias = Alias {
+            aliasname,
+            colnames: Vec::new(),
+        };
+        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            let defs = self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| is_col_id(&t.kind))
+                && !self
+                    .tokens
+                    .get(self.pos + 2)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Comma | TokenKind::RParen));
+            if defs {
+                self.bump();
+                table.defs = Some((Vec::new(), 0));
+                table.stage = FuncStage::Defs;
+            } else {
+                alias.colnames = self.alias_columns()?;
+            }
+        }
+        table.alias = Some(alias);
+        Ok(())
+    }
+
+    /// `opt_ordinality: WITH_LA ORDINALITY` at the cursor, if it is there.
+    /// lookahead.rs makes `WITH` before `ORDINALITY` or `TIME` `WITH_LA`;
+    /// after it only `ORDINALITY` may come (the oracle: `FROM f() WITH
+    /// TIME ZONE` at `TIME`). A plain `WITH` there is the caller's syntax
+    /// error at it (`FROM f() WITH x`, `FROM f() WITH`).
+    fn opt_ordinality(&mut self) -> Result<bool> {
+        if !self.peek().is_some_and(|t| is_keyword(t, PgToken::WithLa)) {
+            return Ok(false);
+        }
+        self.bump();
+        match self.peek() {
+            Some(t) if is_keyword(t, PgToken::Ordinality) => {
+                self.bump();
+                Ok(true)
+            }
+            other => Err(self.syntax(other)),
+        }
+    }
+
+    /// The column definitions of `table` ([`FuncTable::defs`]), after
+    /// their `(`, read on up to a type modifier (`true`: the caller reads
+    /// it, [`Parser::place_from_expr`]) or their `)` (`false`). Each
+    /// `TableFuncElement` is `ColId Typename [COLLATE any_name]`, then `,`
+    /// or the `)`. The `(` opens no nesting level, as an alias's column
+    /// list does not; a type's modifiers' `(` does. The oracle: `AS (a
+    /// int,)` and `AS (int)` at the `)`, `AS (a int b)` at `b`, `AS (a 1)`
+    /// at `1`, `AS (select int)` and `AS (a select)` at `select`, `AS (a
+    /// int NOT NULL)` at `NOT`, `AS (a int COLLATE)` at the `)`, `AS (a
+    /// t%TYPE)` at the `%`, `AS (a numeric())` at the `)`.
+    #[inline(never)]
+    fn coldefs_step(&mut self, table: &mut FuncTable) -> Result<bool> {
+        loop {
+            match table.coldef.as_mut() {
+                None => {
+                    let def = self.coldef_start()?;
+                    let typmods = def.in_typmods;
+                    table.coldef = Some(def);
+                    if typmods {
+                        return Ok(true);
+                    }
+                }
+                Some(def) if def.in_typmods => match self.peek() {
+                    Some(t) if t.kind == TokenKind::Comma => {
+                        self.bump();
+                        self.expect_expression_start()?;
+                        return Ok(true);
+                    }
+                    Some(t) if t.kind == TokenKind::RParen => {
+                        self.bump();
+                        self.leave();
+                        def.in_typmods = false;
+                    }
+                    Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
+                    t => return Err(self.after_type_modifier(t, false)),
+                },
+                Some(_) => {
+                    let Some(def) = table.coldef.take() else {
+                        return Err(super::internal(self.sql.len(), "a column definition lost"));
+                    };
+                    let (node, height) = self.finish_coldef(*def)?;
+                    let Some((defs, tallest)) = table.defs.as_mut() else {
+                        return Err(super::internal(self.sql.len(), "column definitions lost"));
+                    };
+                    *tallest = (*tallest).max(height);
+                    push_node(defs, node);
+                    match self.peek() {
+                        Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                        Some(t) if t.kind == TokenKind::RParen => {
+                            self.bump();
+                            return Ok(false);
+                        }
+                        other => return Err(self.syntax(other)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `TableFuncElement`'s `ColId Typename` at the cursor, up to the
+    /// type's modifiers: past their `(` (a nesting level), the first one
+    /// next ([`Coldef::in_typmods`]), if the type has them.
+    fn coldef_start(&mut self) -> Result<Box<Coldef>> {
+        let name = match self.peek() {
+            Some(t) if is_col_id(&t.kind) => t,
+            other => return Err(self.syntax(other)),
+        };
+        let location = offset_i32(name.span.start)?;
+        let colname = self.take_name(name)?;
+        let (type_name, modifiers) = self.parse_type_name()?;
+        let mut in_typmods = false;
+        if let Some(open) = self
+            .peek()
+            .filter(|t| modifiers && t.kind == TokenKind::LParen)
+        {
+            self.enter(open)?;
+            self.bump();
+            self.expect_expression_start()?;
+            in_typmods = true;
+        }
+        Ok(Box::new(Coldef {
+            colname,
+            location,
+            type_name,
+            height: 0,
+            in_typmods,
+        }))
+    }
+
+    /// The column definition `def`, its type modifiers read: its array
+    /// bounds and COLLATE, then its `ColumnDef` (`colname`, `type_name`,
+    /// `is_local`, `coll_clause`, `location` the name's) and its height:
+    /// one higher than its tallest type modifier, 0 with none (a
+    /// `TypeName`'s names, as a `RangeVar`'s, add nothing).
+    fn finish_coldef(&mut self, def: Coldef) -> Result<(Box<Node>, usize)> {
+        let Coldef {
+            colname,
+            location,
+            mut type_name,
+            height,
+            ..
+        } = def;
+        type_name.array_bounds = self.parse_array_bounds()?;
+        let collate = match self.peek() {
+            Some(t) if is_keyword(t, PgToken::Collate) => {
+                let at = offset_i32(t.span.start)?;
+                self.bump();
+                if !self.peek().is_some_and(|t| is_col_id(&t.kind)) {
+                    return Err(self.syntax(self.peek()));
+                }
+                Some((self.parse_any_name()?, at))
+            }
+            _ => None,
+        };
+        Ok((coldef_node(colname, *type_name, collate, location), height))
+    }
+
+    /// The column definitions of `table` are read: a `ROWS FROM` item's
+    /// (its function waits in [`FuncTable::func`]) or the whole item's.
+    fn defs_done(&mut self, table: &mut FuncTable) -> Result<()> {
+        let defs = table.defs.take();
+        if table.func.is_some() {
+            return self.function_done(table, defs);
+        }
+        table.alias_defs = defs;
+        table.stage = FuncStage::Done;
+        Ok(())
     }
 
     /// The `relation_expr opt_alias_clause` at `first` (the cursor): its
@@ -992,8 +1617,10 @@ impl Parser<'_> {
     /// `.attr_name` parts (`relname`, `schemaname.relname`,
     /// `catalogname.schemaname.relname`). More parts are the action's
     /// error, "improper qualified name (too many dotted names)" at the
-    /// first. A `(` after it makes a function table when `func` (M3a-4,
-    /// Unsupported), and is a syntax error after `ONLY` (`ONLY t (a)`);
+    /// first. A `(` after it is a syntax error: after `ONLY` (`ONLY t
+    /// (a)`), and when `func` after a name that is no `func_name` (a
+    /// col_name keyword alone: `FROM row(1)`; any `func_name` and `(` is
+    /// a function table, [`Parser::at_function_table`]);
     /// `.*` and `[` are `check_qualified_name`'s error at a later token
     /// (`FROM t.*`, `FROM t[1]` at the end), Unsupported; any other token
     /// after a `.` is a syntax error at it (`FROM r.` at the end,
@@ -1016,9 +1643,7 @@ impl Parser<'_> {
             }
         }
         match self.peek() {
-            Some(t) if t.kind == TokenKind::LParen && func => {
-                return Err(self.unsupported(first, "function in FROM"))
-            }
+            Some(t) if t.kind == TokenKind::LParen && func => return Err(self.syntax(Some(t))),
             Some(t) if t.kind == TokenKind::LBracket => {
                 return Err(self.unsupported(t, "qualified name in FROM"))
             }
@@ -1050,39 +1675,53 @@ impl Parser<'_> {
     /// empty (`x ()` and `x (a,)` at the `)`, `x (a b)` at `b`, `x (a` at
     /// the end).
     fn opt_alias(&mut self) -> Result<Option<Alias>> {
-        let name = match self.peek() {
+        let Some(aliasname) = self.alias_name()? else {
+            return Ok(None);
+        };
+        let colnames = if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            self.alias_columns()?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Alias {
+            aliasname,
+            colnames,
+        }))
+    }
+
+    /// The `[AS] ColId` of an alias at the cursor, if one is there.
+    fn alias_name(&mut self) -> Result<Option<String>> {
+        match self.peek() {
             Some(t) if is_keyword(t, PgToken::As) => {
                 self.bump();
                 match self.peek() {
-                    Some(name) if is_col_id(&name.kind) => self.take_name(name)?,
-                    other => return Err(self.syntax(other)),
+                    Some(name) if is_col_id(&name.kind) => Ok(Some(self.take_name(name)?)),
+                    other => Err(self.syntax(other)),
                 }
             }
-            Some(t) if is_col_id(&t.kind) => self.take_name(t)?,
-            _ => return Ok(None),
-        };
+            Some(t) if is_col_id(&t.kind) => Ok(Some(self.take_name(t)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// An alias's `'(' name_list ')'` at the cursor (its `(`).
+    fn alias_columns(&mut self) -> Result<Vec<Node>> {
+        self.bump();
         let mut colnames = Vec::new();
-        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
-            self.bump();
-            loop {
-                match self.peek() {
-                    Some(t) if is_col_id(&t.kind) => colnames.push(string(self.take_name(t)?)),
-                    other => return Err(self.syntax(other)),
+        loop {
+            match self.peek() {
+                Some(t) if is_col_id(&t.kind) => colnames.push(string(self.take_name(t)?)),
+                other => return Err(self.syntax(other)),
+            }
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    return Ok(colnames);
                 }
-                match self.peek() {
-                    Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                    Some(t) if t.kind == TokenKind::RParen => {
-                        self.bump();
-                        break;
-                    }
-                    other => return Err(self.syntax(other)),
-                }
+                other => return Err(self.syntax(other)),
             }
         }
-        Ok(Some(Alias {
-            aliasname: name,
-            colnames,
-        }))
     }
 
     /// `tablesample_clause` at the cursor (its `TABLESAMPLE`) over
@@ -1121,6 +1760,9 @@ impl Parser<'_> {
         expr: Box<Node>,
         height: usize,
     ) -> Result<()> {
+        if let Some(table) = from.func.as_mut() {
+            return self.place_typmod(table, expr, height);
+        }
         if from.on {
             from.on = false;
             let Some(top) = from.levels.last_mut() else {
@@ -1146,6 +1788,26 @@ impl Parser<'_> {
         } else {
             sample.args.push(*expr);
         }
+        Ok(())
+    }
+
+    /// Keep `expr`, `height` high, the type modifier of the column
+    /// definition of `table` that parser/select.rs's loop read
+    /// ([`FuncStage::Typmod`]); [`Parser::coldefs_step`] reads on.
+    fn place_typmod(&self, table: &mut FuncTable, expr: Box<Node>, height: usize) -> Result<()> {
+        let Some(def) = table
+            .coldef
+            .as_mut()
+            .filter(|_| table.stage == FuncStage::Typmod)
+        else {
+            return Err(super::internal(
+                self.sql.len(),
+                "a type modifier with no column",
+            ));
+        };
+        def.height = def.height.max(height + 1);
+        def.type_name.typmods.push(*expr);
+        table.stage = FuncStage::Defs;
         Ok(())
     }
 
@@ -1279,6 +1941,88 @@ fn sample_node(sample: &mut Sample, max_depth: usize) -> Result<(Box<Node>, usiz
     Ok((node, height))
 }
 
+/// `list_make2(func, coldefs)`, a function of a `RangeFunction`, and its
+/// height: one higher than the function and the coldef `List` (one higher
+/// than its tallest `ColumnDef`); NIL is a `Node` with no node.
+#[inline(never)]
+fn func_item(func: Box<Node>, height: usize, coldefs: Option<(Vec<Node>, usize)>) -> (Node, usize) {
+    let (coldefs, coldefs_height) = match coldefs {
+        Some((items, tallest)) => (
+            Node {
+                node: Some(node::Node::List(List { items })),
+            },
+            tallest + 1,
+        ),
+        None => (Node { node: None }, 0),
+    };
+    let item = Node {
+        node: Some(node::Node::List(List {
+            items: vec![*func, coldefs],
+        })),
+    };
+    (item, height.max(coldefs_height) + 1)
+}
+
+/// The `RangeFunction` of `table` (gram.y's `func_table` and `table_ref`
+/// actions), a leaf piece: one higher than its tallest function `List` or
+/// `ColumnDef`, RecursionLimit at its first token past `max_depth`.
+#[inline(never)]
+fn range_function(table: FuncTable, max_depth: usize) -> Result<Piece> {
+    let (coldeflist, coldefs_height) = table.alias_defs.unwrap_or_default();
+    let height = table.tallest.max(coldefs_height) + 1;
+    if height > max_depth {
+        return Err(Error::RecursionLimit {
+            limit: max_depth,
+            offset: table.at,
+        });
+    }
+    let node = Box::new(Node {
+        node: Some(node::Node::RangeFunction(RangeFunction {
+            lateral: table.lateral,
+            ordinality: table.ordinality,
+            is_rowsfrom: table.rowsfrom,
+            functions: table.functions,
+            alias: table.alias,
+            coldeflist,
+        })),
+    });
+    Ok(table_piece(node, height))
+}
+
+/// gram.y's `TableFuncElement` action: a `ColumnDef` with `is_local`, its
+/// COLLATE an `any_name` `CollateClause` (no `arg`) at the keyword.
+#[inline(never)]
+fn coldef_node(
+    colname: String,
+    type_name: TypeName,
+    collate: Option<(Vec<String>, i32)>,
+    location: i32,
+) -> Box<Node> {
+    let coll_clause = collate.map(|(names, at)| {
+        Box::new(CollateClause {
+            arg: None,
+            collname: names.into_iter().map(string).collect(),
+            location: at,
+        })
+    });
+    Box::new(Node {
+        node: Some(node::Node::ColumnDef(Box::new(ColumnDef {
+            colname,
+            type_name: Some(type_name),
+            is_local: true,
+            coll_clause,
+            location,
+            ..ColumnDef::default()
+        }))),
+    })
+}
+
+/// Push the node in `node` (off the recursion: a `Node` is 584 bytes).
+#[inline(never)]
+fn push_node(nodes: &mut Vec<Node>, node: Box<Node>) {
+    nodes.push(*node);
+}
+
 /// `makeRangeVarFromQualifiedName`'s error for more than three names, at
 /// the first (`parser_errposition(@1)`).
 #[cold]
@@ -1381,6 +2125,7 @@ fn join_node(join: Join, max_depth: usize) -> Result<Piece> {
 mod tests {
     use crate::error::Error;
     use crate::parser::{parse, parse_with_options, ParserOptions};
+    use crate::protobuf::{node, Node};
 
     /// The byte offset of the last `needle` in `sql`, or its end for `None`.
     fn at(sql: &str, needle: Option<&str>) -> usize {
@@ -1666,32 +2411,33 @@ mod tests {
         }
     }
 
-    /// What this slice does not build is Unsupported at the token named,
-    /// never Ok and never a syntax error: function tables
-    /// (M3a-4), XMLTABLE and JSON_TABLE (M3c), a clause M3c builds after
-    /// the FROM list or after WHERE and GROUP BY, and `t.*` / `t[1]`.
+    /// What is not built is Unsupported at the token named, never Ok and
+    /// never a syntax error: XMLTABLE and JSON_TABLE (M3c-4, M3c-5, also
+    /// where M3a-3 and M3a-4 had a function table: on a join's right side,
+    /// after `LATERAL`), a clause M3c builds after the FROM list or after
+    /// WHERE and GROUP BY, and `t.*` / `t[1]`.
     #[test]
     fn unbuilt_from_items_are_unsupported() {
         for (sql, token) in [
-            ("SELECT * FROM f()", "f()"),
-            ("SELECT * FROM t JOIN f() ON true", "f()"),
+            (
+                "SELECT * FROM t JOIN json_table(a, '$' COLUMNS (c int)) j ON true",
+                "json_table",
+            ),
             ("SELECT * FROM ((SELECT 1) UNION SELECT 2) s", "UNION"),
             ("SELECT * FROM (((SELECT 1)) ORDER BY 1) s", "ORDER"),
             (
                 "SELECT * FROM t JOIN ((SELECT 1) LIMIT 1) s ON true",
                 "LIMIT",
             ),
-            ("SELECT * FROM s.f(1) x", "s.f"),
-            ("SELECT * FROM coalesce(1)", "coalesce"),
-            ("SELECT * FROM left(1)", "left"),
-            ("SELECT * FROM ROWS FROM (f())", "ROWS"),
-            ("SELECT * FROM current_date", "current_date"),
-            ("SELECT * FROM current_schema", "current_schema"),
-            ("SELECT * FROM cast(1 AS int)", "cast"),
-            ("SELECT * FROM LATERAL f()", "f()"),
-            ("SELECT * FROM LATERAL s.f()", "s.f"),
-            ("SELECT * FROM LATERAL ROWS FROM (f())", "ROWS"),
-            ("SELECT * FROM LATERAL user", "user"),
+            (
+                "SELECT * FROM LATERAL json_table(a, '$' COLUMNS (c int))",
+                "json_table",
+            ),
+            (
+                "SELECT * FROM f() x, xmltable('/r' PASSING a COLUMNS c int)",
+                "xmltable",
+            ),
+            ("SELECT * FROM f() WINDOW w AS ()", "WINDOW"),
             (
                 "SELECT * FROM xmltable('/r' PASSING a COLUMNS c int)",
                 "xmltable",
@@ -1722,6 +2468,254 @@ mod tests {
                 matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
                 "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
             );
+        }
+    }
+
+    /// The `RangeFunction` at the top of the first FROM item of `sql`.
+    fn range_function(sql: &str) -> crate::protobuf::RangeFunction {
+        match select(sql).from_clause.first().and_then(|n| n.node.clone()) {
+            Some(node::Node::RangeFunction(f)) => f,
+            other => panic!("{sql}: no RangeFunction: {other:?}"),
+        }
+    }
+
+    /// The compact text of one `functions` entry: the function's node kind
+    /// and location, then its column definitions' names (`-` for NIL).
+    fn function_entry(entry: &Node) -> String {
+        let Some(node::Node::List(list)) = &entry.node else {
+            panic!("a function entry is a List: {entry:?}");
+        };
+        let [func, coldefs] = list.items.as_slice() else {
+            panic!("a function entry is two items: {list:?}");
+        };
+        let func = match &func.node {
+            Some(node::Node::FuncCall(f)) => format!("call@{}", f.location),
+            Some(node::Node::SqlvalueFunction(f)) => format!("value@{}", f.location),
+            Some(node::Node::TypeCast(c)) => format!("cast@{}", c.location),
+            other => format!("{other:?}"),
+        };
+        let coldefs = match &coldefs.node {
+            None => "-".to_owned(),
+            Some(node::Node::List(defs)) => names_of(&defs.items),
+            other => format!("{other:?}"),
+        };
+        format!("{func} {coldefs}")
+    }
+
+    fn names_of(defs: &[Node]) -> String {
+        let names: Vec<String> = defs
+            .iter()
+            .map(|d| match &d.node {
+                Some(node::Node::ColumnDef(c)) => c.colname.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        format!("({})", names.join(", "))
+    }
+
+    /// Each function table form reaches the tree as dump-ast prints it:
+    /// `ordinality`, `is_rowsfrom`, `lateral`, each function with its own
+    /// column definitions, the alias and the whole item's column
+    /// definitions (the trees themselves are corpus/sql/m3a's,
+    /// function_tables.sql, compared exactly).
+    #[test]
+    fn function_tables_reach_the_tree() {
+        let f = range_function("SELECT * FROM unnest(a, b) WITH ORDINALITY AS x (c, d, n)");
+        assert!(f.ordinality && !f.is_rowsfrom && !f.lateral);
+        assert_eq!(
+            f.functions.iter().map(function_entry).collect::<Vec<_>>(),
+            ["call@14 -"]
+        );
+        let alias = f.alias.expect("alias");
+        assert_eq!((alias.aliasname.as_str(), alias.colnames.len()), ("x", 3));
+        assert!(f.coldeflist.is_empty());
+
+        let f = range_function(
+            "SELECT * FROM ROWS FROM (unnest(a), f(b) AS (x int, y text)) WITH ORDINALITY",
+        );
+        assert!(f.ordinality && f.is_rowsfrom);
+        assert_eq!(
+            f.functions.iter().map(function_entry).collect::<Vec<_>>(),
+            ["call@25 -", "call@36 (x, y)"]
+        );
+        assert!(f.alias.is_none() && f.coldeflist.is_empty());
+
+        let f = range_function("SELECT * FROM ROWS FROM (f()) x (a int)");
+        assert!(!f.ordinality && f.is_rowsfrom);
+        assert_eq!(
+            f.functions.iter().map(function_entry).collect::<Vec<_>>(),
+            ["call@25 -"]
+        );
+        assert_eq!(names_of(&f.coldeflist), "(a)");
+        assert_eq!(f.alias.map(|a| a.aliasname).as_deref(), Some("x"));
+
+        let f = range_function("SELECT * FROM LATERAL f() AS (a int COLLATE \"C\")");
+        assert!(f.lateral && !f.ordinality && f.alias.is_none());
+        assert_eq!(names_of(&f.coldeflist), "(a)");
+
+        let f = range_function("SELECT * FROM current_date WITH ORDINALITY over (w)");
+        assert!(f.ordinality);
+        assert_eq!(
+            f.functions.iter().map(function_entry).collect::<Vec<_>>(),
+            ["value@14 -"]
+        );
+        assert_eq!(f.alias.map(|a| a.aliasname).as_deref(), Some("over"));
+
+        let f = range_function("SELECT * FROM ROWS FROM (cast(1 AS int), f() AS (a int))");
+        assert_eq!(
+            f.functions.iter().map(function_entry).collect::<Vec<_>>(),
+            ["cast@25 -", "call@41 (a)"]
+        );
+    }
+
+    /// FROM function table input the oracle rejects is a syntax error at
+    /// the token it names (`None`: the end of input), each confirmed with
+    /// `dump-ast`.
+    #[test]
+    fn invalid_function_tables_are_syntax_errors() {
+        for (sql, token) in [
+            ("SELECT * FROM f() + 1", Some("+")),
+            ("SELECT * FROM f(1) 'x'", Some("'x'")),
+            ("SELECT * FROM f(1) $1", Some("$1")),
+            ("SELECT * FROM f(a => 1) 'x'", Some("'x'")),
+            ("SELECT * FROM f(1) 'x' x", Some("'x'")),
+            ("SELECT * FROM f()::int", Some("::")),
+            ("SELECT * FROM f().a", Some(".")),
+            ("SELECT * FROM f()[1]", Some("[")),
+            ("SELECT * FROM f()(1)", Some("(1)")),
+            (
+                "SELECT * FROM f(a) WITHIN GROUP (ORDER BY a)",
+                Some("(ORDER"),
+            ),
+            ("SELECT * FROM f() within group", None),
+            ("SELECT * FROM f(a) FILTER (WHERE a)", Some("WHERE")),
+            ("SELECT * FROM f(a) OVER w", Some("w")),
+            ("SELECT * FROM f() WITH x", Some("WITH")),
+            ("SELECT * FROM f() WITH", Some("WITH")),
+            ("SELECT * FROM f() WITH TIME ZONE", Some("TIME")),
+            (
+                "SELECT * FROM f() WITH ORDINALITY WITH ORDINALITY",
+                Some("WITH"),
+            ),
+            ("SELECT * FROM f() x WITH ORDINALITY", Some("WITH")),
+            ("SELECT * FROM f() WITH ORDINALITY AS", None),
+            ("SELECT * FROM WITH ORDINALITY", Some("WITH")),
+            ("SELECT * FROM f() (a int)", Some("(a")),
+            ("SELECT * FROM f() x (a, b int)", Some("int")),
+            ("SELECT * FROM f() x (a int, b)", Some(")")),
+            ("SELECT * FROM f() AS x ()", Some(")")),
+            ("SELECT * FROM f() AS ()", Some(")")),
+            ("SELECT * FROM f() x ()", Some(")")),
+            ("SELECT * FROM f() AS x (a int, b)", Some(")")),
+            (
+                "SELECT * FROM f() TABLESAMPLE system (1)",
+                Some("TABLESAMPLE"),
+            ),
+            (
+                "SELECT * FROM f() x TABLESAMPLE system (1)",
+                Some("TABLESAMPLE"),
+            ),
+            ("SELECT * FROM f() AS (a int COLLATE)", Some(")")),
+            ("SELECT * FROM f() AS (a numeric())", Some("))")),
+            ("SELECT * FROM f() AS (a numeric(1 2))", Some("2")),
+            ("SELECT * FROM f() AS (a numeric(1,))", Some("))")),
+            ("SELECT * FROM f() AS (a int,)", Some(")")),
+            ("SELECT * FROM f() AS (a int b)", Some("b")),
+            ("SELECT * FROM f() AS (int)", Some(")")),
+            ("SELECT * FROM f() AS (a 1)", Some("1")),
+            ("SELECT * FROM f() AS (a int NOT NULL)", Some("NOT")),
+            ("SELECT * FROM f() AS (a int DEFAULT 1)", Some("DEFAULT")),
+            ("SELECT * FROM f() AS (a int) (b)", Some("(b")),
+            ("SELECT * FROM f() AS x (a int) y", Some("y")),
+            ("SELECT * FROM f() AS (select int)", Some("select")),
+            ("SELECT * FROM f() AS (a select)", Some("select")),
+            ("SELECT * FROM f() AS (a int[)", Some(")")),
+            ("SELECT * FROM f() AS (a %TYPE)", Some("%")),
+            ("SELECT * FROM f() AS (a t%TYPE)", Some("%")),
+            ("SELECT * FROM f(", None),
+            ("SELECT * FROM f(1", None),
+            ("SELECT * FROM (f())", Some(")")),
+            ("SELECT * FROM (f() x)", Some(")")),
+            ("SELECT * FROM ROWS FROM ()", Some(")")),
+            ("SELECT * FROM ROWS FROM", None),
+            ("SELECT * FROM rows from", None),
+            ("SELECT * FROM ROWS FROM f()", Some("f()")),
+            ("SELECT * FROM ROWS FROM (f() AS x)", Some("x")),
+            ("SELECT * FROM ROWS FROM (f() x)", Some("x")),
+            ("SELECT * FROM ROWS FROM (f() AS ())", Some("))")),
+            ("SELECT * FROM ROWS FROM (f() AS (a))", Some("))")),
+            ("SELECT * FROM ROWS FROM (f() AS a (b int))", Some("a (")),
+            ("SELECT * FROM ROWS FROM (f(),)", Some(")")),
+            (
+                "SELECT * FROM ROWS FROM (f() WITH ORDINALITY)",
+                Some("WITH"),
+            ),
+            ("SELECT * FROM ROWS FROM (f() over)", Some("over")),
+            ("SELECT * FROM ROWS FROM (f()::int)", Some("::")),
+            ("SELECT * FROM ROWS FROM (f() 'x')", Some("'x'")),
+            ("SELECT * FROM ROWS FROM (f()", None),
+            ("SELECT * FROM ROWS FROM (f() g())", Some("g()")),
+            ("SELECT * FROM ROWS FROM (t)", Some(")")),
+            ("SELECT * FROM ROWS FROM (1)", Some("1")),
+            ("SELECT * FROM ROWS FROM (s.t)", Some(")")),
+            ("SELECT * FROM ROWS FROM (left)", Some(")")),
+            ("SELECT * FROM ROWS FROM (row(1))", Some("(1")),
+            ("SELECT * FROM ROWS FROM ((f()))", Some("(f()))")),
+            (
+                "SELECT * FROM ROWS FROM (xmltable('/r' PASSING a COLUMNS c int))",
+                Some("('/r'"),
+            ),
+            ("SELECT * FROM ROWS FROM (rows from (f()))", Some("from (f")),
+            ("SELECT * FROM coalesce(1).a", Some(".")),
+            ("SELECT * FROM coalesce(1)[1]", Some("[")),
+            ("SELECT * FROM current_date(1)", Some("(1")),
+            ("SELECT * FROM current_time (x)", Some("x")),
+            ("SELECT * FROM current_date::text", Some("::")),
+            ("SELECT * FROM cast(1 AS int)::text", Some("::")),
+            (
+                "SELECT * FROM json_arrayagg(v) FILTER (WHERE a)",
+                Some("WHERE"),
+            ),
+            ("SELECT * FROM json_arrayagg(v) OVER w", Some("w")),
+            ("SELECT * FROM LATERAL row(1)", Some("(1")),
+            ("SELECT * FROM LATERAL s.t", None),
+            ("SELECT * FROM row(1)", Some("(1")),
+            ("SELECT * FROM grouping(a)", Some("(a")),
+            ("SELECT * FROM int(1)", Some("(1")),
+            ("SELECT * FROM exists(select 1)", Some("(select")),
+            ("SELECT * FROM case when a then 1 end", Some("case")),
+            ("SELECT * FROM array[1]", Some("array")),
+        ] {
+            let offset = at(sql, token);
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "parse({sql:?}) must be Syntax at byte {offset}: {result:?}"
+            );
+        }
+    }
+
+    /// What may follow a FROM function table's `)` (the oracle): WITHIN,
+    /// FILTER and OVER are aliases, as `ORDINALITY` is; a JSON aggregate
+    /// takes no FILTER or OVER there either. Every form parses.
+    #[test]
+    fn function_table_followers_are_aliases() {
+        for sql in [
+            "SELECT * FROM f() within",
+            "SELECT * FROM f() filter (x)",
+            "SELECT * FROM f() filter (x int)",
+            "SELECT * FROM f() over (w)",
+            "SELECT * FROM f() ordinality",
+            "SELECT * FROM f() WITH ORDINALITY ordinality",
+            "SELECT * FROM f(a ORDER BY b) within",
+            "SELECT * FROM coalesce(1) over (x)",
+            "SELECT * FROM json_arrayagg(v) filter (x)",
+            "SELECT * FROM json_objectagg(k: v) over (x, y)",
+            "SELECT * FROM xmlelement(name a) within",
+            "SELECT * FROM operator(k) x",
+            "SELECT * FROM f((SELECT * FROM g() over) + 1) filter",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -2031,7 +3025,16 @@ mod tests {
     ///   right-nested join a level (a [`Kind::Right`] level each);
     /// - `join_subquery`: `SELECT * FROM t JOIN (SELECT * FROM t JOIN (...)
     ///   s ON true) s ON true`, a FROM subquery on a join's right a level.
-    const SHAPES: [&str; 10] = [
+    /// - `func`: `SELECT * FROM f((SELECT * FROM f((...))))`, a function
+    ///   table and a scalar subquery in its argument a level (M3a-4);
+    /// - `rows_from`: `SELECT * FROM ROWS FROM (f((SELECT * FROM ROWS FROM
+    ///   (f((...))))))`, the same in `ROWS FROM`'s `(`;
+    /// - `lateral_func`: `SELECT * FROM t, LATERAL f((SELECT * FROM t,
+    ///   LATERAL f((...)) x)) x`;
+    /// - `coldef_typmod`: `SELECT * FROM f() AS (a t((SELECT * FROM f() AS
+    ///   (a t((...))))))`, a subquery in a column definition's type
+    ///   modifier a level.
+    const SHAPES: [&str; 14] = [
         "subquery",
         "lateral",
         "double",
@@ -2042,6 +3045,10 @@ mod tests {
         "join_chain",
         "join_right",
         "join_subquery",
+        "func",
+        "rows_from",
+        "lateral_func",
+        "coldef_typmod",
     ];
 
     /// `levels` nesting levels of `shape` ([`SHAPES`]).
@@ -2068,6 +3075,10 @@ mod tests {
                 " ON true".repeat(levels)
             ),
             "join_subquery" => nest("SELECT * FROM t JOIN (", "SELECT 1", ") s ON true"),
+            "func" => nest("SELECT * FROM f((", "SELECT 1", "))"),
+            "rows_from" => nest("SELECT * FROM ROWS FROM (f((", "SELECT 1", ")))"),
+            "lateral_func" => nest("SELECT * FROM t, LATERAL f((", "SELECT 1", ")) x"),
+            "coldef_typmod" => nest("SELECT * FROM f() AS (a t((", "SELECT 1", ")))"),
             other => panic!("shape {other:?}"),
         }
     }
@@ -2091,8 +3102,17 @@ mod tests {
     /// joins. A `join_subquery` level is three nodes (the `JoinExpr`, the
     /// `RangeSubselect`, its `SelectStmt`), the outermost `JoinExpr` `3n +
     /// 1` high: 85 levels.
+    ///
+    /// A `func`, `rows_from` or `lateral_func` level is five nodes (the
+    /// `RangeFunction`, the function's `List`, the `FuncCall`, the SubLink
+    /// in its argument, its `SelectStmt`), the outermost `RangeFunction`
+    /// `5n + 1` high: 51 levels. A `coldef_typmod` level is four (the
+    /// `RangeFunction`, its `ColumnDef`, the SubLink in the type modifier,
+    /// its `SelectStmt`), `4n + 1` high: 63 levels.
     fn deepest(shape: &str) -> usize {
         match shape {
+            "func" | "rows_from" | "lateral_func" => 51,
+            "coldef_typmod" => 63,
             "scalar_from" => 51,
             "tablesample" => 85,
             "from_where" => 63,

@@ -113,18 +113,22 @@ pub const ROWS: &[Statement] = &[
         " JOIN u ON true)",
         1,
     )),
+    // M3a-4: function tables. Multi-argument UNNEST WITH ORDINALITY on a
+    // join's LATERAL right side, ROWS FROM with a column definition list
+    // on its second function, and a LATERAL call's alias with column
+    // definitions (a COLLATE, a type modifier).
     stmt(
         "from-unnest-ordinality",
         From,
-        "SELECT * FROM unnest({}, {}) WITH ORDINALITY AS {} ({})",
-        &[Expr, Expr, Name, Name],
+        "SELECT * FROM {} CROSS JOIN LATERAL unnest({}, {}) WITH ORDINALITY AS {} (c, d, n)",
+        &[Relation, Expr, Expr, Name],
         ANYWHERE,
     ),
     stmt(
         "from-rows-from",
         From,
-        "SELECT * FROM ROWS FROM (f({}), g() AS ({} int)) WITH ORDINALITY",
-        &[Expr, Name],
+        "SELECT * FROM ROWS FROM (unnest({}), f({}) AS ({} int)) WITH ORDINALITY AS {}",
+        &[Expr, Expr, Name, Name],
         ANYWHERE,
     ),
     stmt(
@@ -157,11 +161,13 @@ pub const ROWS: &[Statement] = &[
         &[Name, Name, Name, Relation],
         ANYWHERE,
     ),
+    // M3a-4 took this row's place (the lane's 24 rows): `ONLY (name) AS
+    // alias (columns)` is corpus/sql/m3a/from.sql's.
     stmt(
-        "from-only-parens",
+        "from-func-coldefs",
         From,
-        "SELECT * FROM ONLY ({}) AS {} ({}, {})",
-        &[Name, Name, Name, Name],
+        "SELECT * FROM t, LATERAL f({}) AS {} ({} int COLLATE \"C\", z numeric({}))",
+        &[Expr, Name, Name, Expr],
         ANYWHERE,
     ),
     stmt(
@@ -309,4 +315,37 @@ fn join_nesting_fits_a_small_stack() {
     let report = check_frame("stack_child", &frame, &shapes, &[]);
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
     println!("join nesting: {report:?}");
+}
+
+/// M3a-4's function table shapes on a 256 KiB debug stack (Ty's
+/// requirement 4), alone and in pairs, each in a child process: a function
+/// table with a subquery in its argument (`f((SELECT * FROM f((...))))`,
+/// two levels: the call's `(` and the subquery's), the same in `ROWS FROM
+/// (...)` (three: its `(` too) and after `LATERAL`, and a subquery in a
+/// column definition's type modifier (two: the modifier's `(` and the
+/// subquery's). Measured B/level are in parser/from.rs's
+/// `deepest_from_nesting_on_a_small_stack`.
+#[test]
+fn function_table_nesting_fits_a_small_stack() {
+    use crate::common::stack::{check_frame, Frame, Shape};
+    let shape = |name, open, close, levels| Shape {
+        name,
+        open,
+        close,
+        levels,
+        flat: false,
+    };
+    let shapes = [
+        shape("func", "SELECT * FROM f((", "))", 2),
+        shape("rows-from", "SELECT * FROM ROWS FROM (f((", ")))", 3),
+        shape("lateral-func", "SELECT * FROM t, LATERAL f((", ")) x", 2),
+        shape("coldef-typmod", "SELECT * FROM f() AS (a t((", ")))", 2),
+    ];
+    let frame = Frame {
+        outer: "{}",
+        base: "SELECT 1",
+    };
+    let report = check_frame("stack_child", &frame, &shapes, &[]);
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    println!("function table nesting: {report:?}");
 }

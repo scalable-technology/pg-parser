@@ -39,13 +39,12 @@
 //!   `JsonValueExpr`s; `absent_on_null` true unless `NULL ON NULL`;
 //! - `JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING ...])`:
 //!   `JsonArrayQueryConstructor`, `absent_on_null` true, over the seed
-//!   SELECT only (`SELECT` and a target list, read by
-//!   [`Parser::read_simple_select`] with [`Parser::json_query`] set, so `FORMAT
-//!   JSON` and `RETURNING` end the list as its `)` does). `TABLE`, `WITH`
-//!   and `VALUES (` there, a FROM or any other clause in it, and a
-//!   `select_with_parens` first element that a set operation or a clause
-//!   follows (`json_array((select 1) union select 2)`), are M3:
-//!   Unsupported, never Ok;
+//!   `simple_select` (`SELECT`, and since M3a-4 `VALUES (` and `TABLE`,
+//!   read by [`Parser::read_simple_select`] with [`Parser::json_query`]
+//!   set, so `FORMAT JSON` and `RETURNING` end it as its `)` does). `WITH`
+//!   there, a clause M3c builds after it, and a `select_with_parens` first
+//!   element that a set operation or a clause follows (`json_array((select
+//!   1) union select 2)`), are M3: Unsupported, never Ok;
 //! - `JSON(v [WITH | WITHOUT UNIQUE [KEYS]])`: `JsonParseExpr`;
 //!   `JSON_SCALAR(a_expr)`: `JsonScalarExpr`; `JSON_SERIALIZE(v
 //!   [RETURNING ...])`: `JsonSerializeExpr`;
@@ -700,7 +699,13 @@ impl Parser<'_> {
                 self.next_item(json, Stage::First)
             }
             Form::Array if starts_select(token, self.tokens.get(self.pos + 1)) => match token {
-                Some(t) if is_keyword(t, PgToken::Select) => {
+                // M3a-5 built VALUES and TABLE: each is a `simple_select`
+                // as SELECT is (parser/sublink.rs reads them the same way).
+                Some(t)
+                    if is_keyword(t, PgToken::Select)
+                        || is_keyword(t, PgToken::Values)
+                        || is_keyword(t, PgToken::Table) =>
+                {
                     // A level of `json_array(SELECT json_array(SELECT ...))`
                     // costs more stack than one nesting level allows
                     // (decision D-c, the module docs), so its `(` opens a
@@ -1355,7 +1360,8 @@ impl Parser<'_> {
     /// After the form's `)`: an aggregate's `FILTER (WHERE a_expr)` (its
     /// expression next) and `OVER` (M3); else the form is read.
     fn json_after(&mut self, json: &mut Json) -> Result<Next> {
-        if json.form.is_aggregate() {
+        // A FROM function table's aggregate takes neither (parser/from.rs).
+        if json.form.is_aggregate() && self.windowless != Some(json.keyword) {
             if let Some(t) = self.peek() {
                 if !json.filtered && is_keyword(t, PgToken::Filter) {
                     self.open_filter_clause()?;
@@ -1541,6 +1547,7 @@ impl Parser<'_> {
                 next.kind,
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
             ) || (json.form.is_aggregate()
+                && self.windowless != Some(json.keyword)
                 && (is_keyword(next, PgToken::Within) || is_keyword(next, PgToken::Filter)))
             {
                 return Err(self.syntax(Some(next)));
@@ -2488,6 +2495,57 @@ mod tests {
         }
     }
 
+    /// `JSON_ARRAY(VALUES ...)` and `JSON_ARRAY(TABLE ...)` (M3a-4): the
+    /// query form over the `simple_select` M3a-5 built, as SELECT is, then
+    /// FORMAT JSON and RETURNING (the trees are corpus/sql/m3a's
+    /// json_array_query.sql, compared exactly). Each rejection is the
+    /// oracle's syntax error at the token named.
+    #[test]
+    fn values_and_table_queries_are_the_query_form() {
+        for (sql, values) in [
+            ("SELECT json_array(VALUES (1))", true),
+            ("SELECT json_array(VALUES (1), (2) RETURNING text)", true),
+            (
+                "SELECT json_array(VALUES (1) FORMAT JSON RETURNING jsonb)",
+                true,
+            ),
+            ("SELECT json_array(TABLE t)", false),
+            ("SELECT json_array(TABLE t RETURNING text)", false),
+            (
+                "SELECT json_array(TABLE ONLY t FORMAT JSON RETURNING json FORMAT JSON)",
+                false,
+            ),
+        ] {
+            let tree = parse(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+                .protobuf;
+            let text = format!("{tree:?}");
+            assert!(text.contains("JsonArrayQueryConstructor"), "{sql}: {text}");
+            assert_eq!(
+                text.contains("values_lists: [Node"),
+                values,
+                "{sql}: {text}"
+            );
+        }
+        for (sql, token) in [
+            ("SELECT json_array(VALUES (1) x)", "x"),
+            ("SELECT json_array(TABLE t x)", "x"),
+            ("SELECT json_array(VALUES (1),)", ")"),
+            ("SELECT json_array(VALUES (1) RETURNING)", ")"),
+            ("SELECT json_array(TABLE)", ")"),
+            ("SELECT json_array(TABLE t WHERE a)", "WHERE"),
+            ("SELECT json_array(VALUES (1) NULL ON NULL)", "NULL ON"),
+            ("SELECT json_array(TABLE t ABSENT ON NULL)", "ABSENT"),
+        ] {
+            let offset = sql.rfind(token).expect("token");
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "{sql} must be Syntax at {offset}: {result:?}"
+            );
+        }
+    }
+
     /// What the oracle accepts that is M3 (a window, a FROM, a set
     /// operation, a TABLE, VALUES or WITH query): Unsupported, never Ok.
     /// (M2e-12 built `IS JSON`, whose row `json_value(a IS JSON, '$')` was
@@ -2500,8 +2558,10 @@ mod tests {
             ("SELECT json_arrayagg(a) filter (where c) over ()", 41),
             ("SELECT json_array(select 1 from t WINDOW w AS ())", 34),
             ("SELECT json_array(select 1 union select 2)", 27),
-            ("SELECT json_array(table t)", 18),
-            ("SELECT json_array(values (1))", 18),
+            // M3a-4 built `json_array(table t)` and `json_array(values
+            // (1))`, which were here; a set operation after them is M3c-1.
+            ("SELECT json_array(table t union select 2)", 26),
+            ("SELECT json_array(values (1) union select 2)", 29),
             ("SELECT json_array(with x as (select 1) select 1)", 18),
             ("SELECT json_array((select 1) union select 2)", 29),
             ("SELECT json_array((select 1) order by 1)", 29),

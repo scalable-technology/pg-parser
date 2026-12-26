@@ -177,7 +177,13 @@ enum Part {
 enum Read {
     /// An `a_expr` ([`Parser::parse_expr`]) for [`SimpleSelect::part`].
     Expr,
-    /// A FROM item's `select_with_parens` ([`Parser::parse_subquery_operand`]).
+    /// A FROM item's `select_with_parens` ([`Parser::parse_subquery_operand`]),
+    /// or a FROM function table's function (parser/from.rs,
+    /// [`Parser::read_function_part`]): [`Parser::read_from_subquery`]
+    /// tells which. One arm of [`Parser::read_simple_select`]'s loop for
+    /// both, whose frame is on every subquery's recursion: a third arm
+    /// grows it (M3a-4 measured 970 to 989 bytes a level of `(SELECT
+    /// (SELECT ...))`, past what 256 levels of it may cost on 256 KiB).
     Subquery,
 }
 
@@ -435,6 +441,7 @@ impl<'a> Parser<'a> {
         if !from.is_done() {
             match self.next_from_part(from)? {
                 Some(Step::Subquery) => return Ok(Some(Read::Subquery)),
+                Some(Step::Function) => return Ok(Some(Read::Subquery)),
                 Some(Step::Expr) => {
                     s.part = Part::Sample;
                     return Ok(Some(Read::Expr));
@@ -461,10 +468,24 @@ impl<'a> Parser<'a> {
     /// every subquery's recursion, holds no second value.
     #[inline(never)]
     fn read_from_subquery(&mut self, s: &mut SimpleSelect) {
+        if s.from.as_ref().is_some_and(|from| from.wants_function()) {
+            return self.read_from_function(s);
+        }
         let select = self.parse_subquery_operand();
         match s.from.as_mut() {
             Some(from) => self.push_subselect(from, select),
             None => s.error = Some(internal(self.sql.len(), "a FROM subquery with no list")),
+        }
+    }
+
+    /// A FROM function table's next function at the cursor (parser/from.rs,
+    /// [`Parser::read_function_part`]), kept in its FROM list. A frame of
+    /// its own, as [`Parser::read_from_subquery`] is.
+    #[inline(never)]
+    fn read_from_function(&mut self, s: &mut SimpleSelect) {
+        match s.from.as_mut() {
+            Some(from) => self.read_function_part(from),
+            None => s.error = Some(internal(self.sql.len(), "a FROM function with no list")),
         }
     }
 

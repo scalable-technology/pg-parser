@@ -244,11 +244,17 @@ impl Parser<'_> {
         call: Call,
         clauses: &mut Option<Box<CallClauses>>,
     ) -> Result<Option<(Box<Node>, usize)>> {
-        let clause_next = self.peek().is_some_and(|t| {
-            is_keyword(t, PgToken::Within)
-                || is_keyword(t, PgToken::Filter)
-                || is_keyword(t, PgToken::Over)
-        });
+        // A FROM function table's call takes no clause (parser/from.rs).
+        let windowless = self.windowless == Some(call.first);
+        let clause_next = !windowless
+            && self.peek().is_some_and(|t| {
+                is_keyword(t, PgToken::Within)
+                    || is_keyword(t, PgToken::Filter)
+                    || is_keyword(t, PgToken::Over)
+            });
+        if windowless && clauses.is_some() {
+            return self.finish_windowless(call, clauses).map(Some);
+        }
         if clauses.is_none() && !clause_next {
             let mut plain = CallClauses {
                 call: Some(call),
@@ -261,6 +267,21 @@ impl Parser<'_> {
         state.stage = Stage::Clauses;
         state.after = After::Call;
         Ok(None)
+    }
+
+    /// `call`, whose arguments had an `ORDER BY` (`clauses`), as a FROM
+    /// function table's `func_application` (parser/from.rs): whole at its
+    /// `)`.
+    #[cold]
+    #[inline(never)]
+    fn finish_windowless(
+        &mut self,
+        call: Call,
+        clauses: &mut Option<Box<CallClauses>>,
+    ) -> Result<(Box<Node>, usize)> {
+        let mut state = clauses.take().unwrap_or_default();
+        state.call = Some(call);
+        self.finish_func_expr(&mut state)
     }
 
     /// Read on through a call's clauses up to the next expression (`true`:
@@ -468,12 +489,14 @@ impl Parser<'_> {
                 });
             }
         }
+        // In a FROM function table, WITHIN and FILTER are aliases.
+        let windowless = self.windowless == Some(call.first);
         if let Some(next) = self.peek() {
             if matches!(
                 next.kind,
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
-            ) || is_keyword(next, PgToken::Within)
-                || is_keyword(next, PgToken::Filter)
+            ) || (!windowless
+                && (is_keyword(next, PgToken::Within) || is_keyword(next, PgToken::Filter)))
             {
                 return Err(self.syntax(Some(next)));
             }

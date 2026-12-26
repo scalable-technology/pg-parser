@@ -68,7 +68,7 @@ op:total unsupported=15
 # Family operand: each of the 2018 operand kinds in each {} slot of the form =
 # slots x 2018 cases per line.
 operand:json-object unsupported=112
-operand:json-array unsupported=108
+operand:json-array unsupported=101
 operand:json-scalar unsupported=112
 operand:json-parse unsupported=112
 operand:json-serialize unsupported=112
@@ -80,7 +80,7 @@ operand:json-object-value unsupported=224
 operand:json-object-clauses unsupported=112
 operand:json-object-legacy unsupported=224
 operand:json-object-empty unsupported=112
-operand:json-array-clauses unsupported=220
+operand:json-array-clauses unsupported=213
 operand:json-array-query unsupported=75
 operand:json-array-query-clauses unsupported=75
 operand:json-array-empty unsupported=0
@@ -91,7 +91,7 @@ operand:json-parse-unique unsupported=112
 operand:json-serialize-returning unsupported=112
 operand:json-value-behaviors unsupported=448
 operand:is-json unsupported=84
-operand:total unsupported=4712
+operand:total unsupported=4698
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
