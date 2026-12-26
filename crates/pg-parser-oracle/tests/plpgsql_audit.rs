@@ -1,0 +1,195 @@
+//! Regressions from the independent audit of the M5 parser.
+
+use pg_parser_oracle::diff_plpgsql;
+
+fn routine(body: &str) -> String {
+    format!("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ {body} $$;")
+}
+
+fn rejects(cases: &[(&str, &str)]) {
+    let mut failures = Vec::new();
+    for (name, sql) in cases {
+        assert!(
+            pg_query::parse(sql).is_ok(),
+            "invalid SQL envelope for {name}"
+        );
+        assert!(
+            matches!(pg_query::parse_plpgsql(sql), Err(pg_query::Error::Parse(_))),
+            "oracle must reject the body for {name}"
+        );
+        if let Err(error) = diff_plpgsql(sql) {
+            failures.push(format!("{name}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn rejects_bodies(cases: &[(&str, &str)]) {
+    let routines: Vec<_> = cases
+        .iter()
+        .map(|(name, body)| (*name, routine(body)))
+        .collect();
+    let sql: Vec<_> = routines
+        .iter()
+        .map(|(name, sql)| (*name, sql.as_str()))
+        .collect();
+    rejects(&sql);
+}
+
+fn accepts(sql: &str) {
+    assert!(
+        pg_query::parse_plpgsql(sql).is_ok(),
+        "oracle rejected {sql}"
+    );
+    diff_plpgsql(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+#[test]
+fn empty_statements_are_syntax_errors() {
+    rejects_bodies(&[
+        ("double semicolon", "BEGIN NULL;; END"),
+        ("empty IF statement", "BEGIN IF true THEN ; END IF; END"),
+        ("empty LOOP statement", "BEGIN LOOP ; END LOOP; END"),
+        (
+            "empty ELSE statement",
+            "BEGIN IF true THEN NULL; ELSE ; END IF; END",
+        ),
+        (
+            "empty handler statement",
+            "BEGIN NULL; EXCEPTION WHEN OTHERS THEN ; END",
+        ),
+    ]);
+    accepts(&routine(
+        "BEGIN IF true THEN ELSE END IF; LOOP END LOOP; END",
+    ));
+}
+
+#[test]
+fn constants_cannot_be_query_for_destinations() {
+    rejects_bodies(&[
+        ("static query", "DECLARE c CONSTANT int := 1; BEGIN FOR c IN SELECT 1 LOOP NULL; END LOOP; END"),
+        ("dynamic query", "DECLARE c CONSTANT int := 1; BEGIN FOR c IN EXECUTE 'SELECT 1' LOOP NULL; END LOOP; END"),
+        ("scalar list", "DECLARE c CONSTANT int := 1; d int; BEGIN FOR c, d IN SELECT 1, 2 LOOP NULL; END LOOP; END"),
+    ]);
+    accepts(&routine(
+        "DECLARE c CONSTANT int := 1; BEGIN FOR c IN 1..2 LOOP NULL; END LOOP; END",
+    ));
+}
+
+#[test]
+fn statement_fallback_rejects_invalid_starts_and_plpgsql_tokens() {
+    rejects_bodies(&[
+        ("bare identifier", "BEGIN foobar; END"),
+        (
+            "arbitrary words",
+            "BEGIN COMPLETELY BOGUS GIBBERISH 123; END",
+        ),
+        (
+            "repeated exception section",
+            "BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; EXCEPTION WHEN OTHERS THEN NULL; END",
+        ),
+        ("directive in body", "BEGIN #option dump\nRETURN; END"),
+    ]);
+    rejects(&[(
+        "parenthesized assignment target",
+        "CREATE FUNCTION f(a int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN (a) := 1; END $$;",
+    )]);
+    rejects_bodies(&[
+        ("parenthesized select", "BEGIN ((SELECT 1)); END"),
+        ("parenthesized values", "BEGIN (VALUES (2)); END"),
+        ("parenthesized table", "BEGIN (TABLE t); END"),
+        (
+            "parenthesized with",
+            "BEGIN (WITH t AS (SELECT 1) SELECT * FROM t); END",
+        ),
+        ("bare table stmt", "BEGIN TABLE t; END"),
+    ]);
+    accepts(&routine(
+        "BEGIN SELECT 1; VALUES (2); WITH t AS (SELECT 1) SELECT * FROM t; END",
+    ));
+    // Query contexts (FOR, RETURN QUERY, OPEN, DECLARE CURSOR) permit
+    // parenthesized queries and TABLE, unlike standalone stmt_execsql.
+    accepts(&routine(
+        "DECLARE r record; BEGIN FOR r IN (SELECT 1 FROM t) LOOP NULL; END LOOP; END",
+    ));
+    accepts(&routine(
+        "DECLARE r record; BEGIN FOR r IN TABLE t LOOP NULL; END LOOP; END",
+    ));
+    accepts(
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY (SELECT 1 FROM t); END $$;",
+    );
+    accepts(
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY TABLE t; END $$;",
+    );
+    accepts(&routine(
+        "DECLARE c refcursor; BEGIN OPEN c FOR (SELECT 1 FROM t); END",
+    ));
+    accepts(&routine(
+        "DECLARE c refcursor; BEGIN OPEN c FOR TABLE t; END",
+    ));
+    accepts(&routine(
+        "DECLARE c CURSOR FOR (SELECT 1 FROM t); BEGIN NULL; END",
+    ));
+    accepts(&routine("DECLARE c CURSOR FOR TABLE t; BEGIN NULL; END"));
+}
+
+#[test]
+fn unsupported_queries_still_reject_incomplete_clauses_and_operands() {
+    rejects_bodies(&[
+        ("ORDER BY", "BEGIN PERFORM 1 FROM t ORDER BY; END"),
+        ("GROUP BY", "BEGIN PERFORM 1 FROM t GROUP BY; END"),
+        ("LIMIT", "BEGIN PERFORM 1 FROM t LIMIT; END"),
+        ("OFFSET", "BEGIN PERFORM 1 FROM t OFFSET; END"),
+        ("JOIN", "BEGIN PERFORM 1 FROM t JOIN; END"),
+        ("USING", "BEGIN PERFORM 1 FROM t JOIN u USING; END"),
+        ("ON", "BEGIN PERFORM 1 FROM t JOIN u ON; END"),
+        ("HAVING", "BEGIN PERFORM 1 FROM t HAVING; END"),
+        (
+            "comparison with wildcard",
+            "BEGIN PERFORM 1 FROM t WHERE c = *; END",
+        ),
+        (
+            "comparison with AND",
+            "BEGIN PERFORM 1 FROM t WHERE c = AND d; END",
+        ),
+    ]);
+    accepts(&routine("BEGIN PERFORM count(*) FROM t GROUP BY t.c HAVING count(*) > 0 ORDER BY t.c LIMIT 1 OFFSET 0; END"));
+    accepts(&routine(
+        "BEGIN PERFORM t.* FROM t; PERFORM 1 FROM t ORDER BY t.c USING OPERATOR(pg_catalog.<); END",
+    ));
+    accepts(&routine(
+        "BEGIN PERFORM t.limit AS using FROM t; PERFORM c FROM t WHERE c = by; END",
+    ));
+}
+
+#[test]
+fn raise_and_sqlstate_require_sconst() {
+    rejects_bodies(&[
+        ("Unicode RAISE format", "BEGIN RAISE NOTICE U&'hello'; END"),
+        (
+            "Unicode RAISE SQLSTATE",
+            "BEGIN RAISE SQLSTATE U&'22012'; END",
+        ),
+        (
+            "Unicode exception SQLSTATE",
+            "BEGIN NULL; EXCEPTION WHEN SQLSTATE U&'22012' THEN NULL; END",
+        ),
+    ]);
+    accepts(&routine("BEGIN RAISE NOTICE E'hello'; RAISE NOTICE $q$hello$q$; RAISE SQLSTATE '22012'; EXCEPTION WHEN SQLSTATE '22012' THEN NULL; END"));
+    accepts(&routine(
+        "BEGIN RAISE NOTICE USING MESSAGE = U&'hello'; END",
+    ));
+}
+
+#[test]
+fn routine_time_zone_accepts_interval() {
+    for value in [
+        "INTERVAL '+02:00'",
+        "INTERVAL '02:30' HOUR TO MINUTE",
+        "INTERVAL (2) '+02:00'",
+    ] {
+        accepts(&format!(
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN NULL; END $$ SET TIME ZONE {value};"
+        ));
+    }
+}

@@ -596,19 +596,34 @@ fn json_value_text(value: Option<&serde_json::Value>) -> String {
     text
 }
 
-/// Compare PL/pgSQL parsing between `pg_parser::parse_plpgsql` and `pg_query::parse_plpgsql`.
+/// Compare the exact PL/pgSQL JSON tree and the PostgreSQL syntax verdict.
 pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
     let oracle = pg_query::parse_plpgsql(sql);
-    let pure = pg_parser::parse_plpgsql(sql);
+    let pure = pg_parser::parse_plpgsql_json(sql);
     match (oracle, pure) {
-        (Err(_), Err(_)) => Ok(()),
-        (Ok(_), Ok(_)) => Ok(()),
-        (Ok(_), Err(pe)) => Err(format!(
-            "oracle accepted PL/pgSQL, pg_parser rejected: {pe}"
+        (Ok(oracle), Ok(pure)) => {
+            let pure = serde_json::from_str::<serde_json::Value>(&pure)
+                .map_err(|error| format!("could not decode pg_parser PL/pgSQL JSON: {error}"))?;
+            match json_diff(&pure, &oracle) {
+                None => Ok(()),
+                Some(diff) => Err(format!("PL/pgSQL JSON differs {diff}")),
+            }
+        }
+        (Ok(_), Err(error)) => Err(format!(
+            "oracle accepted PL/pgSQL, pg_parser rejected: {error}"
         )),
-        (Err(oe), Ok(_)) => Err(format!(
-            "FAIL-OPEN: oracle rejected PL/pgSQL ({oe}), pg_parser accepted"
-        )),
+        (Err(error @ (pg_query::Error::Parse(_) | pg_query::Error::Conversion(_))), pure) => {
+            match pure {
+                Ok(_) => Err(format!(
+                    "FAIL-OPEN: oracle rejected PL/pgSQL ({error}), pg_parser accepted"
+                )),
+                Err(pure @ pg_parser::Error::Unsupported { .. }) => Err(format!(
+                    "oracle rejected PL/pgSQL ({error}), pg_parser did not validate it: {pure}"
+                )),
+                Err(_) => Ok(()),
+            }
+        }
+        (Err(error), _) => Err(format!("PL/pgSQL oracle failed: {error}")),
     }
 }
 
