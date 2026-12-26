@@ -25,10 +25,11 @@ fn corpus(rel: &str) -> PathBuf {
 }
 
 /// The valid corpus files of this slice.
-const FILES: [&str; 3] = [
+const FILES: [&str; 4] = [
     "sql/m4a/routine_function.sql",
     "sql/m4a/routine_trigger.sql",
     "sql/m4a/routine_alter_drop.sql",
+    "sql/m4a/routine_event.sql",
 ];
 
 fn read(rel: &str) -> String {
@@ -116,16 +117,14 @@ fn unbuilt_routine_forms_are_unsupported() {
         "CREATE AGGREGATE a(int) (sfunc = f, stype = int)",
         "CREATE OPERATOR + (procedure = f)",
         "CREATE CAST (int AS text) WITH INOUT",
-        "CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION f()",
         "CREATE LANGUAGE l",
         "CREATE TRUSTED LANGUAGE l",
         "CREATE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION f(internal))",
         "CREATE RULE r AS ON INSERT TO t DO NOTHING",
         "ALTER AGGREGATE a(int) RENAME TO b",
-        "ALTER EVENT TRIGGER e DISABLE",
         "DROP AGGREGATE a(int)",
         "DROP CAST (int AS text)",
-        "DROP EVENT TRIGGER e",
+        "DROP TRANSFORM FOR int LANGUAGE l",
     ] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
@@ -167,7 +166,7 @@ fn deep_routine_expressions_are_equal_or_depth() {
 
 /// Keyword groups whose members stand at the same option positions: each
 /// member is replaced by every other one (and by a bogus word).
-const SUBSTITUTIONS: [&[&str]; 18] = [
+const SUBSTITUTIONS: [&[&str]; 19] = [
     &["DEFINER", "INVOKER", "BOGUS"],
     &[
         "IMMUTABLE",
@@ -195,6 +194,17 @@ const SUBSTITUTIONS: [&[&str]; 18] = [
         "TRIGGER",
         "RULE",
         "AGGREGATE",
+        "EVENT TRIGGER",
+        "LANGUAGE",
+        "PROCEDURAL LANGUAGE",
+    ],
+    &[
+        "ENABLE",
+        "DISABLE",
+        "ENABLE REPLICA",
+        "ENABLE ALWAYS",
+        "REPLICA",
+        "ALWAYS",
     ],
     &["CASCADE", "RESTRICT", "BOGUS"],
     &[
@@ -310,7 +320,7 @@ fn mutants(toks: &[String]) -> Vec<String> {
 #[test]
 fn routine_mutation_sweep_has_no_mismatch_or_fail_open() {
     let statements = corpus_statements();
-    assert!(statements.len() >= 90, "{} statements", statements.len());
+    assert!(statements.len() >= 110, "{} statements", statements.len());
     let mut cases: Vec<String> = statements
         .iter()
         .flat_map(|s| mutants(&token_texts(s)))

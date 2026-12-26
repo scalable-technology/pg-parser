@@ -16,19 +16,24 @@
 //!   `[NO] DEPENDS ON EXTENSION` (gram.y 9880);
 //! - `ALTER TRIGGER name ON qualified_name RENAME TO` (gram.y 9741) and
 //!   `[NO] DEPENDS ON EXTENSION` (gram.y 9911), and `ALTER RULE ... RENAME
-//!   TO` (gram.y 9730).
+//!   TO` (gram.y 9730);
+//! - event triggers: `CREATE`, `ALTER` and `DROP EVENT TRIGGER`, and the
+//!   `ALTER` and `DROP` forms of `[PROCEDURAL] LANGUAGE`
+//!   (parser/ddl/routine_event.rs).
 //!
 //! Not built (Unsupported at the statement's first token): aggregates,
-//! operators (and their classes and families), casts, transforms, event
-//! triggers, languages, `CREATE RULE`, and their `ALTER` and `DROP`
-//! forms; a `BEGIN ATOMIC` body (Unsupported at `BEGIN`: it holds
-//! statements, Wave 2).
+//! operators (and their classes and families), casts, transforms,
+//! `CREATE LANGUAGE`, `CREATE RULE`, and the `ALTER` and `DROP` forms of
+//! those not listed above; a `BEGIN ATOMIC` body (Unsupported at `BEGIN`:
+//! it holds statements, Wave 2).
 //!
 //! No routine object takes `OptTemp`: `CREATE TEMP FUNCTION`, `CREATE
 //! UNLOGGED PROCEDURE`, `CREATE TEMP TRIGGER`, `CREATE TEMP AGGREGATE`,
 //! ... are the oracle's syntax errors at the object keyword, and so are
 //! `CREATE OR REPLACE OPERATOR`, `CAST` and `EVENT TRIGGER`.
 
+#[path = "routine_event.rs"]
+mod event;
 #[path = "routine_function.rs"]
 mod function;
 #[path = "routine_trigger.rs"]
@@ -125,6 +130,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Operator | PgToken::Cast | PgToken::Event) if head.or_replace => {
                 Err(self.syntax(Some(object)))
             }
+            Some(PgToken::Event) => self.parse_create_event_trigger(),
             _ => Err(self.unsupported(first, "routine statement")),
         }
     }
@@ -182,11 +188,36 @@ impl<'a> Parser<'a> {
             Some(PgToken::Routine) => ObjectType::ObjectRoutine,
             Some(PgToken::Trigger) => return self.parse_drop_on_name(ObjectType::ObjectTrigger),
             Some(PgToken::Rule) => return self.parse_drop_on_name(ObjectType::ObjectRule),
+            Some(PgToken::Event | PgToken::Language | PgToken::Procedural) => {
+                return self.parse_drop_name_list()
+            }
             _ => return Err(self.unsupported(first, "routine statement")),
         };
         self.pos += 2;
         let missing_ok = self.parse_opt_if_exists();
         let objects = self.parse_function_with_argtypes_list()?;
+        let behavior = self.parse_opt_drop_behavior();
+        self.finish_stmt()?;
+        Ok(drop_stmt(remove_type, objects, behavior, missing_ok))
+    }
+
+    /// `DROP drop_type_name [IF EXISTS] name_list opt_drop_behavior`
+    /// (gram.y 6837) for `drop_type_name`'s `EVENT TRIGGER` and
+    /// `opt_procedural LANGUAGE` (gram.y 6980), the cursor at `DROP`: the
+    /// names as `String` nodes. The oracle: `DROP EVENT TRIGGER IF EXISTS
+    /// a, b CASCADE`, `DROP PROCEDURAL LANGUAGE l`; `DROP EVENT x` at `x`.
+    fn parse_drop_name_list(&mut self) -> Result<Node> {
+        self.bump();
+        let remove_type = if self.eat_keyword(PgToken::Event) {
+            self.expect_kw(PgToken::Trigger)?;
+            ObjectType::ObjectEventTrigger
+        } else {
+            self.eat_keyword(PgToken::Procedural);
+            self.expect_kw(PgToken::Language)?;
+            ObjectType::ObjectLanguage
+        };
+        let missing_ok = self.parse_opt_if_exists();
+        let objects = self.parse_name_list()?;
         let behavior = self.parse_opt_drop_behavior();
         self.finish_stmt()?;
         Ok(drop_stmt(remove_type, objects, behavior, missing_ok))
@@ -236,6 +267,8 @@ impl<'a> Parser<'a> {
             Some(PgToken::Routine) => ObjectType::ObjectRoutine,
             Some(PgToken::Trigger) => return self.parse_alter_on_name(ObjectType::ObjectTrigger),
             Some(PgToken::Rule) => return self.parse_alter_on_name(ObjectType::ObjectRule),
+            Some(PgToken::Event) => return self.parse_alter_event_trigger(),
+            Some(PgToken::Language | PgToken::Procedural) => return self.parse_alter_language(),
             _ => return Err(self.unsupported(first, "routine statement")),
         };
         self.pos += 2;
