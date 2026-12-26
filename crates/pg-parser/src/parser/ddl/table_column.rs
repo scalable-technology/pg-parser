@@ -10,14 +10,15 @@
 //! its own nesting.
 
 use super::super::super::expr::ends_expression;
-use super::super::super::names::is_col_id;
+use super::super::super::names::{is_col_id, is_col_label};
 use super::super::super::{continues_expression, is_keyword, offset_i32, Parser};
-use super::super::common::{def_elem_node, keyword_id, make_def_elem};
+use super::super::common::{def_elem_node, keyword_id, make_def_elem, make_def_elem_extended};
 use super::{node_of, string_def};
 use crate::error::{Error, Result, Span};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, CollateClause, ColumnDef, ConstrType, Constraint, Node, TableLikeClause, Token as PgToken,
+    node, CollateClause, ColumnDef, ConstrType, Constraint, DefElemAction, Node, TableLikeClause,
+    Token as PgToken,
 };
 
 /// `CAS_*` bits of `ConstraintAttributeSpec` (gram.y 6098).
@@ -992,5 +993,49 @@ impl Parser<'_> {
         let name = self.parse_col_label()?;
         let (value, _) = self.parse_sconst()?;
         Ok(make_def_elem(name, Some(string_def(value)), location))
+    }
+
+    /// `alter_generic_options: OPTIONS '(' alter_generic_option_list ')'`
+    /// (gram.y 5409) after `OPTIONS`: each element a `generic_option_elem`
+    /// (`DEFELEM_UNSPEC`), `SET` or `ADD_P` and one (`DEFELEM_SET`,
+    /// `DEFELEM_ADD`, at the name), or `DROP generic_option_name`
+    /// (`DEFELEM_DROP`, no value, at the name). `SET`, `ADD` and `DROP`
+    /// are `ColLabel`s too: before a string each is the option's name
+    /// (the oracle: `OPTIONS (set 'x', drop 'z')`).
+    pub(in crate::parser) fn table_alter_generic_options(&mut self) -> Result<Vec<Node>> {
+        self.expect_token(TokenKind::LParen)?;
+        let mut list = Vec::new();
+        loop {
+            let action = match keyword_id(self.peek()) {
+                _ if self.peek_nth(1).is_some_and(|t| !is_col_label(&t.kind)) => {
+                    DefElemAction::DefelemUnspec
+                }
+                Some(PgToken::Set) => DefElemAction::DefelemSet,
+                Some(PgToken::AddP) => DefElemAction::DefelemAdd,
+                Some(PgToken::Drop) => DefElemAction::DefelemDrop,
+                _ => DefElemAction::DefelemUnspec,
+            };
+            if action != DefElemAction::DefelemUnspec {
+                self.bump();
+            }
+            let elem = if action == DefElemAction::DefelemDrop {
+                let location = self.table_cursor_location()?;
+                let name = self.parse_col_label()?;
+                make_def_elem_extended(String::new(), name, None, action, location)
+            } else {
+                let mut elem = self.table_generic_option_elem()?;
+                elem.defaction = action.into();
+                elem
+            };
+            list.push(def_elem_node(elem));
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    return Ok(list);
+                }
+                t => return Err(self.syntax(t)),
+            }
+        }
     }
 }

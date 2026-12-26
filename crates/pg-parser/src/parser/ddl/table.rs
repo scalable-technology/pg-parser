@@ -6,7 +6,9 @@
 //! Files: this one holds the entry the router calls, `CreateStmt`,
 //! `CreateForeignTableStmt` and the partition clauses (`PartitionSpec`,
 //! `PartitionBoundSpec`); `table_column.rs` holds `columnDef`,
-//! `ColQualList`, `TableConstraint` and their clauses.
+//! `ColQualList`, `TableConstraint` and their clauses; `table_alter.rs`
+//! holds `AlterTableStmt` and the statements that start like it
+//! (`RenameStmt`, `AlterObjectSchemaStmt`, `AlterObjectDependsStmt`).
 //!
 //! **Built** (each tree checked with `pg-parser-oracle dump-ast`):
 //! - `CreateStmt` (gram.y 3568): all six forms (plain, `OF type`,
@@ -16,16 +18,21 @@
 //! - `CreateForeignTableStmt` (gram.y 5555): all four forms;
 //! - every `TableElement`, `TypedTableElement`, `ColConstraint` and
 //!   `TableConstraint` but `EXCLUDE`;
-//! - not yet: the `ALTER` statements, Unsupported at `ALTER`.
+//! - `AlterTableStmt` (gram.y 2081) with every `alter_table_cmd`,
+//!   `partition_cmd` and `index_partition_cmd`, and the `RenameStmt`,
+//!   `AlterObjectSchemaStmt` and `AlterObjectDependsStmt` forms of the
+//!   same objects.
 //!
 //! **Unsupported** (fail closed): `CREATE TABLE ... AS` and `... EXECUTE`
 //! (Wave 2: any `CREATE TABLE` whose name is followed by neither `(`, `OF`
 //! nor `PARTITION`, or by a `(` list of bare column names); `EXCLUDE`
 //! constraints; a `PARTITION BY` element that is a function call
-//! (`func_expr_windowless`); and, until
+//! (`func_expr_windowless`); `ALTER ... ALL IN TABLESPACE`; and, until
 //! parser/ddl/seqopt.rs is built, every sequence option (`GENERATED ...
-//! AS IDENTITY (...)`).
+//! AS IDENTITY (...)`, `ALTER COLUMN ... SET <seq option>`).
 
+#[path = "table_alter.rs"]
+mod table_alter;
 #[path = "table_column.rs"]
 mod table_column;
 #[cfg(test)]
@@ -34,12 +41,12 @@ mod table_tests;
 
 use super::super::names::{is_col_id, is_non_reserved_word};
 use super::super::{is_keyword, offset_i32, Parser};
-use super::common::{keyword_id, range_var_node, string_node};
+use super::common::{keyword_id, list_node, range_var_node, string_node};
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, CreateForeignTableStmt, CreateStmt, Node, OnCommitAction, PartitionBoundSpec,
-    PartitionElem, PartitionSpec, PartitionStrategy, Token as PgToken, TypeName,
+    node, CreateForeignTableStmt, CreateStmt, Integer, Node, OnCommitAction, PartitionBoundSpec,
+    PartitionElem, PartitionSpec, PartitionStrategy, RangeVar, Token as PgToken, TypeName,
 };
 
 /// A `Node` of `inner`.
@@ -56,6 +63,7 @@ impl Parser<'_> {
         };
         match keyword_id(Some(token)) {
             Some(PgToken::Create) => self.table_create_table(),
+            Some(PgToken::Alter) => self.table_alter_table_family(),
             _ => Err(self.unsupported(token, "table statement")),
         }
     }
@@ -497,7 +505,22 @@ pub(in crate::parser) fn type_name_from_names(names: Vec<Node>, location: i32) -
     }
 }
 
+/// A `RangeVar` as a `Node` (a `def` of `INHERIT parent`).
+pub(in crate::parser) fn range_var_def(range_var: RangeVar) -> Node {
+    range_var_node(range_var)
+}
+
+/// A `List` of `items` as a `Node` (an `AlterTableCmd`'s `def` list).
+pub(in crate::parser) fn list_def(items: Vec<Node>) -> Node {
+    list_node(items)
+}
+
 /// A `String` as a `Node`.
 pub(in crate::parser) fn string_def(sval: String) -> Node {
     string_node(sval)
+}
+
+/// An `Integer` as a `Node`.
+pub(in crate::parser) fn integer_node(ival: i32) -> Node {
+    node_of(node::Node::Integer(Integer { ival }))
 }

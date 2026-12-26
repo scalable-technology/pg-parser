@@ -178,12 +178,10 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "CREATE TYPE t AS ENUM ('a')",
         "DROP TABLE a",
         "DROP VIEW v",
-        "ALTER VIEW v RENAME TO w",
         "CREATE FOREIGN DATA WRAPPER w",
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
         "REFRESH MATERIALIZED VIEW v",
         // table
-        "ALTER TABLE t ADD COLUMN a int",
         // routine
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS ''",

@@ -35,15 +35,19 @@ fn nested(prefix: &str, depth: usize, inner: &str, suffix: &str) -> String {
 /// commands) are loops, so only the expression parser recurses.
 #[test]
 fn deep_expressions_in_table_statements_are_bounded_on_a_small_stack() {
-    let slots: [(&str, &str); 7] = [
+    let slots: [(&str, &str); 11] = [
         ("CREATE TABLE t (a int CHECK (", "))"),
         ("CREATE TABLE t (a int DEFAULT ", ")"),
         ("CREATE TABLE t (a int GENERATED ALWAYS AS (", ") STORED)"),
         ("CREATE TABLE t (CHECK (", ") NOT VALID)"),
         ("CREATE TABLE p PARTITION OF q FOR VALUES IN (", ")"),
         ("CREATE TABLE t (a int) PARTITION BY RANGE ((", "))"),
-        // The DEFAULT that ends at COLLATE is read twice (table_column.rs,
-        // `table_default_b_expr`): bounded too.
+        ("ALTER TABLE t ALTER a SET DEFAULT ", ""),
+        ("ALTER TABLE t ALTER a TYPE int USING ", ""),
+        ("ALTER TABLE t ADD CHECK (", ")"),
+        // The DEFAULT that ends at the end of input or at COLLATE is read
+        // twice (table_column.rs, `table_default_b_expr`): both bounded.
+        ("ALTER TABLE t ADD a int DEFAULT ", ""),
         ("CREATE TABLE t (a text DEFAULT ", " COLLATE \"C\")"),
     ];
     for (prefix, suffix) in slots {
@@ -77,6 +81,15 @@ fn wide_table_statements_are_not_a_recursion_limit() {
         create.push_str(&format!("c{i} int NOT NULL DEFAULT {i} CHECK (c{i} > 0)"));
     }
     create.push(')');
-    let result = on_small_stack(move || parse(&create).map(|r| r.protobuf.stmts.len()));
-    assert_eq!(result, Ok(1));
+    let mut alter = String::from("ALTER TABLE t ");
+    for i in 0..2_000 {
+        if i > 0 {
+            alter.push_str(", ");
+        }
+        alter.push_str(&format!("ADD COLUMN c{i} int, ENABLE ROW LEVEL SECURITY"));
+    }
+    for sql in [create, alter] {
+        let result = on_small_stack(move || parse(&sql).map(|r| r.protobuf.stmts.len()));
+        assert_eq!(result, Ok(1));
+    }
 }
