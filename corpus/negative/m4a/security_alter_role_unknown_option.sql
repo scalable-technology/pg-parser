@@ -1,0 +1,1 @@
+ALTER ROLE a WITH LOGIN bar

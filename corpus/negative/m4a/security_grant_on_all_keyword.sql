@@ -1,0 +1,1 @@
+GRANT SELECT ON all TO a

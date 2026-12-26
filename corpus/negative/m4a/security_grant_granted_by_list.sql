@@ -1,0 +1,1 @@
+GRANT SELECT ON t TO a GRANTED BY b, c

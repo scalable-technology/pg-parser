@@ -1,0 +1,1 @@
+ALTER DATABASE select SET x TO 1

@@ -1,0 +1,1 @@
+REVOKE select OPTION FOR a FROM b

@@ -1,0 +1,1 @@
+GRANT a TO b GRANTED BY c WITH admin OPTION

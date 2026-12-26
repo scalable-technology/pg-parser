@@ -1,0 +1,1 @@
+DROP OWNED BY a TO b

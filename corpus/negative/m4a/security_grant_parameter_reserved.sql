@@ -1,0 +1,1 @@
+GRANT SET ON PARAMETER a.select TO x
