@@ -17,7 +17,7 @@ use super::super::indirection::is_star;
 use super::super::names::{is_col_id, is_col_label, is_non_reserved_word, is_type_function_name};
 use super::super::operators::binary_operator;
 use super::super::{continues_expression, internal, is_keyword, offset_i32, sconst_value, Parser};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Span};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, DefElem, DefElemAction, DropBehavior, Float, Integer, List, Node, RangeVar, RoleSpec,
@@ -152,6 +152,31 @@ pub(in crate::parser) fn starts_func_type(token: &Token) -> bool {
                 | PgToken::Timestamp
                 | PgToken::Interval
                 | PgToken::Json
+        )
+    )
+}
+
+/// Whether `token` starts a `ColConstraint` (gram.y 3859): `CONSTRAINT`,
+/// a `ColConstraintElem` (`NOT`, `NULL`, `UNIQUE`, `PRIMARY`, `CHECK`,
+/// `DEFAULT`, `GENERATED`, `REFERENCES`), a `ConstraintAttr`
+/// (`DEFERRABLE`, `INITIALLY`; `NOT` above) or `COLLATE`. A table's
+/// `ColQualList` and a domain's share the rule.
+pub(in crate::parser) fn starts_col_constraint(token: &Token) -> bool {
+    matches!(
+        keyword_id(Some(token)),
+        Some(
+            PgToken::Constraint
+                | PgToken::Not
+                | PgToken::NullP
+                | PgToken::Unique
+                | PgToken::Primary
+                | PgToken::Check
+                | PgToken::Default
+                | PgToken::Generated
+                | PgToken::References
+                | PgToken::Deferrable
+                | PgToken::Initially
+                | PgToken::Collate
         )
     )
 }
@@ -974,6 +999,139 @@ impl<'a> Parser<'a> {
                 Ok(*expr)
             }
             t => Err(self.expr_follow_error(t)),
+        }
+    }
+
+    /// The `b_expr` of a `DEFAULT b_expr` (gram.y 3956, `ColConstraintElem`:
+    /// a table's column and a domain) at the cursor, past `DEFAULT`.
+    ///
+    /// [`Parser::parse_b_expr`] was built for POSITION's operands, where a
+    /// `b_expr` is always followed by `IN` or `)`: it rejects the end of
+    /// input and `COLLATE` right after the `b_expr` (both a syntax error
+    /// there). After a `DEFAULT` both legitimately end it (`ALTER TABLE t
+    /// ADD a int DEFAULT 1` at the end of a unit, `DEFAULT 'x' COLLATE
+    /// "C"`, where `COLLATE` is the next `ColQual`). So when it fails with
+    /// a syntax error at the end of input or at a `COLLATE` token, the
+    /// `b_expr` is read again from the same start over a copy of just its
+    /// tokens with a `,` (which ends a `b_expr` cleanly) in place of what
+    /// ended it: valid only if that whole copy is one `b_expr`. Each token
+    /// is copied at most once per `DEFAULT`, so the work stays linear, and
+    /// the second read starts at the first one's depth, so it is bounded
+    /// the same. (A workaround: the shared `parse_b_expr` needs a mode for
+    /// this, reported for parser/operators.rs.) What may follow is
+    /// [`Parser::default_b_expr_follow`]'s.
+    pub(in crate::parser) fn parse_default_b_expr(&mut self) -> Result<Box<Node>> {
+        let (start, depth) = (self.pos, self.depth);
+        let first = self.parse_b_expr();
+        let Err(Error::Syntax { offset, .. }) = &first else {
+            return first;
+        };
+        let offset = *offset;
+        let end = if offset == self.sql.len() {
+            self.tokens.len()
+        } else {
+            match self.tokens.binary_search_by_key(&offset, |t| t.span.start) {
+                Ok(i)
+                    if self
+                        .tokens
+                        .get(i)
+                        .is_some_and(|t| is_keyword(t, PgToken::Collate)) =>
+                {
+                    i
+                }
+                _ => return first,
+            }
+        };
+        if end <= start {
+            return first;
+        }
+        let Some(body) = self.tokens.get(start..end) else {
+            return first;
+        };
+        let mut tokens = body.to_vec();
+        tokens.push(Token {
+            kind: TokenKind::Comma,
+            span: self
+                .tokens
+                .get(end)
+                .map_or(Span::new(offset, offset), |t| t.span),
+        });
+        // The decoded `U&` values of just these tokens (the list is in
+        // token order), re-indexed from the copy's start: a binary search,
+        // never a scan of every `U&` token in the input.
+        let from = self.unicode.partition_point(|(i, _)| *i < start);
+        let to = self.unicode.partition_point(|(i, _)| *i < end);
+        let unicode: Vec<(usize, String)> = self
+            .unicode
+            .get(from..to)
+            .unwrap_or_default()
+            .iter()
+            .map(|(i, value)| (i - start, value.clone()))
+            .collect();
+        let mut sub = Parser {
+            sql: self.sql,
+            tokens: &tokens,
+            unicode: &unicode,
+            pos: 0,
+            depth,
+            max_depth: self.max_depth,
+            height: 0,
+            subquery: None,
+            c_expr_at: None,
+            json_query: None,
+            last_operand: (usize::MAX, usize::MAX),
+            last_cast: usize::MAX,
+        };
+        let expr = match sub.parse_b_expr() {
+            Ok(expr) => expr,
+            Err(Error::Syntax { offset: o, .. }) if o == offset => return first,
+            Err(e) => return Err(e),
+        };
+        if sub.pos + 1 != tokens.len() {
+            return Err(match self.tokens.get(start + sub.pos) {
+                Some(at) => self.unsupported(at, "column DEFAULT"),
+                None => self.syntax(None),
+            });
+        }
+        // The failed first read left its levels open (an error ends a
+        // parse); this one closed them all.
+        self.pos = end;
+        self.depth = depth;
+        self.height = sub.height;
+        Ok(expr)
+    }
+
+    /// The token after a `DEFAULT b_expr` ([`Parser::parse_default_b_expr`]):
+    /// `Ok` at the end of the statement and at a token that starts a
+    /// `ColConstraint` ([`starts_col_constraint`]), and, when `in_list` (a
+    /// column of a table element list or of an `alter_table_cmd`), at `,`
+    /// and `)` (the callers check which). Else a syntax error where the
+    /// oracle rejects after any `b_expr`: what [`ends_expression`] names,
+    /// an `a_expr`-only keyword such as `AND`, `IS` or `AT`, `NOT_LA`
+    /// (which only starts `NOT LIKE`, `NOT IN` and their kin: `b_expr` has
+    /// neither boolean operators nor `IS [NOT] NULL` nor `AT TIME ZONE`),
+    /// and `,` and `)` when not `in_list` (a domain: the oracle, `CREATE
+    /// DOMAIN d int DEFAULT 1, 2`). Unsupported for any other token: it
+    /// may go on with an expression not built yet.
+    pub(in crate::parser) fn default_b_expr_follow(&self, in_list: bool) -> Result<()> {
+        match self.peek() {
+            None => Ok(()),
+            Some(t) if t.kind == TokenKind::Semicolon || starts_col_constraint(t) => Ok(()),
+            Some(t) if matches!(t.kind, TokenKind::Comma | TokenKind::RParen) => {
+                if in_list {
+                    Ok(())
+                } else {
+                    Err(self.syntax(Some(t)))
+                }
+            }
+            Some(t)
+                if ends_expression(t)
+                    || continues_expression(t)
+                    || is_keyword(t, PgToken::NotLa) =>
+            {
+                Err(self.syntax(Some(t)))
+            }
+            Some(t) => Err(self.unsupported(t, "token after a column DEFAULT")),
         }
     }
 

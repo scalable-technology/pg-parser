@@ -86,7 +86,7 @@ fn schema_obj_corpus_is_equal() {
         }
         total += n;
     }
-    assert_eq!(total, 164, "schema_obj corpus statements");
+    assert_eq!(total, 171, "schema_obj corpus statements");
 }
 
 /// corpus/negative/m4a/schema_obj_*.sql: one invalid statement each.
@@ -168,9 +168,6 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("CREATE SCHEMA a CREATE TABLE t (a int)", 16),
         ("CREATE SCHEMA a GRANT SELECT ON t TO r", 16),
         ("CREATE DOMAIN d int UNIQUE", 20),
-        // The shared b_expr reader rejects these ends (reported): Unsupported.
-        ("CREATE DOMAIN d int DEFAULT 1", 20),
-        ("CREATE DOMAIN d int DEFAULT 'x' COLLATE \"C\"", 20),
         ("CREATE DOMAIN d AS int CONSTRAINT c PRIMARY KEY", 36),
         ("CREATE DOMAIN d int NOT NULL REFERENCES t", 29),
         ("ALTER TYPE a ADD ATTRIBUTE x int", 13),

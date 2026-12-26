@@ -296,13 +296,13 @@ impl Parser<'_> {
     /// 4044: `DEFERRABLE`, `NOT DEFERRABLE`, `INITIALLY DEFERRED |
     /// IMMEDIATE`, never after `CONSTRAINT name`). Built elements: `NOT
     /// NULL`, `NULL`, `CHECK '(' a_expr ')' [NO INHERIT]` (`initially_valid`)
-    /// and `DEFAULT b_expr`. `UNIQUE`, `PRIMARY KEY`, `REFERENCES` and
+    /// and `DEFAULT b_expr` ([`Parser::parse_default_b_expr`], the table
+    /// column's reader). `UNIQUE`, `PRIMARY KEY`, `REFERENCES` and
     /// `GENERATED` are Unsupported. Any other token starts no constraint,
     /// and nothing else can follow a domain's type: a syntax error there.
     ///
     /// After a `DEFAULT`'s `b_expr` only the end or another constraint may
-    /// follow; anything else is Unsupported (it may continue an expression
-    /// not built yet).
+    /// follow ([`Parser::default_b_expr_follow`]).
     fn parse_domain_constraint(&mut self) -> Result<Node> {
         use crate::protobuf::{ConstrType as C, Constraint};
         let Some(first) = self.peek() else {
@@ -349,20 +349,9 @@ impl Parser<'_> {
             }
             Some(PgToken::Default) => {
                 self.bump();
-                // The shared `b_expr` reader (parser/operators.rs) rejects
-                // the end of input and `COLLATE` right after a whole
-                // `b_expr`, which gram.y takes here (`DEFAULT 1`, `DEFAULT
-                // 'x' COLLATE "C"`): its syntax error is not the oracle's
-                // verdict, so Unsupported.
-                constraint.raw_expr = Some(match self.parse_b_expr() {
-                    Err(Error::Syntax { .. }) => {
-                        return Err(self.unsupported(token, "DEFAULT expression"))
-                    }
-                    expr => expr?,
-                });
-                if !self.at_stmt_end() && !starts_col_constraint(keyword_id(self.peek())) {
-                    return Err(self.unsupported_here("token after a DEFAULT expression"));
-                }
+                constraint.raw_expr = Some(self.parse_default_b_expr()?);
+                // Nothing follows a domain's `ColQualList`: no `,` or `)`.
+                self.default_b_expr_follow(false)?;
                 C::ConstrDefault
             }
             Some(PgToken::Deferrable) if !named => {
@@ -402,25 +391,4 @@ impl Parser<'_> {
             ALL_FORMS,
         )
     }
-}
-
-/// Whether `id` starts a `ColConstraint` (gram.y 3859).
-fn starts_col_constraint(id: Option<PgToken>) -> bool {
-    matches!(
-        id,
-        Some(
-            PgToken::Constraint
-                | PgToken::Not
-                | PgToken::NullP
-                | PgToken::Unique
-                | PgToken::Primary
-                | PgToken::Check
-                | PgToken::Default
-                | PgToken::Generated
-                | PgToken::References
-                | PgToken::Collate
-                | PgToken::Deferrable
-                | PgToken::Initially
-        )
-    )
 }

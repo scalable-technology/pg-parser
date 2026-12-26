@@ -375,6 +375,18 @@ mod tests {
                     "ALTER SEQUENCE s ADD a int DEFAULT {}",
                     nested("(", "1", ")", n)
                 ),
+                // A domain's `DEFAULT b_expr` that ends at the end of input
+                // or at `COLLATE` is read twice (common.rs,
+                // `parse_default_b_expr`): both bounded.
+                format!("CREATE DOMAIN d int DEFAULT {}", nested("(", "1", ")", n)),
+                format!(
+                    "CREATE DOMAIN d text DEFAULT {} COLLATE \"C\" NOT NULL",
+                    nested("(", "a + 1", ")", n)
+                ),
+                format!(
+                    "CREATE DOMAIN d int CHECK {}",
+                    nested("(", "VALUE > 0", ")", n)
+                ),
             ] {
                 let result = on_small_stack(move || parse(&sql).map(|r| r.protobuf.stmts.len()));
                 assert!(
