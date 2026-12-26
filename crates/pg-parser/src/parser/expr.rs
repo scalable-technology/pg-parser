@@ -36,7 +36,7 @@ pub(super) enum Class {
     Param,
     /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`. A
     /// keyword is [`Class::Other`] even where it is a name: whether one may
-    /// follow an expression depends on the keyword (parser/mod.rs).
+    /// follow an expression depends on the keyword (parser/select.rs).
     Name,
     /// Anything else.
     Other,
@@ -73,7 +73,7 @@ pub(super) fn class(token: &Token) -> Class {
 ///   `SELECT coalesce 'x'`), or a typed literal (`SELECT a 'x' 'y'`).
 ///
 /// A keyword is [`Class::Other`], never rejected here: the alias rules in
-/// parser/mod.rs decide what a keyword after an expression is.
+/// parser/select.rs decide what a keyword after an expression is.
 ///
 /// `DOT_DOT` (`..`) too: gram.y declares it and uses it in no rule ("DOT_DOT
 /// is unused in the core SQL grammar, and so will always provoke parse

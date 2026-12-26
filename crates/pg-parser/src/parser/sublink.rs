@@ -8,12 +8,12 @@
 //! subquery. `select_with_parens` itself is line 12682.
 //!
 //! **The SELECT inside** is the seed grammar only: `SELECT` and a target
-//! list ([`Parser::read_targets`], parser/mod.rs, with
+//! list ([`Parser::read_targets`], parser/select.rs, with
 //! [`Parser::subquery`] set, so its `)` ends the list). Everything else a
 //! subquery may hold is M3 and Unsupported, never Ok: `TABLE`, `WITH`,
 //! `VALUES` at its start, and `FROM`, `WHERE`, a set operation, `ORDER
 //! BY`, `LIMIT`, `INTO`, `DISTINCT`, ... after or before its target list
-//! (parser/mod.rs's after-target rules).
+//! (parser/select.rs's after-target rules).
 //!
 //! **Routes.** parser/expr.rs sends `(` before `SELECT`, `TABLE`, `WITH`
 //! or `VALUES (`, `EXISTS (`, `ARRAY (` and `UNIQUE` here
@@ -876,7 +876,7 @@ mod tests {
         }
     }
 
-    /// The after-target rules of parser/mod.rs and parser/operators.rs in a
+    /// The after-target rules of parser/select.rs and parser/operators.rs in a
     /// subquery's target list (M2e-8), each re-proved with the oracle:
     /// `Ok` where the oracle accepts, else its syntax error at the token
     /// named. The subquery's `)` ends the list where a top-level

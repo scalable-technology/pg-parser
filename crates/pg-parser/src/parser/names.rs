@@ -145,7 +145,7 @@ impl Parser<'_> {
 //
 // Type names (parser/typename.rs, M2c-6) call `is_type_function_name` and
 // `is_col_label`; column references and aliases (parser/expr.rs and
-// parser/mod.rs, M2c-8) call `is_col_id`, `is_col_label` and
+// parser/select.rs, M2c-8) call `is_col_id`, `is_col_label` and
 // `is_bare_col_label`; an indirection's `attr_name` (parser/indirection.rs,
 // M2c-9) calls `is_col_label`; a typed literal's `func_name` and a named
 // argument's `param_name` (`Parser::func_name_end`, parser/typename.rs,
