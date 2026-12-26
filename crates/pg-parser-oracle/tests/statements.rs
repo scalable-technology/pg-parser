@@ -343,6 +343,32 @@ const EXPRESSION: &str = "expression";
 const CALL_CLAUSE: &str = "call clause";
 const SUBQUERY: &str = "subquery";
 const AFTER_CLAUSE_EXPR: &str = "token after a clause expression";
+const JOIN: &str = "join";
+const PAREN_JOIN: &str = "parenthesized join";
+const FUNC_FROM: &str = "function in FROM";
+const TABLE_FUNC: &str = "table function in FROM";
+
+/// The join keywords after a FROM item (M3a-3).
+const JOIN_KEYWORDS: &[&str] = &["CROSS", "FULL", "INNER", "JOIN", "LEFT", "NATURAL", "RIGHT"];
+
+/// The first tokens of the function tables of the rows and kinds (M3a-4).
+const FUNC_TOKENS: &[&str] = &[
+    "F",
+    "UNNEST",
+    "ROWS",
+    "CURRENT_CATALOG",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_SCHEMA",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "SESSION_USER",
+    "SYSTEM_USER",
+    "USER",
+];
 
 const fn reason(
     family: Family,
@@ -413,7 +439,6 @@ use Why::{FailClosed, Slice};
 #[rustfmt::skip]
 const REASONS: &[Reason] = &[
     // Family alone: each row stops at its first unbuilt construct.
-    reason(Alone, AFTER_TARGET, &["FROM"], Slice("M3a-2"), "a FROM clause: `SELECT a FROM t WHERE b`"),
     reason(Alone, EXPRESSION, &["WITH"], Slice("M3b-1"), "a WITH in a subquery: `SELECT (WITH time AS (SELECT 1) SELECT a) ...`"),
     reason(Alone, CALL_CLAUSE, &["OVER"], Slice("M3c-3"), "a window: `SELECT f(a) OVER (PARTITION BY b ...)`"),
     reason(Alone, STATEMENT, &["("], Slice("M3c-1"), "a parenthesized SELECT as a statement: `(SELECT a FROM t) UNION ALL ...`"),
@@ -423,7 +448,6 @@ const REASONS: &[Reason] = &[
     reason(Alone, STATEMENT, &["UPDATE", "DELETE"], Slice("M3b-4"), "UPDATE and DELETE: `DELETE FROM t USING u WHERE a RETURNING *`"),
     reason(Alone, STATEMENT, &["MERGE"], Slice("M3d-1"), "MERGE: `MERGE INTO t USING s ON a ...`"),
     // Family context: the same, and the contexts the oracle rejects.
-    reason(Context, AFTER_TARGET, &["FROM"], Slice("M3a-2"), "a FROM clause in a context: `SELECT (SELECT a FROM t WHERE b)`"),
     reason(Context, AFTER_TARGET, &["UNION"], Slice("M3c-1"), "a set operation: `SELECT 1 UNION SELECT a FROM t WHERE b`"),
     reason(Context, EXPRESSION, &["WITH"], Slice("M3b-1"), "a WITH in a subquery: `SELECT (WITH time AS (SELECT a) SELECT * FROM time)`"),
     reason(Context, CALL_CLAUSE, &["OVER"], Slice("M3c-3"), "a window in a context: `SELECT (SELECT f(a) OVER (...))`"),
@@ -433,12 +457,11 @@ const REASONS: &[Reason] = &[
     reason(Context, STATEMENT, &["VALUES", "TABLE"], Slice("M3a-5"), "VALUES or TABLE first: `TABLE r UNION SELECT 1`"),
     reason(Context, STATEMENT, &["WITH"], Slice("M3b-1"), "the CTE-body context: `WITH w AS (SELECT a FROM t WHERE b) SELECT 1`"),
     reason(Context, STATEMENT, &["INSERT"], Slice("M3b-2"), "the INSERT-source context: `INSERT INTO v SELECT a FROM t WHERE b`"),
-    reason(Context, AFTER_TARGET, &["FROM", "UNION"], FailClosed, "a context the row may not be in: `SELECT a FROM t ORDER BY b ... UNION SELECT 1`, `SELECT 1 UNION WITH ...`"),
+    reason(Context, AFTER_TARGET, &["UNION", "ORDER", "OFFSET", "FOR"], FailClosed, "a context the row may not be in: `SELECT a FROM t ORDER BY b ... UNION SELECT 1`, `SELECT 1 UNION WITH ...`"),
     reason(Context, SUBQUERY, &["WITH"], FailClosed, "a WITH before DML in a subquery: `SELECT (WITH u AS (...) INSERT INTO v ...)`"),
     reason(Context, STATEMENT, STATEMENT_STARTS, FailClosed, "DML outside a CTE body: `DELETE FROM t ... RETURNING * UNION SELECT 1`, `(WITH u AS (...) INSERT ...)`"),
     reason(Context, "token inside parentheses", &["INTO", "FROM"], FailClosed, "DML as a scalar subquery: `SELECT (INSERT INTO t VALUES (a))`"),
     // Family kw: a keyword after each row.
-    reason(Keyword, AFTER_TARGET, &["FROM"], Slice("M3a-2"), "a FROM clause, then a keyword the oracle takes: `SELECT a FROM t WHERE b and z`"),
     reason(Keyword, EXPRESSION, &["WITH"], Slice("M3b-1"), "a WITH in a subquery, then a keyword the oracle takes"),
     reason(Keyword, CALL_CLAUSE, &["OVER"], Slice("M3c-3"), "a window, then a keyword the oracle takes: `... OVER (...) abort` (a label)"),
     reason(Keyword, STATEMENT, &["("], Slice("M3c-1"), "a parenthesized SELECT, then a keyword the oracle takes: `... (SELECT c ORDER BY 1) limit z`"),
@@ -447,15 +470,13 @@ const REASONS: &[Reason] = &[
     reason(Keyword, STATEMENT, &["INSERT"], Slice("M3b-2"), "INSERT, then a keyword the oracle takes: `INSERT INTO t VALUES (a) limit z`"),
     reason(Keyword, STATEMENT, &["UPDATE", "DELETE"], Slice("M3b-4"), "UPDATE or DELETE, then a keyword the oracle takes: `DELETE FROM t abort` (an alias)"),
     reason(Keyword, STATEMENT, &["MERGE"], Slice("M3d-1"), "MERGE, then a keyword the oracle takes: `... VALUES (a) returning z`"),
-    reason(Keyword, AFTER_TARGET, &["LIMIT", "OFFSET"], Slice("M3c-2"), "LIMIT or OFFSET after a built clause, then a name: `SELECT a WHERE b limit z`"),
+    reason(Keyword, AFTER_TARGET, &["LIMIT", "OFFSET", "ORDER", "FOR"], Slice("M3c-2"), "ORDER BY, LIMIT, OFFSET or locking after a built clause or a FROM list, then a keyword the oracle takes: `SELECT a WHERE b limit z`, `SELECT a FROM r FOR UPDATE OF t NOWAIT limit z`"),
     reason(Keyword, AFTER_TARGET, SET_OP_AND_LATER_CLAUSES, FailClosed, "a clause M3c builds after a built clause, then a keyword the oracle rejects: `SELECT a WHERE b union z`"),
     reason(Keyword, AFTER_TARGET, &["OPERATOR"], FailClosed, "OPERATOR after a target, then a name: `SELECT json_array(SELECT a ...) operator z`"),
-    reason(Keyword, AFTER_TARGET, &["FROM"], FailClosed, "a FROM clause, then a keyword the oracle rejects: `SELECT a FROM t WHERE b abort`"),
     reason(Keyword, EXPRESSION, &["WITH"], FailClosed, "a WITH subquery, then a keyword the oracle rejects"),
     reason(Keyword, CALL_CLAUSE, &["OVER"], FailClosed, "a window, then a keyword the oracle rejects: `... OVER (...) abort z`"),
     reason(Keyword, STATEMENT, STATEMENT_STARTS, FailClosed, "an unbuilt statement, then a keyword the oracle rejects: `DELETE FROM t RETURNING`"),
     // Family operand: each kind in each slot.
-    reason(Operand, AFTER_TARGET, &["FROM"], Slice("M3a-2"), "a FROM clause: `SELECT DEFAULT FROM t WHERE b`"),
     reason(Operand, EXPRESSION, &["WITH"], Slice("M3b-1"), "a WITH in a subquery: `SELECT (WITH time AS (SELECT 1) SELECT DEFAULT) ...`"),
     reason(Operand, CALL_CLAUSE, &["OVER"], Slice("M3c-3"), "a window: `SELECT f(k) FILTER (WHERE true) OVER () FROM t WHERE b`"),
     reason(Operand, STATEMENT, &["("], Slice("M3c-1"), "a parenthesized SELECT as a statement: `(SELECT DEFAULT FROM t) UNION ALL ...`"),
@@ -464,7 +485,6 @@ const REASONS: &[Reason] = &[
     reason(Operand, STATEMENT, &["INSERT"], Slice("M3b-2"), "INSERT: `INSERT INTO t VALUES (DEFAULT)`"),
     reason(Operand, STATEMENT, &["UPDATE", "DELETE"], Slice("M3b-4"), "UPDATE and DELETE: `UPDATE t SET a = DEFAULT FROM u ...`"),
     reason(Operand, STATEMENT, &["MERGE"], Slice("M3d-1"), "MERGE: `MERGE INTO t USING s ON DEFAULT ...`"),
-    reason(Operand, AFTER_TARGET, &["FROM"], FailClosed, "a FROM clause with a kind the oracle rejects: `SELECT a FROM t WHERE all`"),
     reason(Operand, AFTER_TARGET, &["("], FailClosed, "( after a keyword that is no function name, as a target: `SELECT between(k) FROM t`"),
     reason(Operand, "token after a call argument", &["("], FailClosed, "( after a keyword that is no function name, as an argument: `f(between(k))`"),
     reason(Operand, "token in a FILTER clause", &["("], FailClosed, "( after a keyword that is no function name, in FILTER: `FILTER (WHERE between(k))`"),
@@ -474,13 +494,55 @@ const REASONS: &[Reason] = &[
     reason(Operand, "token in a CASE expression", &[":"], FailClosed, "`:` after `case(k)`: `json_objectagg(case(k) : b)`"),
     reason(Operand, CALL_CLAUSE, &["OVER"], FailClosed, "a window with a kind the oracle rejects: `OVER (PARTITION BY all ...)`"),
     reason(Operand, STATEMENT, STATEMENT_STARTS, FailClosed, "an unbuilt statement with a kind the oracle rejects: `INSERT INTO t VALUES (all)`"),
+    // M3a-2 built FROM (parser/from.rs): the clauses after it that M3c
+    // builds, and the FROM items it does not build, in every family.
+    reason(Alone, AFTER_TARGET, &["ORDER", "OFFSET", "FOR"], Slice("M3c-2"), "ORDER BY, LIMIT, OFFSET or locking after a FROM list: `SELECT a FROM r FOR UPDATE OF t NOWAIT`"),
+    reason(Context, AFTER_TARGET, &["ORDER", "OFFSET", "FOR"], Slice("M3c-2"), "ORDER BY, LIMIT, OFFSET or locking after a FROM list in a context: `SELECT (SELECT a FROM t OFFSET b LIMIT c)`"),
+    reason(Alone, JOIN, JOIN_KEYWORDS, Slice("M3a-3"), "a join: `SELECT * FROM r JOIN q ON a`"),
+    reason(Alone, PAREN_JOIN, &["("], Slice("M3a-3"), "a parenthesized join: `SELECT * FROM (t JOIN u ON a) AS x`"),
+    reason(Alone, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table: `SELECT * FROM unnest(a, b) WITH ORDINALITY`"),
+    reason(Alone, SUBQUERY, &["VALUES"], Slice("M3a-5"), "VALUES in FROM: `SELECT * FROM (VALUES (a, b)) AS x (y, z)`"),
+    reason(Alone, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE: `SELECT * FROM XMLTABLE (...) AS x`"),
+    reason(Alone, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE: `SELECT * FROM JSON_TABLE (...) AS jt`"),
+    reason(Context, JOIN, JOIN_KEYWORDS, Slice("M3a-3"), "a join in a context: `SELECT (SELECT * FROM r JOIN q ON a)`"),
+    reason(Context, PAREN_JOIN, &["("], Slice("M3a-3"), "a parenthesized join in a context"),
+    reason(Context, PAREN_JOIN, &["("], FailClosed, "a parenthesized join or a SELECT the oracle rejects in FROM: `SELECT * FROM (DELETE FROM t) s`"),
+    reason(Context, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table in a context"),
+    reason(Context, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE in a context"),
+    reason(Context, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE in a context"),
+    reason(Context, "a set operation or clause after a subquery", &["UNION"], Slice("M3c-1"), "a set operation after a parenthesized FROM subquery: `SELECT * FROM ((SELECT 1) UNION SELECT 1) s`"),
+    reason(Context, "token inside parentheses", &["UNION"], Slice("M3c-1"), "a set operation after a parenthesized SELECT in an expression"),
+    reason(Keyword, JOIN, JOIN_KEYWORDS, Slice("M3a-3"), "a join, then a keyword the oracle takes"),
+    reason(Keyword, JOIN, JOIN_KEYWORDS, FailClosed, "a join keyword and a name, or a join then a keyword the oracle rejects: `SELECT * FROM r cross z`"),
+    reason(Keyword, PAREN_JOIN, &["("], Slice("M3a-3"), "a parenthesized join, then a keyword the oracle takes"),
+    reason(Keyword, PAREN_JOIN, &["("], FailClosed, "a parenthesized join, then a keyword the oracle rejects"),
+    reason(Keyword, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table, then a keyword the oracle takes (an alias)"),
+    reason(Keyword, FUNC_FROM, FUNC_TOKENS, FailClosed, "a function table, then a keyword the oracle rejects"),
+    reason(Keyword, SUBQUERY, &["VALUES"], Slice("M3a-5"), "VALUES in FROM, then a keyword the oracle takes"),
+    reason(Keyword, SUBQUERY, &["VALUES"], FailClosed, "VALUES in FROM, then a keyword the oracle rejects"),
+    reason(Keyword, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE, then a keyword the oracle takes"),
+    reason(Keyword, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE, then a keyword the oracle takes"),
+    reason(Keyword, TABLE_FUNC, &["XMLTABLE", "JSON_TABLE"], FailClosed, "XMLTABLE or JSON_TABLE, then a keyword the oracle rejects"),
+    reason(Operand, JOIN, JOIN_KEYWORDS, Slice("M3a-3"), "a join: `SELECT * FROM r JOIN q ON DEFAULT`"),
+    reason(Operand, JOIN, JOIN_KEYWORDS, FailClosed, "a join with a kind the oracle rejects"),
+    reason(Operand, PAREN_JOIN, &["("], Slice("M3a-3"), "a parenthesized join: `SELECT * FROM (t JOIN u ON true)`"),
+    reason(Operand, PAREN_JOIN, &["("], FailClosed, "a parenthesized join, or a sub-statement the oracle rejects in FROM: `SELECT * FROM (DELETE FROM t) s`"),
+    reason(Operand, FUNC_FROM, FUNC_TOKENS, Slice("M3a-4"), "a function table: `SELECT * FROM f() AS g`"),
+    reason(Operand, FUNC_FROM, FUNC_TOKENS, FailClosed, "a function table with a kind the oracle rejects"),
+    reason(Operand, SUBQUERY, &["VALUES", "TABLE"], Slice("M3a-5"), "VALUES or TABLE as a subquery: `SELECT * FROM (TABLE t) AS x`, `GROUPING SETS ((values(k)))`"),
+    reason(Operand, SUBQUERY, &["WITH"], Slice("M3b-1"), "a WITH subquery in FROM: `SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q) AS x`"),
+    reason(Operand, SUBQUERY, &["VALUES"], FailClosed, "VALUES in FROM with a kind the oracle rejects"),
+    reason(Operand, TABLE_FUNC, &["XMLTABLE"], Slice("M3c-4"), "XMLTABLE: `SELECT * FROM XMLTABLE(...)`"),
+    reason(Operand, TABLE_FUNC, &["JSON_TABLE"], Slice("M3c-5"), "JSON_TABLE: `SELECT * FROM JSON_TABLE(...)`"),
+    reason(Operand, TABLE_FUNC, &["XMLTABLE", "JSON_TABLE"], FailClosed, "XMLTABLE or JSON_TABLE with a kind the oracle rejects"),
+    reason(Operand, AFTER_TARGET, &["UNION"], Slice("M3c-1"), "a set operation after a sub-statement's target list: `SELECT * FROM (SELECT 1 UNION SELECT 2) AS x`"),
+    reason(Operand, AFTER_TARGET, &["ORDER", "OFFSET", "FOR"], Slice("M3c-2"), "ORDER BY, OFFSET or locking after a target list or a FROM list: `SELECT * FROM (SELECT 1 ORDER BY 1 LIMIT 1) AS x`, `SELECT DEFAULT FROM r FOR UPDATE OF t NOWAIT`"),
+    reason(Operand, EXPRESSION, &["LIMIT", "OFFSET"], Slice("M3c-2"), "an empty target list, then LIMIT or OFFSET: `SELECT limit(k) IN (SELECT b FROM r)`"),
+    reason(Operand, EXPRESSION, &["VARIADIC"], FailClosed, "VARIADIC at an expression start: `TABLESAMPLE bernoulli (f(VARIADIC k))`, `GROUPING SETS ((variadic))`"),
     reason(Operand, AFTER_CLAUSE_EXPR, &["("], FailClosed, "( after a keyword that is no function name, in a clause: `DISTINCT ON (between(k))`"),
     reason(Operand, "token inside parentheses", &["("], FailClosed, "( after a keyword that is no function name, in parentheses: `GROUPING SETS ((between(k)))`"),
-    reason(Operand, SUBQUERY, &["VALUES"], Slice("M3a-5"), "VALUES as a subquery: `GROUPING SETS ((values(k)))`"),
     reason(Operand, SUBQUERY, &["TABLE", "VALUES", "WITH"], FailClosed, "a subquery start with a kind the oracle rejects: `GROUPING SETS ((table))`, `((values()))`"),
     reason(Operand, AFTER_TARGET, SET_OP_AND_LATER_CLAUSES, FailClosed, "a clause M3c builds after an INTO name the oracle rejects: `SELECT a INTO UNLOGGED union GROUP BY ()`"),
-    reason(Operand, EXPRESSION, &["VARIADIC"], FailClosed, "VARIADIC inside parentheses: `GROUPING SETS ((variadic))`"),
-    reason(Operand, EXPRESSION, &["FROM"], Slice("M3a-2"), "an empty target list after ALL, then FROM: `SELECT all FROM t WHERE b`"),
 ];
 
 /// The row of [`REASONS`] that explains an Unsupported case, if one does.
@@ -990,6 +1052,7 @@ fn every_keyword_after_every_row() {
 fn nesting_builds_valid_sql() {
     for name in [
         "from-subquery",
+        "from-lateral",
         "join-chain",
         "join-parens",
         "union-chain",
@@ -1036,7 +1099,7 @@ fn nesting_builds_valid_sql() {
             }
         }
     });
-    assert_eq!(checked, 10 * 3, "nesting cases");
+    assert_eq!(checked, 11 * 3, "nesting cases");
 }
 
 /// A baseline text for `lane` with every line set to 1.

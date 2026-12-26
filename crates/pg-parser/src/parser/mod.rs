@@ -223,7 +223,8 @@ impl Default for ParserOptions {
 /// assert_eq!(parse("SELECT text 'x', INTERVAL '1' DAY, a $1").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert_eq!(parse("SELECT f(1), CASE WHEN a THEN 1 END").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert!(matches!(parse("SELECT f(1) OVER ()"), Err(Error::Unsupported { offset: 12, .. })));
-/// assert!(matches!(parse("SELECT a FROM t"), Err(Error::Unsupported { offset: 9, .. })));
+/// assert_eq!(parse("SELECT a FROM s.t AS x, (SELECT 1) y").map(|r| r.protobuf.stmts.len()), Ok(1));
+/// assert!(matches!(parse("SELECT a FROM t JOIN u ON true"), Err(Error::Unsupported { offset: 16, .. })));
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
 /// assert!(matches!(parse(&deep), Err(Error::RecursionLimit { limit: 256, .. })));
@@ -1001,31 +1002,31 @@ mod tests {
             ("( ;", 0),
             ("\"N\"'x'", 0),
             ("VALUES (1)", 0),
-            ("SELECT * FROM t", 9),
+            ("SELECT * FROM t JOIN u ON true", 16),
             ("SELECT a.b(c) OVER ()", 14),
-            ("SELECT 'x'::text FROM t", 17),
-            ("SELECT a FROM t", 9),
+            ("SELECT 'x'::text FROM t JOIN u ON true", 24),
+            ("SELECT a FROM t JOIN u ON true", 16),
             // M2e-7 built `(1, 2)` (an XML call in it was Unsupported until
             // M2e-9).
-            ("SELECT (1, 2) FROM t", 14),
+            ("SELECT (1, 2) FROM t JOIN u ON true", 21),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
-            ("SELECT (SELECT 1 FROM t)", 17),
-            ("SELECT (1 + 2) FROM t", 15),
+            ("SELECT (SELECT 1 FROM t JOIN u ON true)", 24),
+            ("SELECT (1 + 2) FROM t JOIN u ON true", 22),
             // A call (M2e-2) and then a FROM clause (it was an XML call in
             // the arguments until M2e-9), and OVER after a call (M3).
             // (`a(b) + 1` is below: two nodes high.)
-            ("SELECT a(b) FROM t", 12),
-            ("SELECT a(b, c) FROM t", 15),
+            ("SELECT a(b) FROM t JOIN u ON true", 19),
+            ("SELECT a(b, c) FROM t JOIN u ON true", 22),
             ("SELECT a() OVER ()", 11),
             ("SELECT a(b) OVER w", 12),
             // Keywords that start another construct, or may continue the
             // expression, are not built yet.
             // (M2e-5 built `current_date`, which was here, and M2e-9
             // `xmlconcat(a)`, now Unsupported at the FROM after it.)
-            ("SELECT xmlconcat(a) FROM t", 20),
+            ("SELECT xmlconcat(a) FROM t JOIN u ON true", 27),
             ("SELECT 1 collate \"C\" + f(a) OVER ()", 28),
-            ("SELECT 1 abort from t", 15),
+            ("SELECT 1 abort from t JOIN u ON true", 22),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
@@ -1046,15 +1047,18 @@ mod tests {
         // FROM. Until M2e-9 an XML call in them was Unsupported at its `(`
         // first, and M2e-8 built IN over a subquery (two nesting levels).
         for (sql, offset) in [
-            ("SELECT 1 in (2), 3 FROM t", 19),
-            ("SELECT a::int in (1) FROM t", 21),
-            ("SELECT (a).b in (1) FROM t", 20),
-            ("SELECT -1 in (2) FROM t", 17),
-            ("SELECT a(b) + 1 FROM t", 16),
-            ("SELECT 1 not in (b) FROM t", 20),
-            ("SELECT 1 in (1) FROM t", 16),
-            ("SELECT 1 not in (b, c) FROM t", 23),
-            ("SELECT 1; SELECT 'x'::int in (1) FROM t; SELECT 1 1", 33),
+            ("SELECT 1 in (2), 3 FROM t JOIN u ON true", 26),
+            ("SELECT a::int in (1) FROM t JOIN u ON true", 28),
+            ("SELECT (a).b in (1) FROM t JOIN u ON true", 27),
+            ("SELECT -1 in (2) FROM t JOIN u ON true", 24),
+            ("SELECT a(b) + 1 FROM t JOIN u ON true", 23),
+            ("SELECT 1 not in (b) FROM t JOIN u ON true", 27),
+            ("SELECT 1 in (1) FROM t JOIN u ON true", 23),
+            ("SELECT 1 not in (b, c) FROM t JOIN u ON true", 30),
+            (
+                "SELECT 1; SELECT 'x'::int in (1) FROM t JOIN u ON true; SELECT 1 1",
+                40,
+            ),
         ] {
             let result = parse(sql);
             assert!(
@@ -1239,11 +1243,19 @@ mod tests {
             ("SELECT a ORDER BY a", after("ORDER", 9)),
             ("SELECT a LIMIT 1", after("LIMIT", 9)),
             ("SELECT 1 UNION SELECT 2", after("UNION", 9)),
-            // from.rs (M3a-2), and a FROM in a subquery.
-            ("SELECT a FROM t", after("FROM", 9)),
+            // from.rs: joins (M3a-3) and function tables (M3a-4), in a
+            // statement and in a subquery.
+            (
+                "SELECT a FROM t JOIN u ON true",
+                unsupported("join", "JOIN", 16),
+            ),
+            (
+                "SELECT (SELECT 1 FROM f())",
+                unsupported("function in FROM", "f", 22),
+            ),
             (
                 "SELECT (SELECT 1 FROM xmltable('/' PASSING x COLUMNS a int))",
-                after("FROM", 17),
+                unsupported("table function in FROM", "xmltable", 22),
             ),
             // window.rs (M3c-3): the WINDOW clause; OVER after a call is
             // parser/func.rs's.
@@ -1266,13 +1278,12 @@ mod tests {
             // xmltable.rs (M3c-4) and json_table.rs (M3c-5), FROM items.
             (
                 "SELECT * FROM xmltable('/' PASSING x COLUMNS a int)",
-                after("FROM", 9),
+                unsupported("table function in FROM", "xmltable", 14),
             ),
             (
                 "SELECT * FROM json_table(j, '$' COLUMNS (a int))",
-                after("FROM", 9),
+                unsupported("table function in FROM", "json_table", 14),
             ),
-            ("SELECT * FROM json_table", after("FROM", 9)),
         ] {
             assert_eq!(parse(sql), Err(error), "parse({sql:?})");
         }

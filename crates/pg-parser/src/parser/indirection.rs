@@ -588,10 +588,10 @@ mod tests {
     #[test]
     fn unbuilt_neighbors_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a[1 in (SELECT 2 FROM t)]", 24),
-            ("SELECT a[b NOT IN (SELECT c FROM t)]", 28),
-            ("SELECT * FROM t", 9),
-            ("SELECT a.* in (SELECT 1 FROM t)", 24),
+            ("SELECT a[1 in (SELECT 2 FROM t JOIN u ON true)]", 31),
+            ("SELECT a[b NOT IN (SELECT c FROM t JOIN u ON true)]", 35),
+            ("SELECT * FROM t JOIN u ON true", 16),
+            ("SELECT a.* in (SELECT 1 FROM t JOIN u ON true)", 31),
         ] {
             let result = parse(sql);
             assert!(

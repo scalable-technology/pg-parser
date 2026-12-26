@@ -612,9 +612,8 @@ impl Parser<'_> {
         }
     }
 
-    /// The query's target list, its last token before the cursor: the
-    /// `SelectStmt` (two higher than its tallest target, a leaf with none),
-    /// or its error.
+    /// The query, its last token before the cursor: the `SelectStmt`
+    /// ([`SimpleSelect::height`] high), or its error.
     #[inline(never)]
     fn push_json_select(&mut self, json: &mut Json, targets: &mut SimpleSelect) {
         (self.subquery, self.json_query) = json.outer;
@@ -2500,7 +2499,7 @@ mod tests {
             ("SELECT json_objectagg(a : b) over ()", 29),
             ("SELECT json_objectagg(a : b) over w", 29),
             ("SELECT json_arrayagg(a) filter (where c) over ()", 41),
-            ("SELECT json_array(select 1 from t)", 27),
+            ("SELECT json_array(select 1 from t JOIN u ON true)", 34),
             ("SELECT json_array(select 1 union select 2)", 27),
             ("SELECT json_array(table t)", 18),
             ("SELECT json_array(values (1))", 18),
@@ -2510,19 +2509,19 @@ mod tests {
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
             // were here; M3's FROM and OVER in each of their expressions
             // stay unbuilt.
-            ("SELECT json_value((select a from t), '$')", 28),
-            ("SELECT json_value(a, (select '$' from t))", 33),
+            ("SELECT json_value((select a from t JOIN u ON true), '$')", 35),
+            ("SELECT json_value(a, (select '$' from t JOIN u ON true))", 40),
             (
-                "SELECT json_query(a, '$' PASSING (select 1 from t) AS x)",
-                43,
+                "SELECT json_query(a, '$' PASSING (select 1 from t JOIN u ON true) AS x)",
+                50,
             ),
             (
                 "SELECT json_exists(a, '$' DEFAULT f(b) OVER () ON ERROR)",
                 39,
             ),
             (
-                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t) ON EMPTY)",
-                57,
+                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t JOIN u ON true) ON EMPTY)",
+                64,
             ),
             ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),
         ] {

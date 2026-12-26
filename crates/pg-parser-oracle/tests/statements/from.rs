@@ -56,7 +56,15 @@ pub const ROWS: &[Statement] = &[
         "SELECT * FROM t, LATERAL ({}) {}",
         &[Stmt, Name],
         ANYWHERE,
-    ),
+    )
+    .nested(nest(
+        "from-lateral",
+        "{}",
+        "SELECT * FROM t, LATERAL (",
+        "SELECT 1",
+        ") s",
+        1,
+    )),
     stmt(
         "from-join-on",
         From,
@@ -115,4 +123,134 @@ pub const ROWS: &[Statement] = &[
         &[Expr, Expr],
         ANYWHERE,
     ),
+    // M3a-2: every relation and alias form, and FROM in each M2e
+    // subquery position.
+    stmt(
+        "from-only",
+        From,
+        "SELECT * FROM ONLY {} x",
+        &[Name],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-name-alias",
+        From,
+        "SELECT * FROM {} {}",
+        &[Name, Name],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-qualified",
+        From,
+        "SELECT * FROM {}.{} AS {}, {} *",
+        &[Name, Name, Name, Relation],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-only-parens",
+        From,
+        "SELECT * FROM ONLY ({}) AS {} ({}, {})",
+        &[Name, Name, Name, Name],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-tablesample-method",
+        From,
+        "SELECT * FROM t x TABLESAMPLE {} ({})",
+        &[Name, Expr],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-subquery-bare",
+        From,
+        "SELECT * FROM ({})",
+        &[Stmt],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-lateral-alias-columns",
+        From,
+        "SELECT * FROM LATERAL ({}) AS {} ({})",
+        &[Stmt, Name, Name],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-in-scalar",
+        From,
+        "SELECT (SELECT {} FROM {} {})",
+        &[Expr, Relation, Name],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-in-in",
+        From,
+        "SELECT {} IN (SELECT b FROM {})",
+        &[Expr, Relation],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-in-exists-array",
+        From,
+        "SELECT EXISTS (SELECT 1 FROM {}), ARRAY(SELECT {} FROM t)",
+        &[Relation, Expr],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-in-json-array",
+        From,
+        "SELECT json_array(SELECT {} FROM {} RETURNING text)",
+        &[Expr, Relation],
+        ANYWHERE,
+    ),
+    stmt(
+        "from-empty-target",
+        From,
+        "SELECT FROM {}, {}",
+        &[Relation, Relation],
+        ANYWHERE,
+    ),
 ];
+
+/// M3a-2's nesting shapes on a 256 KiB debug stack (Ty's requirement 4):
+/// a FROM subquery in a FROM subquery, a LATERAL subquery in one, a FROM
+/// subquery in two parentheses, a scalar subquery around a FROM, and a
+/// TABLESAMPLE argument, alone and in pairs, at `max_depth`, one past it
+/// and 10^5 repeats, each in a child process
+/// ([`crate::common::stack::check_frame`]). Measured B/level are in
+/// parser/from.rs's `deepest_from_nesting_on_a_small_stack`.
+#[test]
+fn from_nesting_fits_a_small_stack() {
+    use crate::common::stack::{check_frame, Frame, Shape};
+    let shape = |name, open, close, levels| Shape {
+        name,
+        open,
+        close,
+        levels,
+        flat: false,
+    };
+    let shapes = [
+        shape("from-subquery", "SELECT * FROM (", ") s", 1),
+        shape("from-lateral", "SELECT * FROM t, LATERAL (", ") s", 1),
+        shape("from-double", "SELECT * FROM ((", ")) s", 2),
+        shape("scalar", "SELECT (", ")", 1),
+        shape(
+            "tablesample",
+            "SELECT * FROM t TABLESAMPLE system ((",
+            "))",
+            2,
+        ),
+        shape(
+            "from-where",
+            "SELECT * FROM (SELECT 1 FROM t WHERE (",
+            ")) s",
+            2,
+        ),
+    ];
+    let frame = Frame {
+        outer: "{}",
+        base: "SELECT 1",
+    };
+    let report = check_frame("stack_child", &frame, &shapes, &[]);
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    println!("from nesting: {report:?}");
+}

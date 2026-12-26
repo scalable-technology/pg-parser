@@ -53,14 +53,14 @@ operand:total unsupported=1144
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
-kw:array unsupported=22
-kw:array-nested unsupported=22
-kw:array-empty unsupported=22
-kw:row unsupported=22
-kw:row-empty unsupported=22
-kw:row-implicit unsupported=22
-kw:overlaps unsupported=22
-kw:array-of-arrays unsupported=22
-kw:row-one unsupported=22
-kw:overlaps-explicit unsupported=22
-kw:total unsupported=220
+kw:array unsupported=20
+kw:array-nested unsupported=20
+kw:array-empty unsupported=20
+kw:row unsupported=20
+kw:row-empty unsupported=20
+kw:row-implicit unsupported=20
+kw:overlaps unsupported=20
+kw:array-of-arrays unsupported=20
+kw:row-one unsupported=20
+kw:overlaps-explicit unsupported=20
+kw:total unsupported=200

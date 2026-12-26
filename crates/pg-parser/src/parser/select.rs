@@ -20,17 +20,19 @@
 //! `SELECT`, `VALUES`, `TABLE`, `WITH`, `WITH_LA` and `(` here
 //! ([`Parser::parse_select_stmt`]).
 //!
-//! **Built (M3a-1):** a `simple_select` with no FROM and no WINDOW:
+//! **Built (M3a-1, M3a-2):** a `simple_select` with no WINDOW:
 //! `SELECT [ALL | DISTINCT | DISTINCT ON (expr_list)] [target_list]
-//! [INTO name] [WHERE a_expr] [GROUP BY [ALL | DISTINCT] group_by_list]
-//! [HAVING a_expr]`, in every context the parser reaches: a top-level
-//! statement, and each subquery of parser/sublink.rs (scalar, EXISTS,
-//! ARRAY, IN, ANY) and of `JSON_ARRAY(SELECT ...)` (parser/json.rs), all
-//! read by [`Parser::read_simple_select`]. A clause keyword that is not
-//! built yet is Unsupported at the keyword ([`Parser::clause_keyword_error`]):
-//! `FROM` (parser/from.rs, M3a-2) and `WINDOW` (parser/window.rs, M3c-3)
-//! in their modules, the set operations (M3c-1), and `ORDER`, `LIMIT`,
-//! `OFFSET`, `FETCH` and `FOR` (M3c-2) here.
+//! [INTO name] [FROM from_list] [WHERE a_expr] [GROUP BY [ALL | DISTINCT]
+//! group_by_list] [HAVING a_expr]`, in every context the parser reaches: a
+//! top-level statement, each subquery of parser/sublink.rs (scalar, EXISTS,
+//! ARRAY, IN, ANY), of `JSON_ARRAY(SELECT ...)` (parser/json.rs) and of a
+//! FROM item (parser/from.rs), all read by [`Parser::read_simple_select`].
+//! The FROM list is parser/from.rs's ([`Phase::From`]: its steps run in
+//! this loop, so a FROM item's subquery or TABLESAMPLE expression is one
+//! more call from it, [`Read`]). A clause keyword that is not built yet is
+//! Unsupported at the keyword ([`Parser::clause_keyword_error`]): `WINDOW`
+//! (parser/window.rs, M3c-3) in its module, the set operations (M3c-1), and
+//! `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `FOR` (M3c-2) here.
 //!
 //! **The trees** (the oracle's dump): `distinctClause` is one empty node for
 //! plain `DISTINCT` (gram.y's `list_make1(NIL)`) and the `expr_list` for
@@ -48,25 +50,30 @@
 //! tallest item (a leaf when empty), and one higher than `max_depth` is
 //! RecursionLimit at its location. A `SelectStmt` is one higher than its
 //! tallest child: a `ResTarget` (one higher than its value), a DISTINCT ON
-//! item, the WHERE or HAVING condition, or a GROUP BY item (the empty node
-//! of plain DISTINCT is a leaf; the `IntoClause` holds no `Node`).
+//! item, a FROM item (parser/from.rs gives its height), the WHERE or
+//! HAVING condition, or a GROUP BY item (the empty node of plain DISTINCT
+//! is a leaf; the `IntoClause` holds no `Node`).
 //!
 //! **Stack.** Grouping sets nest without recursion: the open sets wait on
 //! a stack in [`SimpleSelect::sets`], so only an item's
 //! [`Parser::parse_expr`] recurses. One subquery level is one
 //! [`Parser::read_simple_select`] frame, which holds a `Box` of the state
 //! and one value, and the [`Parser::parse_expr`] it calls; the work is in
-//! the steps around it, never on the recursion.
+//! the steps around it, never on the recursion. A FROM item's subquery is
+//! one [`Parser::read_from_subquery`] frame more, which holds its value,
+//! so the frame on every other subquery's recursion stays as it was.
 //!
-//! Measured (M3a-1, debug build, aarch64 macOS): the deepest nesting that
-//! parses and drops on a 256 KiB thread with the depth bound lifted, one
-//! child process per probe (`deepest_clause_nesting_on_a_small_stack`,
-//! ignored by default): 377 `(` levels (695 bytes a level) and 274 levels
-//! of `(SELECT (SELECT ...))` (956 bytes), both as before M3a-1; 273
-//! levels of a subquery in the WHERE, HAVING, GROUP BY or DISTINCT ON of a
-//! subquery (960 bytes a level, under the 1000 that `max_depth` levels
-//! allow, so each opens one level: decision D-c); 807 levels of `GROUPING
-//! SETS (GROUPING SETS (...))`, where only the drop recurses (324 bytes).
+//! Measured (M3a-2 on M3a-1, debug build, aarch64 macOS): the deepest
+//! nesting that parses and drops on a 256 KiB thread with the depth bound
+//! lifted, one child process per probe
+//! (`deepest_clause_nesting_on_a_small_stack`, ignored by default): 377
+//! `(` levels (695 bytes a level) and 270 levels of `(SELECT (SELECT
+//! ...))` (970 bytes; 274 and 956 at M3a-1, before the loop's FROM arm);
+//! 269 levels of a subquery in the WHERE, HAVING, GROUP BY or DISTINCT ON
+//! of a subquery (974 bytes a level, 960 at M3a-1, under the 1000 that
+//! `max_depth` levels allow, so each opens one level: decision D-c); 807
+//! levels of `GROUPING SETS (GROUPING SETS (...))`, where only the drop
+//! recurses (324 bytes). parser/from.rs measures the FROM shapes.
 //! At the default bound those stop at 256, 85, 127 and 256 levels
 //! (`deep_clause_nesting_fails_closed_on_a_small_stack`).
 //!
@@ -82,9 +89,10 @@
 //! [`Parser::clause_expr_start_error`] and [`Parser::after_clause_expr`].
 
 use super::expr::{self, ends_expression, Class};
+use super::from::{FromList, Step};
 use super::indirection::is_star;
 use super::names::{is_bare_col_label, is_col_id, is_col_label};
-use super::{is_keyword, offset_i32, Parser};
+use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -103,6 +111,8 @@ enum Phase {
     Targets,
     /// After the target list or a clause: the next clause, or the end.
     Clauses,
+    /// The FROM list ([`SimpleSelect::from`], parser/from.rs).
+    From,
     /// Where a `group_by_item` starts (in ROLLUP or CUBE an `a_expr`).
     GroupItem,
     /// After a `group_by_item`: `,`, the `)` of an open set, or the end of
@@ -118,6 +128,17 @@ enum Part {
     Where,
     Group,
     Having,
+    /// A TABLESAMPLE or REPEATABLE expression of a FROM item.
+    Sample,
+}
+
+/// What [`Parser::read_simple_select`]'s loop reads next, at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// An `a_expr` ([`Parser::parse_expr`]) for [`SimpleSelect::part`].
+    Expr,
+    /// A FROM item's `select_with_parens` ([`Parser::parse_subquery_operand`]).
+    Subquery,
 }
 
 /// The clause of `simple_select` read last: a clause may follow only one
@@ -127,6 +148,7 @@ enum Part {
 enum Stage {
     Targets,
     Into,
+    From,
     Where,
     Group,
     Having,
@@ -172,6 +194,9 @@ pub(super) struct SimpleSelect {
     /// `ResTarget`'s location.
     location: i32,
     into: Option<Box<IntoClause>>,
+    /// The FROM list being read.
+    from: Option<Box<FromList>>,
+    from_clause: Vec<Node>,
     where_clause: Option<Box<Node>>,
     group: Vec<Node>,
     group_distinct: bool,
@@ -208,6 +233,7 @@ pub(super) fn select_stmt(s: &mut SimpleSelect) -> Node {
         distinct_clause: s.distinct.take().unwrap_or_default(),
         into_clause: s.into.take(),
         target_list: std::mem::take(&mut s.list),
+        from_clause: std::mem::take(&mut s.from_clause),
         where_clause: s.where_clause.take(),
         group_clause: std::mem::take(&mut s.group),
         group_distinct: s.group_distinct,
@@ -282,47 +308,98 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     pub(super) fn read_simple_select(&mut self) -> Box<SimpleSelect> {
         let mut s = start_simple_select();
-        while self.select_step(&mut s) {
-            let val = self.parse_expr();
-            self.push_select_expr(&mut s, val);
+        while let Some(read) = self.select_step(&mut s) {
+            match read {
+                Read::Expr => {
+                    let val = self.parse_expr();
+                    self.push_select_expr(&mut s, val);
+                }
+                Read::Subquery => self.read_from_subquery(&mut s),
+            }
         }
         s
     }
 
-    /// Read on to the next expression (true: the caller parses it for
-    /// [`SimpleSelect::part`]); false once the `simple_select` ended or an
-    /// error waits.
+    /// Read on to the next part the caller reads ([`Read`]: an expression
+    /// for [`SimpleSelect::part`], or a FROM item's subquery); `None` once
+    /// the `simple_select` ended or an error waits.
     #[inline(never)]
-    fn select_step(&mut self, s: &mut SimpleSelect) -> bool {
+    fn select_step(&mut self, s: &mut SimpleSelect) -> Option<Read> {
         while !s.finished && s.error.is_none() {
             match self.select_next(s) {
-                Ok(true) => return true,
-                Ok(false) => {}
+                Ok(Some(read)) => return Some(read),
+                Ok(None) => {}
                 Err(e) => s.error = Some(e),
             }
         }
-        false
+        None
     }
 
     /// One step of [`Parser::select_step`], with `?`.
-    fn select_next(&mut self, s: &mut SimpleSelect) -> Result<bool> {
-        match s.phase {
+    fn select_next(&mut self, s: &mut SimpleSelect) -> Result<Option<Read>> {
+        let expr = match s.phase {
             Phase::Start => {
                 self.select_quantifier(s)?;
-                Ok(false)
+                false
             }
-            Phase::DistinctOn => self.clause_expr(s, Part::DistinctOn),
+            Phase::DistinctOn => self.clause_expr(s, Part::DistinctOn)?,
             Phase::Targets if s.done => {
                 s.phase = Phase::Clauses;
-                Ok(false)
+                false
             }
-            Phase::Targets => self.target_start(s),
-            Phase::Clauses => self.next_clause(s),
-            Phase::GroupItem => self.group_item_start(s),
+            Phase::Targets => self.target_start(s)?,
+            Phase::Clauses => self.next_clause(s)?,
+            Phase::From => return self.step_from_list(s),
+            Phase::GroupItem => self.group_item_start(s)?,
             Phase::AfterGroupItem => {
                 self.after_group_item(s)?;
-                Ok(false)
+                false
             }
+        };
+        Ok(expr.then_some(Read::Expr))
+    }
+
+    /// One step of the FROM list (parser/from.rs, [`Parser::next_from_part`]):
+    /// the part the caller reads next, or, once the list ended (at the end
+    /// of the `simple_select` or a clause keyword), its items into
+    /// [`SimpleSelect::from_clause`], each a child of the `SelectStmt`.
+    fn step_from_list(&mut self, s: &mut SimpleSelect) -> Result<Option<Read>> {
+        let Some(from) = s.from.as_mut() else {
+            return Err(internal(self.sql.len(), "a FROM step with no list"));
+        };
+        if !from.is_done() {
+            match self.next_from_part(from)? {
+                Some(Step::Subquery) => return Ok(Some(Read::Subquery)),
+                Some(Step::Expr) => {
+                    s.part = Part::Sample;
+                    return Ok(Some(Read::Expr));
+                }
+                None => {}
+            }
+        }
+        if from.is_done() {
+            let (items, tallest) = from.take_items();
+            s.from = None;
+            s.from_clause = items;
+            if let Some(height) = tallest {
+                s.child(height);
+            }
+            s.phase = Phase::Clauses;
+        }
+        Ok(None)
+    }
+
+    /// The `select_with_parens` of a FROM item at the cursor
+    /// ([`Parser::parse_subquery_operand`]), kept in the FROM list
+    /// (parser/from.rs, [`Parser::push_subselect`]) with its error. A frame
+    /// of its own, so [`Parser::read_simple_select`]'s frame, which is on
+    /// every subquery's recursion, holds no second value.
+    #[inline(never)]
+    fn read_from_subquery(&mut self, s: &mut SimpleSelect) {
+        let select = self.parse_subquery_operand();
+        match s.from.as_mut() {
+            Some(from) => self.push_subselect(from, select),
+            None => s.error = Some(internal(self.sql.len(), "a FROM subquery with no list")),
         }
     }
 
@@ -360,6 +437,12 @@ impl<'a> Parser<'a> {
             Part::Group => {
                 self.push_group_item(s, *val, height);
                 s.phase = Phase::AfterGroupItem;
+            }
+            Part::Sample => {
+                let Some(from) = s.from.as_mut() else {
+                    return Err(internal(self.sql.len(), "a TABLESAMPLE with no FROM list"));
+                };
+                return self.place_sample(from, val, height);
             }
         }
         s.after_expr = true;
@@ -441,10 +524,10 @@ impl<'a> Parser<'a> {
     /// it (false), or an expression's first token, which
     /// [`Parser::target_start_error`] checks (true). With the list still
     /// allowed to be empty, a built clause keyword ends it (`SELECT WHERE
-    /// b`, `SELECT ALL INTO x`): no target starts with one. A clause not
-    /// built yet goes to the expression reader there, which is Unsupported
-    /// at it as before M3a-1 (`SELECT FROM t`, `SELECT ALL FROM t`;
-    /// M3a-2 ends the list at FROM).
+    /// b`, `SELECT ALL INTO x`, and since M3a-2 `SELECT FROM t`,
+    /// `SELECT ALL FROM t`): no target starts with one. A clause not built
+    /// yet goes to the expression reader there, which is Unsupported at it
+    /// (`SELECT ORDER BY 1`).
     fn target_start(&mut self, s: &mut SimpleSelect) -> Result<bool> {
         let Some(token) = self.peek() else {
             // PostgreSQL: `SELECT 1,` is a syntax error at end of input.
@@ -706,15 +789,18 @@ impl<'a> Parser<'a> {
     /// `BETWEEN`, `COLLATE`, `IN`, `LIKE`, `ILIKE`, `SIMILAR TO`, and
     /// `OPERATOR(...)` in `qual_Op` / `subquery_Op`) is the alias only when
     /// the target ends right after it: before `,`, `;`, the end
-    /// (`SELECT 1 and, 2`), or a built clause keyword (`INTO`, `WHERE`,
-    /// `GROUP`, `HAVING`: reserved, so none continues the expression; the
-    /// oracle names the target `and` in `SELECT 1 and WHERE b`,
-    /// `SELECT 1 and GROUP BY a`, `SELECT 1 and HAVING b`,
-    /// `SELECT 1 and INTO x`, `is` in `SELECT 1 is INTO x`, `like` in
-    /// `SELECT 1 like WHERE b`): none of those rules ends at the keyword,
-    /// so the parser reduces it to a label. The oracle reads one before
-    /// every other clause keyword the same way (`SELECT 1 and FROM t`,
-    /// `SELECT 1 and UNION SELECT 1`, `SELECT 1 is ORDER BY 1`), but those
+    /// (`SELECT 1 and, 2`), or a built clause keyword (`INTO`, `FROM`,
+    /// `WHERE`, `GROUP`, `HAVING`: reserved, so none continues the
+    /// expression; the oracle names the target `and` in
+    /// `SELECT 1 and WHERE b`, `SELECT 1 and GROUP BY a`,
+    /// `SELECT 1 and HAVING b`, `SELECT 1 and INTO x`,
+    /// `SELECT 1 and FROM t` (M3a-2, and in `(SELECT 1 and FROM t)` and
+    /// `json_array(SELECT 1 and FROM t)`), `is` in `SELECT 1 is INTO x` and
+    /// `SELECT 1 is FROM t`, `like` in `SELECT 1 like WHERE b`): none of
+    /// those rules ends at the keyword, so the parser reduces it to a
+    /// label. The oracle reads one before every other clause keyword the
+    /// same way (`SELECT 1 and UNION SELECT 1`, `SELECT 1 is ORDER BY 1`),
+    /// but those
     /// clauses are not built, so the keyword stays Unsupported there, as
     /// before M3a-1; the slice that builds each clause adds it here. With
     /// anything else after it, it may continue the expression
@@ -796,8 +882,10 @@ impl<'a> Parser<'a> {
     /// `simple_select` ([`Parser::ends_target_list`]), or the next clause.
     /// A built clause is read when gram.y's order lets it follow
     /// [`SimpleSelect::stage`]: `INTO` right after the target list (an
-    /// empty one too: `SELECT INTO x`), then `WHERE`, `GROUP BY` and
-    /// `HAVING`, each at most once. Any other clause keyword is
+    /// empty one too: `SELECT INTO x`), then `FROM` (M3a-2: its list is
+    /// [`Phase::From`]'s, which ends at the end of the `simple_select` or a
+    /// clause keyword, so nothing else reaches here after it), `WHERE`,
+    /// `GROUP BY` and `HAVING`, each at most once. Any other clause keyword is
     /// [`Parser::clause_keyword_error`]'s; any other token after an
     /// expression [`Parser::after_clause_expr`]'s, and after an INTO name
     /// or a grouping set the oracle's syntax error at it (`SELECT a INTO x
@@ -825,6 +913,13 @@ impl<'a> Parser<'a> {
                 s.after_expr = false;
                 let into = self.read_into_clause()?;
                 s.into = Some(Box::new(into));
+                Ok(false)
+            }
+            Some(PgToken::From) if s.stage < Stage::From => {
+                s.stage = Stage::From;
+                s.after_expr = false;
+                s.from = Some(self.new_from_list());
+                s.phase = Phase::From;
                 Ok(false)
             }
             Some(PgToken::Where) if s.stage < Stage::Where => {
@@ -871,23 +966,23 @@ impl<'a> Parser<'a> {
     ///   `SELECT a HAVING b WHERE c`, `SELECT a WHERE b WHERE c`,
     ///   `SELECT a WHERE b INTO x`, `SELECT a INTO x INTO y`,
     ///   `SELECT a GROUP BY a GROUP BY b`, `SELECT a HAVING b GROUP BY a`,
-    ///   `SELECT a GROUP BY a INTO x`), and so `FROM` after `WHERE`,
-    ///   `GROUP BY` or `HAVING` (`SELECT a WHERE b FROM t`,
-    ///   `SELECT a HAVING b FROM t`);
+    ///   `SELECT a GROUP BY a INTO x`), and so `INTO` after `FROM` and
+    ///   `FROM` after `FROM`, `WHERE`, `GROUP BY` or `HAVING`
+    ///   (`SELECT a FROM t INTO x`, `SELECT a FROM t FROM u`,
+    ///   `SELECT a WHERE b FROM t`, `SELECT a FROM t HAVING b FROM u`);
     /// - else a clause not built yet, which takes at least one more token:
     ///   the end of input, `;` or a subquery's `)` right after it is a
-    ///   syntax error there (`SELECT 1 from`, `SELECT a WHERE b union`,
-    ///   `SELECT a WHERE b window`, `(SELECT 1 from)`); otherwise
-    ///   Unsupported at the keyword: `FROM` ([`Parser::unbuilt_from_clause`],
-    ///   parser/from.rs, M3a-2) and `WINDOW` ([`Parser::unbuilt_window_clause`],
-    ///   parser/window.rs, M3c-3) in their modules; `UNION`, `INTERSECT` and
+    ///   syntax error there (`SELECT a WHERE b union`,
+    ///   `SELECT a WHERE b window`, `SELECT a FROM t union`); otherwise
+    ///   Unsupported at the keyword: `WINDOW` ([`Parser::unbuilt_window_clause`],
+    ///   parser/window.rs, M3c-3) in its module; `UNION`, `INTERSECT` and
     ///   `EXCEPT` (M3c-1), and `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `FOR`
     ///   (M3c-2) here.
     fn clause_keyword_error(&self, token: &Token, stage: Stage) -> Error {
         let out_of_order = match token.kind {
             TokenKind::Keyword { token: id, .. } => match id {
                 PgToken::Into => true,
-                PgToken::From => stage > Stage::Into,
+                PgToken::From => stage >= Stage::From,
                 PgToken::Where => stage >= Stage::Where,
                 PgToken::GroupP => stage >= Stage::Group,
                 PgToken::Having => stage >= Stage::Having,
@@ -903,9 +998,6 @@ impl<'a> Parser<'a> {
             Some(next) if next.kind == TokenKind::Semicolon => return self.syntax(Some(next)),
             Some(next) if self.closes_subquery(next) => return self.syntax(Some(next)),
             Some(_) => {}
-        }
-        if is_keyword(token, PgToken::From) {
-            return self.unbuilt_from_clause(token);
         }
         if is_keyword(token, PgToken::Window) {
             return self.unbuilt_window_clause(token);
@@ -991,7 +1083,7 @@ impl<'a> Parser<'a> {
     /// (`OPERATOR (`, or `(` after a keyword that is no function name:
     /// `DISTINCT ON (between(k))`, which the oracle rejects at the `(`),
     /// so it is Unsupported.
-    fn after_clause_expr(&self, token: &Token) -> Error {
+    pub(super) fn after_clause_expr(&self, token: &Token) -> Error {
         let next = self.tokens.get(self.pos + 1);
         let label_end = next.is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
@@ -1296,6 +1388,8 @@ fn start_simple_select() -> Box<SimpleSelect> {
         list: Vec::new(),
         location: 0,
         into: None,
+        from: None,
+        from_clause: Vec::new(),
         where_clause: None,
         group: Vec::new(),
         group_distinct: false,
@@ -1321,17 +1415,22 @@ fn grouping_set(kind: GroupingSetKind, content: Vec<Node>, location: i32) -> Nod
 }
 
 /// Whether `token` is a clause keyword ([`SELECT_CLAUSES`]).
-fn is_select_clause(token: &Token) -> bool {
+pub(super) fn is_select_clause(token: &Token) -> bool {
     matches!(token.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
 }
 
-/// Whether `token` starts a clause that [`Parser::next_clause`] reads
-/// (M3a-1): `INTO`, `WHERE`, `GROUP` and `HAVING`. It ends a target list.
+/// Whether `token` starts a clause that [`Parser::next_clause`] reads:
+/// `INTO`, `WHERE`, `GROUP` and `HAVING` (M3a-1), `FROM` (M3a-2). It ends
+/// a target list.
 fn is_built_clause(token: &Token) -> bool {
     matches!(
         token.kind,
         TokenKind::Keyword {
-            token: PgToken::Into | PgToken::Where | PgToken::GroupP | PgToken::Having,
+            token: PgToken::Into
+                | PgToken::From
+                | PgToken::Where
+                | PgToken::GroupP
+                | PgToken::Having,
             ..
         }
     )
@@ -1773,13 +1872,13 @@ mod tests {
     }
 
     /// What a later slice builds stays Unsupported at its first token: a
-    /// subscript in an INTO name, FROM (M3a-2), WINDOW (M3c-3), a set
-    /// operation (M3c-1) and ORDER BY (M3c-2) after a built clause.
+    /// subscript in an INTO name, WINDOW (M3c-3), a set operation (M3c-1)
+    /// and ORDER BY (M3c-2) after a built clause (a FROM list too).
     #[test]
     fn unbuilt_clauses_after_a_clause_are_unsupported() {
         for (sql, offset) in [
             ("SELECT a INTO x[1]", 15),
-            ("SELECT a INTO x FROM t", 16),
+            ("SELECT a INTO x FROM t WINDOW w AS ()", 23),
             ("SELECT a WHERE b ORDER BY a", 17),
             ("SELECT a WHERE b WINDOW w AS ()", 17),
             ("SELECT a GROUP BY b UNION SELECT 1", 20),
