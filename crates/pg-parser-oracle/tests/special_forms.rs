@@ -246,6 +246,8 @@ const NO_CALL_CONTEXTS: &[&str] = &[
     "token in a CASE expression",
     "token inside parentheses",
     "token inside brackets",
+    // M3a-1: a WHERE, HAVING, GROUP BY or DISTINCT ON expression.
+    "token after a clause expression",
     "token in a SQL-syntax function",
     "token in an XML function",
     "token in a SQL/JSON expression",

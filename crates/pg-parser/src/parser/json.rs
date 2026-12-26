@@ -40,7 +40,7 @@
 //! - `JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING ...])`:
 //!   `JsonArrayQueryConstructor`, `absent_on_null` true, over the seed
 //!   SELECT only (`SELECT` and a target list, read by
-//!   [`Parser::read_targets`] with [`Parser::json_query`] set, so `FORMAT
+//!   [`Parser::read_simple_select`] with [`Parser::json_query`] set, so `FORMAT
 //!   JSON` and `RETURNING` end the list as its `)` does). `TABLE`, `WITH`
 //!   and `VALUES (` there, a FROM or any other clause in it, and a
 //!   `select_with_parens` first element that a set operation or a clause
@@ -129,7 +129,7 @@
 //! `JsonValueExpr`, the `JsonBehavior`s and the `JsonOutput` are no
 //! Nodes). Past `max_depth`
 //! the form is RecursionLimit at its keyword. Every expression is one
-//! [`Parser::parse_expr`] (the query one [`Parser::read_targets`]) from the
+//! [`Parser::parse_expr`] (the query one [`Parser::read_simple_select`]) from the
 //! loop of [`Parser::parse_json_expr`], whose state is on the heap
 //! ([`Json`]); the work is in [`Parser::json_step`],
 //! [`Parser::push_json_item`] and [`Parser::finish_json`], never on the
@@ -161,7 +161,7 @@ use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_col_label, is_type_function_name};
 use super::sort::SortList;
 use super::sublink::{bare_select, starts_select, AFTER_INNER_SELECT};
-use super::{internal, is_keyword, offset_i32, select_stmt, Parser, Targets};
+use super::{internal, is_keyword, offset_i32, select_stmt, Parser, SimpleSelect};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -271,7 +271,7 @@ enum Stage {
 enum Next {
     /// One [`Parser::parse_expr`], for [`Parser::push_json_item`].
     Expr,
-    /// The query's target list ([`Parser::read_targets`]), for
+    /// The query's target list ([`Parser::read_simple_select`]), for
     /// [`Parser::push_json_select`].
     Select,
     /// The form is read, or an error waits.
@@ -520,7 +520,7 @@ impl Parser<'_> {
     /// or `JSON_VALUE`, before `(`; then zero or more `:: Typename`.
     ///
     /// **Stack.** One level is this frame and one [`Parser::parse_expr`]
-    /// (or [`Parser::read_targets`]); see the module docs.
+    /// (or [`Parser::read_simple_select`]); see the module docs.
     #[inline(never)]
     pub(super) fn parse_json_expr(&mut self) -> Result<Box<Node>> {
         let mut json = self.open_json();
@@ -531,7 +531,7 @@ impl Parser<'_> {
                     self.push_json_item(&mut json, item);
                 }
                 Next::Select => {
-                    let mut targets = self.read_targets();
+                    let mut targets = self.read_simple_select();
                     self.push_json_select(&mut json, &mut targets);
                 }
                 Next::Done => break,
@@ -616,19 +616,15 @@ impl Parser<'_> {
     /// `SelectStmt` (two higher than its tallest target, a leaf with none),
     /// or its error.
     #[inline(never)]
-    fn push_json_select(&mut self, json: &mut Json, targets: &mut Targets) {
+    fn push_json_select(&mut self, json: &mut Json, targets: &mut SimpleSelect) {
         (self.subquery, self.json_query) = json.outer;
         if let Some(e) = targets.error.take() {
             json.error = Some(e);
             return;
         }
-        let height = if targets.list.is_empty() {
-            0
-        } else {
-            targets.tallest + 2
-        };
+        let height = targets.height();
         json.tallest = json.tallest.max(height);
-        json.query = Some(Box::new(select_stmt(std::mem::take(&mut targets.list))));
+        json.query = Some(Box::new(select_stmt(targets)));
         json.stage = Stage::Query;
     }
 

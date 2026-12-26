@@ -39,18 +39,18 @@ context:total unsupported=84
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:from-relation unsupported=18
-operand:from-list-joins unsupported=2207
+operand:from-list-joins unsupported=2212
 operand:from-alias-columns unsupported=988
-operand:from-tablesample unsupported=4342
+operand:from-tablesample unsupported=4352
 operand:from-subquery unsupported=510
 operand:from-lateral unsupported=510
-operand:from-join-on unsupported=2207
+operand:from-join-on unsupported=2212
 operand:from-join-using unsupported=988
-operand:from-join-parens unsupported=2665
-operand:from-unnest-ordinality unsupported=5330
-operand:from-rows-from unsupported=2665
-operand:from-values unsupported=4342
-operand:total unsupported=26772
+operand:from-join-parens unsupported=2670
+operand:from-unnest-ordinality unsupported=5340
+operand:from-rows-from unsupported=2670
+operand:from-values unsupported=4352
+operand:total unsupported=26822
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:from-relation unsupported=1964
