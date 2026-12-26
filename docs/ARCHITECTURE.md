@@ -81,11 +81,16 @@ crates/pg-parser/src/
 │   ├── json.rs            # [M2e-10/11/12] JSON_OBJECT, JSON_ARRAY, json_aggregate_func, JSON(), JSON_SCALAR, JSON_SERIALIZE, JSON_QUERY/EXISTS/VALUE (gram.y 15934 to 16081, 17030), IS JSON (15221)
 │   ├── select.rs          # [M3] SELECT / VALUES / TABLE / set ops / WITH [RECURSIVE] / FROM / JOIN / LATERAL / GROUPING SETS / WINDOW / ORDER / LIMIT / FETCH / FOR UPDATE
 │   ├── dml.rs             # [M3] INSERT / ON CONFLICT / OVERRIDING / UPDATE / DELETE / MERGE / RETURNING
-│   ├── ddl_table.rs       # [M4] CREATE/ALTER/DROP TABLE, IDENTITY, GENERATED, PARTITION, CTAS
-│   ├── ddl_schema.rs      # [M4] SCHEMA, VIEW, MATERIALIZED VIEW, INDEX, SEQUENCE, TYPE/ENUM/DOMAIN, EXTENSION
-│   ├── ddl_func.rs        # [M4] FUNCTION, PROCEDURE, TRIGGER, AGGREGATE, OPERATOR, CAST
-│   ├── ddl_security.rs    # [M4] ROLE/USER, GRANT/REVOKE, POLICY (RLS), ALTER DEFAULT PRIVILEGES, SECURITY LABEL
-│   └── utility.rs         # [M4] BEGIN/COMMIT/ROLLBACK/SAVEPOINT, SET/SHOW/RESET, EXPLAIN, COPY, DO, TRUNCATE, COMMENT, LISTEN/NOTIFY, PREPARE/EXECUTE, DISCARD, LOCK, VACUUM/ANALYZE, CALL
+│   └── ddl/               # [M4a] every statement but SELECT; parse_stmt routes here
+│       ├── mod.rs         # [M4a-0] router by leading keywords, the fail-closed contract (Ok only at `;` or end)
+│       ├── common.rs      # [M4a-0] shared: tokens, CREATE head, names, RangeVar, RoleSpec, constants, DefElem lists, Typename, DDL expressions
+│       ├── signature.rs   # [M4a-0] shared: func_args, func_arg, func_args_with_defaults, function_with_argtypes (ObjectWithArgs)
+│       ├── set.rs         # [M4a-0] shared: generic SET/RESET core (var_name, var_list, SetResetClause, FunctionSetResetClause)
+│       ├── utility.rs     # [M4a] SET/RESET/SHOW, DISCARD, transactions, LISTEN/NOTIFY, DO, CALL, TRUNCATE, LOCK, VACUUM/ANALYZE, COMMENT, cursors, REINDEX, CLUSTER
+│       ├── security.rs    # [M4a] ROLE/USER/GROUP, GRANT/REVOKE, POLICY (RLS), ALTER DEFAULT PRIVILEGES, SECURITY LABEL, REASSIGN/DROP OWNED
+│       ├── schema_obj.rs  # [M4a] SCHEMA, INDEX, SEQUENCE, TYPE/DOMAIN, EXTENSION and the other catalog objects; every generic DROP (DropStmt)
+│       ├── table.rs       # [M4a] CREATE/ALTER [FOREIGN] TABLE: columns, constraints, IDENTITY, GENERATED, PARTITION (CTAS is Wave 2)
+│       └── routine.rs     # [M4a] FUNCTION, PROCEDURE, AGGREGATE, OPERATOR, CAST, TRANSFORM, TRIGGER, EVENT TRIGGER, LANGUAGE, RULE
 ├── plpgsql/
 │   ├── mod.rs             # [M5] parse_plpgsql entry point + canonical PLpgSQL_function AST (matching pg_query::parse_plpgsql JSON)
 │   ├── lexer.rs           # [M5] PL/pgSQL scanner (#option/#variable_conflict, <<label>>, :=, SQL sub-slices)
