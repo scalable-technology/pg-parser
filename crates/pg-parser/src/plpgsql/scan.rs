@@ -34,12 +34,12 @@ impl<'a> Scan<'a> {
             ) {
                 let clause =
                     lookahead::unicode_escape(&core, index, |token| base_string(token, sql))?;
-                let value = if token.kind == TokenKind::UnicodeQuotedIdent {
-                    unicode::uident(text, clause.escape, start)?
+                if token.kind == TokenKind::UnicodeQuotedIdent {
+                    let value = unicode::uident(text, clause.escape, start)?;
+                    decoded.push((tokens.len(), value));
                 } else {
-                    unicode::usconst(text, clause.escape, start)?
-                };
-                decoded.push((tokens.len(), value));
+                    unicode::usconst(text, clause.escape, start)?;
+                }
                 next += clause.consumed;
                 if let Some(last) = core.get(next.saturating_sub(1)) {
                     token.span.end = last.span.end;
@@ -105,16 +105,22 @@ impl<'a> Scan<'a> {
         }
     }
 
-    pub(super) fn string(&self, index: usize) -> Result<String> {
+    pub(super) fn is_sconst(&self, index: usize) -> bool {
+        self.tokens.get(index).is_some_and(|token| {
+            matches!(
+                token.kind,
+                TokenKind::StringLiteral
+                    | TokenKind::EscapeStringLiteral
+                    | TokenKind::DollarQuotedString
+            )
+        })
+    }
+
+    pub(super) fn sconst(&self, index: usize) -> Result<String> {
         let token = self
             .tokens
             .get(index)
             .ok_or_else(|| self.error(index, "expected a string literal"))?;
-        if token.kind == TokenKind::UnicodeStringLiteral {
-            return self
-                .decoded(index)
-                .ok_or_else(|| self.error(index, "invalid Unicode string"));
-        }
         base_string(token, self.sql)
     }
 

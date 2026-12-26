@@ -244,8 +244,8 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    fn string(&mut self) -> Result<String> {
-        let string = self.scan.string(self.pos)?;
+    fn sconst(&mut self) -> Result<String> {
+        let string = self.scan.sconst(self.pos)?;
         self.bump()?;
         Ok(string)
     }

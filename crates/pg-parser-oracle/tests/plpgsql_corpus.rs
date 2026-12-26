@@ -5,7 +5,7 @@
 //! Defaults to `$HOME/Sites`; override with `PG_PARSER_CORPUS_ROOT`, or override
 //! individual checkouts with `PG_PARSER_EVERYDB_ROOT`,
 //! `PG_PARSER_EVERYSCHEMA_ROOT`, and `PG_PARSER_JSML_ROOT`.
-//! Only tracked SQL, SLT, and (for JSML) SQL fences in Markdown/JMD are read.
+//! The private sweep reads only tracked SQL, SLT, and SQL fences in JSML.
 //! No private text, paths, JSON, or parser errors are printed or saved.
 
 use pg_query::{protobuf::Node, NodeEnum};
@@ -115,27 +115,35 @@ fn public_authored_corpus_is_nonempty_and_equal() {
 
 #[test]
 fn public_repository_corpus_is_nonempty_and_equal() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repository root");
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/plpgsql")];
     let mut counts = Counts::default();
-    for file in tracked_files(&root, false)
-        .into_iter()
-        .filter(|path| path.starts_with(root.join("corpus/plpgsql")))
-    {
-        let text = std::fs::read_to_string(&file).expect("public UTF-8 corpus");
-        let blocks = if file.extension().is_some_and(|ext| ext == "slt") {
-            pg_parser_oracle::slt::extract_slt(&text)
-                .into_iter()
-                .map(|block| block.sql)
-                .collect()
-        } else {
-            vec![text]
-        };
-        for block in blocks {
-            for sql in envelopes(&block) {
-                counts.add(classify(sql));
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("public corpus directory") {
+            let entry = entry.expect("public corpus entry");
+            let kind = entry.file_type().expect("public corpus entry type");
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let blocks = match path.extension().and_then(|ext| ext.to_str()) {
+                Some("sql") => vec![std::fs::read_to_string(path).expect("public SQL fixture")],
+                Some("slt") => {
+                    let text = std::fs::read_to_string(path).expect("public SLT fixture");
+                    pg_parser_oracle::slt::extract_slt(&text)
+                        .into_iter()
+                        .map(|block| block.sql)
+                        .collect()
+                }
+                _ => continue,
+            };
+            for block in blocks {
+                for sql in envelopes(&block) {
+                    counts.add(classify(sql));
+                }
             }
         }
     }
@@ -144,6 +152,26 @@ fn public_repository_corpus_is_nonempty_and_equal() {
     assert!(
         counts.clean(),
         "public repository parity failed: {counts:?}"
+    );
+}
+
+#[test]
+fn public_repository_corpus_works_without_git() {
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "public_repository_corpus_is_nonempty_and_equal",
+            "--nocapture",
+        ])
+        .env("PATH", "")
+        .env("GIT_DIR", "missing-git-directory")
+        .output()
+        .expect("run the public corpus check without Git");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("plpgsql[public-repository]"),
+        "{stdout}\n{stderr}"
     );
 }
 

@@ -321,9 +321,6 @@ impl<'a> Parser<'a> {
 
     fn query_target(&mut self, target: Option<usize>, line: i64) -> Result<J> {
         let id = self.for_target(target, line)?;
-        if self.datum(id)?.constant {
-            return Err(self.error("cannot assign a FOR target declared CONSTANT"));
-        }
         self.datum_json(id)
     }
 
@@ -334,7 +331,10 @@ impl<'a> Parser<'a> {
                 handlers,
                 current,
             } => {
-                if statements.is_none() && self.at("exception") {
+                if self.at("exception") {
+                    if statements.is_some() {
+                        return Err(self.error("a block can have only one EXCEPTION section"));
+                    }
                     let line = self.line();
                     self.bump()?;
                     for name in ["sqlstate", "sqlerrm"] {
@@ -591,7 +591,7 @@ impl<'a> Parser<'a> {
         loop {
             let mut name = self.name()?;
             if name == "sqlstate" {
-                name = self.string()?;
+                name = self.sconst()?;
                 if name.len() != 5
                     || !name
                         .bytes()

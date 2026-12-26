@@ -119,7 +119,11 @@ impl Parser<'_> {
     /// before the loop's statements, so its index appears in datum order.
     pub(super) fn for_target(&mut self, id: Option<usize>, line: i64) -> Result<usize> {
         let id = id.ok_or_else(|| self.error("query FOR requires a record or scalar variable"))?;
-        if matches!(self.datum(id)?.kind, Kind::Record | Kind::Row) {
+        let datum = self.datum(id)?;
+        if datum.constant {
+            return Err(self.error(format!("variable \"{}\" is declared CONSTANT", datum.name)));
+        }
+        if matches!(datum.kind, Kind::Record | Kind::Row) {
             if self.at(",") {
                 return Err(self.error("a record cannot be part of a scalar list"));
             }

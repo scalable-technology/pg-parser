@@ -350,6 +350,32 @@ impl Cursor<'_> {
             if self.eat("local") || self.eat("default") {
                 return Ok(());
             }
+            if self.eat("interval") {
+                let has_precision = self.punct(K::LParen);
+                if has_precision {
+                    if !self.peek().is_some_and(|atom| {
+                        atom.token.kind == K::IntegerLiteral
+                            && crate::values::numbers::integer(atom.token.text(self.sql)).is_some()
+                    }) {
+                        return Err(self.err());
+                    }
+                    self.pos += 1;
+                    if !self.punct(K::RParen) {
+                        return Err(self.err());
+                    }
+                }
+                self.string()?;
+                if !has_precision {
+                    if self.eat("hour") {
+                        if self.eat("to") {
+                            self.need("minute")?;
+                        }
+                    } else {
+                        self.eat("minute");
+                    }
+                }
+                return Ok(());
+            }
             if self.peek().is_some_and(is_string) {
                 self.string()?;
                 return Ok(());

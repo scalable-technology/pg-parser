@@ -11,6 +11,12 @@ const EXPR: i64 = 2;
 impl<'a> Parser<'a> {
     /// Parse one simple statement, including its terminating semicolon.
     pub(super) fn simple(&mut self) -> Result<J> {
+        if self.at(";") {
+            return Err(self.error("empty PL/pgSQL statement"));
+        }
+        if self.at("#") {
+            return Err(self.error("compiler directives must precede the block"));
+        }
         let lineno = self.line();
         // The PL scanner gives assignment syntax priority over unreserved
         // statement keywords. Reserved PL keywords cannot name a variable.
@@ -570,8 +576,8 @@ impl<'a> Parser<'a> {
                 level = value;
                 self.bump()?;
             }
-            if string_token(self.text()) {
-                let text = self.string()?;
+            if self.scan.is_sconst(self.pos) {
+                let text = self.sconst()?;
                 while self.eat(",") {
                     params.push(self.simple_expression(&[",", ";", "using"])?);
                 }
@@ -581,7 +587,7 @@ impl<'a> Parser<'a> {
                 message = text.into();
             } else if !self.at("using") {
                 let condition = if self.eat("sqlstate") {
-                    let code = self.string()?;
+                    let code = self.sconst()?;
                     if !sqlstate(&code) {
                         return Err(self.error("invalid SQLSTATE code"));
                     }
@@ -654,6 +660,7 @@ impl<'a> Parser<'a> {
 
     fn simple_execsql(&mut self, lineno: i64) -> Result<J> {
         let start = self.offset();
+        let parenthesized = self.at("(");
         let import = self.at("import");
         let create = self.at("create");
         let mut head = Vec::new();
@@ -669,6 +676,9 @@ impl<'a> Parser<'a> {
         while !(self.at(";") && parens == 0 && blocks == 0) {
             if self.text().is_empty() {
                 return Err(self.error("unexpected end of SQL statement"));
+            }
+            if parenthesized && parens == 0 && self.at(":=") {
+                return Err(self.error("a parenthesized query cannot be an assignment target"));
             }
             if self.pos >= reference_end {
                 let (_, consumed) = self.resolve_reference(self.pos)?;
@@ -735,6 +745,9 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| self.error("invalid SQL span"))?
                 .to_owned()
         };
+        if query.trim().is_empty() {
+            return Err(self.error("missing SQL statement"));
+        }
         let sqlstmt = self.expr(query.trim_end_matches(sql_space), SQL)?;
         Ok(self.tree.node(
             "PLpgSQL_stmt_execsql",
@@ -767,15 +780,6 @@ fn cursor_argument_label(name: &str) -> String {
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
-}
-
-fn string_token(text: &str) -> bool {
-    text.starts_with('\'')
-        || text.starts_with("E'")
-        || text.starts_with("e'")
-        || text.starts_with("U&'")
-        || text.starts_with("u&'")
-        || (text.starts_with('$') && text.get(1..).is_some_and(|tail| tail.contains('$')))
 }
 
 fn sqlstate(code: &str) -> bool {
