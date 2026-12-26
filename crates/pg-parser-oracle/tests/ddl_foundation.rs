@@ -172,16 +172,9 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "DROP OWNED BY a",
         "CREATE USER MAPPING FOR a SERVER s",
         // schema_obj
-        "CREATE SCHEMA a",
-        "CREATE UNIQUE INDEX i ON t (a)",
-        "CREATE TEMP SEQUENCE s",
-        "CREATE TYPE t AS ENUM ('a')",
-        "DROP TABLE a",
-        "DROP VIEW v",
         "ALTER VIEW v RENAME TO w",
         "CREATE FOREIGN DATA WRAPPER w",
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
-        "REFRESH MATERIALIZED VIEW v",
         // table
         "CREATE TABLE t (a int)",
         "CREATE TEMP TABLE t (a int)",

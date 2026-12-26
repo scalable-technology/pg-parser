@@ -13,10 +13,6 @@
 //! `List` of `String`s); `NO MAXVALUE`, `NO MINVALUE`, `RESTART`,
 //! `LOGGED` and `UNLOGGED` have no argument.
 
-// The sequence statements (schema_obj.rs) and identity columns (table.rs)
-// call these; until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::super::{is_keyword, offset_i32, Parser};
 use super::common::{def_elem_node, is_op, keyword_id, list_node, make_def_elem};
 use crate::error::Result;
