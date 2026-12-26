@@ -11,8 +11,10 @@
 //! - a mutation sweep over every corpus statement: each truncation at a
 //!   token boundary (and each completed with a few tokens, since a sweep
 //!   of prefixes alone cannot see a false accept), each single-token
-//!   deletion, duplication and adjacent swap, all classified: zero
-//!   mismatch, fail-open and oracle-error.
+//!   deletion, duplication, adjacent swap, replacement and insertion;
+//!   and a sweep that puts each keyword of this grammar in place of
+//!   every token. All classified: zero mismatch, fail-open and
+//!   oracle-error.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -299,20 +301,140 @@ fn mutants(sql: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The statements of the corpus files the sweeps mutate (up to 400
+/// bytes, to keep the sweeps fast).
+fn sweep_sources() -> Vec<String> {
+    FILES
+        .iter()
+        .flat_map(|rel| units(rel))
+        .filter(|unit| unit.len() <= 400)
+        .collect()
+}
+
 /// The mutation sweep (module docs) over every statement of the corpus
-/// files, on worker threads with big stacks (the comparison recurses).
+/// files.
 #[test]
 fn mutation_sweep_finds_no_mismatch_or_fail_open() {
     let mut all = BTreeSet::new();
-    for rel in FILES {
-        for unit in units(rel) {
-            if unit.len() <= 400 {
-                mutants(&unit, &mut all);
+    for unit in sweep_sources() {
+        mutants(&unit, &mut all);
+    }
+    run_sweep("mutation sweep", all, 100_000);
+}
+
+/// The keywords and tokens of these statements' grammar, each put in
+/// place of every token of every corpus statement: a wrong keyword where
+/// another is expected is where a hand-written parser accepts too much.
+const KEYWORDS: [&str; 82] = [
+    "ADD",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "AS",
+    "ATTACH",
+    "BY",
+    "CASCADE",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "COMPRESSION",
+    "CONCURRENTLY",
+    "CONSTRAINT",
+    "CREATE",
+    "DATA",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DEPENDS",
+    "DETACH",
+    "DISABLE",
+    "DROP",
+    "ENABLE",
+    "EXCLUDE",
+    "EXISTS",
+    "EXPRESSION",
+    "FINALIZE",
+    "FOR",
+    "FORCE",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "IDENTITY",
+    "IF",
+    "IMMEDIATE",
+    "IN",
+    "INCLUDE",
+    "INCLUDING",
+    "INDEX",
+    "INHERIT",
+    "INHERITS",
+    "INITIALLY",
+    "KEY",
+    "LEVEL",
+    "LIKE",
+    "MATCH",
+    "NO",
+    "NOT",
+    "NULL",
+    "OF",
+    "ON",
+    "ONLY",
+    "OPTIONS",
+    "OWNER",
+    "PARTITION",
+    "PRIMARY",
+    "REFERENCES",
+    "RENAME",
+    "REPLICA",
+    "RESET",
+    "RESTART",
+    "ROW",
+    "SCHEMA",
+    "SECURITY",
+    "SET",
+    "STORAGE",
+    "STORED",
+    "TABLE",
+    "TEMP",
+    "TO",
+    "TYPE",
+    "UNIQUE",
+    "USING",
+    "VALID",
+    "VALUES",
+    "WITH",
+    "WITHOUT",
+    "'s'",
+];
+
+/// Each token of each corpus statement replaced by each of [`KEYWORDS`].
+#[test]
+fn keyword_substitution_sweep_finds_no_mismatch_or_fail_open() {
+    let mut all = BTreeSet::new();
+    for unit in sweep_sources() {
+        let spans = token_spans(&unit);
+        for &(start, end) in &spans {
+            let (before, after) = (
+                unit.get(..start).unwrap_or(""),
+                unit.get(end..).unwrap_or(""),
+            );
+            for k in KEYWORDS {
+                all.insert(format!("{before}{k}{after}"));
             }
         }
     }
+    run_sweep("keyword substitution sweep", all, 200_000);
+}
+
+/// Classify every mutant of `all` on worker threads with big stacks (the
+/// comparison recurses), print the bucket counts, and fail on any
+/// mismatch, fail-open or oracle-error. At least `min` mutants.
+fn run_sweep(name: &str, all: BTreeSet<String>, min: usize) {
     let all: Vec<String> = all.into_iter().collect();
-    assert!(all.len() > 100_000, "{} mutants", all.len());
+    assert!(all.len() > min, "{} mutants", all.len());
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
@@ -340,7 +462,7 @@ fn mutation_sweep_finds_no_mismatch_or_fail_open() {
         }
         failures.extend(f);
     }
-    println!("mutation sweep: {} mutants", all.len());
+    println!("{name}: {} mutants", all.len());
     for (bucket, n) in &counts {
         println!("  {bucket}: {n}");
     }
@@ -348,7 +470,7 @@ fn mutation_sweep_finds_no_mismatch_or_fail_open() {
         println!("FAIL {f}");
     }
     assert!(failures.is_empty(), "{} failures", failures.len());
-    assert!(counts.get("equal").copied().unwrap_or_default() > 10_000);
+    assert!(counts.get("equal").copied().unwrap_or_default() > min / 2);
 }
 
 /// Classify each mutant; the bucket counts and the failures.

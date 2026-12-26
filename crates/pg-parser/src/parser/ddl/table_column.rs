@@ -519,7 +519,7 @@ impl Parser<'_> {
     /// (A private workaround: the shared `parse_b_expr` needs a mode for
     /// this, reported for parser/operators.rs.)
     fn table_default_b_expr(&mut self) -> Result<Box<Node>> {
-        let start = self.pos;
+        let (start, depth) = (self.pos, self.depth);
         let first = self.parse_b_expr();
         let Err(Error::Syntax { offset, .. }) = &first else {
             return first;
@@ -554,10 +554,16 @@ impl Parser<'_> {
                 .get(end)
                 .map_or(Span::new(offset, offset), |t| t.span),
         });
+        // The decoded `U&` values of just these tokens (the list is in
+        // token order), re-indexed from the copy's start: a binary search,
+        // never a scan of every `U&` token in the input.
+        let from = self.unicode.partition_point(|(i, _)| *i < start);
+        let to = self.unicode.partition_point(|(i, _)| *i < end);
         let unicode: Vec<(usize, String)> = self
             .unicode
+            .get(from..to)
+            .unwrap_or_default()
             .iter()
-            .filter(|(i, _)| (start..end).contains(i))
             .map(|(i, value)| (i - start, value.clone()))
             .collect();
         let mut sub = Parser {
@@ -565,7 +571,7 @@ impl Parser<'_> {
             tokens: &tokens,
             unicode: &unicode,
             pos: 0,
-            depth: self.depth,
+            depth,
             max_depth: self.max_depth,
             height: 0,
             subquery: None,
@@ -585,7 +591,10 @@ impl Parser<'_> {
                 None => self.syntax(None),
             });
         }
+        // The failed first read left its levels open (an error ends a
+        // parse); this one closed them all.
         self.pos = end;
+        self.depth = depth;
         self.height = sub.height;
         Ok(expr)
     }
