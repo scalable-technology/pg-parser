@@ -320,14 +320,11 @@ impl<'a> Parser<'a> {
     }
 
     fn validate(&self, sql: &str, mode: i64) -> Result<()> {
-        let wrapped;
-        let sql = if mode == 2 {
-            wrapped = format!("SELECT {sql}");
-            wrapped.as_str()
+        if mode == 2 {
+            crate::parser::parse_plpgsql_expr(sql)
         } else {
-            sql
-        };
-        crate::parse(sql).map(|_| ())
+            crate::parse(sql).map(|_| ())
+        }
     }
 
     fn expr(&mut self, sql: &str, mode: i64) -> Result<J> {

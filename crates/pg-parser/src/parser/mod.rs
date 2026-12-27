@@ -275,6 +275,40 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     })
 }
 
+/// Validate a PL/pgSQL expression (`RAW_PARSE_PLPGSQL_EXPR`, PG17
+/// `gram.y:17397`): `opt_distinct_clause opt_target_list from_clause
+/// where_clause group_clause having_clause window_clause opt_sort_clause
+/// opt_select_limit opt_for_locking_clause`.
+///
+/// Unlike top-level `SELECT`, this rejects `INTO`, set operations
+/// (`UNION`/`INTERSECT`/`EXCEPT`), and `FOR <lock>` before
+/// `LIMIT`/`OFFSET`/`FETCH`.
+pub(crate) fn parse_plpgsql_expr(sql: &str) -> Result<()> {
+    let wrapped = format!("SELECT {sql}");
+    crate::input::reject_nul(&wrapped)?;
+    crate::input::reject_oversized(&wrapped)?;
+    let base = base_tokens(&wrapped)?;
+    let mut parser = Parser {
+        sql: &wrapped,
+        tokens: &base.tokens,
+        unicode: &base.unicode,
+        pos: 0,
+        depth: 0,
+        max_depth: ParserOptions::default().max_depth,
+        height: 0,
+        subquery: None,
+        c_expr_at: None,
+        json_query: None,
+        insert_source: None,
+        query_with_suffix: None,
+        assignment_copies: 0,
+        last_operand: (usize::MAX, usize::MAX),
+        last_cast: usize::MAX,
+        windowless: None,
+    };
+    parser.parse_plpgsql_expr_body()
+}
+
 /// The tokens `base_yylex` (parser.c) hands the grammar, and the values of
 /// its `U&` tokens.
 struct BaseTokens {
@@ -1226,8 +1260,8 @@ mod tests {
     }
 
     /// parse() and parse_with_options() return the wrapper, and its
-    /// `protobuf` field is the tree on its own: the shape everydb reads as
-    /// `pg_query::parse(sql)?.protobuf.stmts`.
+    /// `protobuf` field is the tree on its own: the shape `pg_query` callers
+    /// read as `parse(sql)?.protobuf.stmts`.
     #[test]
     fn parse_returns_the_wrapper_around_the_tree() {
         let sql = "SELECT 1, a AS b; select x";

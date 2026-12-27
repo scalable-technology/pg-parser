@@ -9,7 +9,7 @@
 //! them.
 //!
 //! `ENABLE`, `DISABLE`, `FORCE` and `NO FORCE ROW LEVEL SECURITY` are part
-//! of everydb's security perimeter: each is its own `subtype`, matched by
+//! of the RLS security perimeter: each is its own `subtype`, matched by
 //! its exact keyword sequence.
 
 use super::super::super::names::is_col_id;

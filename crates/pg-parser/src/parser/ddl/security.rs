@@ -4,8 +4,8 @@
 //! DEFAULT PRIVILEGES`; `REASSIGN OWNED`; `DROP OWNED`; `ALTER DATABASE`.
 //!
 //! Every tree here is the oracle's (`pg-parser-oracle dump-ast`), field by
-//! field, `location`s included. This is the security perimeter of a caller
-//! such as everydb: a policy, a grant or a role option that pg-parser reads
+//! field, `location`s included. This is the security perimeter of any
+//! multi-tenant SQL engine: a policy, a grant or a role option that pg-parser reads
 //! differently from PostgreSQL is a privilege escalation, so every form
 //! that is not built is Unsupported, never `Ok` and never Syntax.
 //!

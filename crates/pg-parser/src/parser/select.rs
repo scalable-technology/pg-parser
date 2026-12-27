@@ -476,10 +476,43 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// Parse `PLpgSQL_Expr` after the synthetic leading `SELECT` token.
+    /// Rejects `INTO`, set operations, and `FOR <lock>` before
+    /// `LIMIT`/`OFFSET`/`FETCH`.
+    #[inline(never)]
+    pub(super) fn parse_plpgsql_expr_body(&mut self) -> Result<()> {
+        let mut simple = self.read_simple_select();
+        if let Some(err) = simple.error.take() {
+            return Err(err);
+        }
+        if simple.into.is_some() {
+            return Err(Error::Syntax {
+                message: "syntax error at or near \"INTO\"".into(),
+                offset: 0,
+            });
+        }
+        let mut node = select_stmt(&mut simple);
+        self.height = simple.height();
+        self.read_select_options_ordered(&mut node, false)?;
+        if let Some(next) = self.peek() {
+            return Err(self.syntax(Some(next)));
+        }
+        Ok(())
+    }
+
     /// Read select_no_parens options. The grammar allows one contiguous
     /// limit/offset group and one contiguous locking group, in either order.
     #[inline(never)]
     fn read_select_options(&mut self, node: &mut Node) -> Result<()> {
+        self.read_select_options_ordered(node, true)
+    }
+
+    #[inline(never)]
+    fn read_select_options_ordered(
+        &mut self,
+        node: &mut Node,
+        allow_locking_before_limit: bool,
+    ) -> Result<()> {
         let Some(first) = self.peek().filter(|t| starts_select_tail(t)) else {
             return Ok(());
         };
@@ -509,7 +542,8 @@ impl<'a> Parser<'a> {
             stmt.sort_clause = sort.items;
             tallest = tallest.max(sort.height + 1);
         }
-        let locking_first = self.peek().is_some_and(|t| is_keyword(t, PgToken::For));
+        let locking_first =
+            allow_locking_before_limit && self.peek().is_some_and(|t| is_keyword(t, PgToken::For));
         if locking_first {
             tallest = tallest.max(self.read_locking_clause(&mut stmt.locking_clause)?);
         }

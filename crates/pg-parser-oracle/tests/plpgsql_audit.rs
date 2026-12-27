@@ -232,3 +232,62 @@ fn routine_time_zone_accepts_interval() {
         ));
     }
 }
+
+#[test]
+fn plpgsql_expr_forbids_into_setops_and_locking_before_limit() {
+    // PG17 gram.y PLpgSQL_Expr forbids INTO, set operations, and FOR <lock>
+    // preceding LIMIT/OFFSET/FETCH across every expression slot.
+    rejects_bodies(&[
+        (
+            "assign INTO",
+            "DECLARE x int; BEGIN x := 1 INTO TEMP TABLE pwned; END",
+        ),
+        (
+            "assign INTO after FROM",
+            "DECLARE x int; BEGIN x := 1 FROM t INTO pwned; END",
+        ),
+        (
+            "IF UNION",
+            "BEGIN IF 1 UNION SELECT 2 THEN NULL; END IF; END",
+        ),
+        (
+            "assign paren UNION",
+            "DECLARE x int; BEGIN x := (SELECT 1) UNION SELECT 2; END",
+        ),
+        ("RETURN INTERSECT", "BEGIN RETURN 1 INTERSECT SELECT 1; END"),
+        (
+            "WHILE EXCEPT",
+            "BEGIN WHILE 1 EXCEPT SELECT 2 LOOP NULL; END LOOP; END",
+        ),
+        (
+            "FOR UPDATE LIMIT",
+            "DECLARE x int; BEGIN x := 1 FROM t FOR UPDATE LIMIT 1; END",
+        ),
+        (
+            "FOR NO KEY UPDATE LIMIT",
+            "DECLARE x int; BEGIN x := 1 FROM t FOR NO KEY UPDATE LIMIT 1; END",
+        ),
+        (
+            "FOR SHARE OFFSET",
+            "DECLARE x int; BEGIN x := 1 FROM t FOR SHARE OFFSET 1; END",
+        ),
+        (
+            "FOR UPDATE FETCH",
+            "DECLARE x int; BEGIN x := 1 FROM t FOR UPDATE FETCH FIRST 1 ROW ONLY; END",
+        ),
+        (
+            "FOR READ ONLY LIMIT",
+            "DECLARE x int; BEGIN x := 1 FROM t FOR READ ONLY LIMIT 1; END",
+        ),
+    ]);
+    // Valid PLpgSQL_Expr forms that MUST remain accepted.
+    accepts(&routine(
+        "DECLARE x int; BEGIN x := DISTINCT 1 FROM t ORDER BY 1 LIMIT 1 FOR UPDATE; END",
+    ));
+    accepts(&routine(
+        "DECLARE x int; BEGIN x := 1 FROM t OFFSET 0 FETCH FIRST 1 ROW ONLY FOR SHARE; END",
+    ));
+    accepts(&routine(
+        "DECLARE x int; BEGIN x := (SELECT 1 UNION SELECT 2); END",
+    ));
+}
