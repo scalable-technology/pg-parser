@@ -345,6 +345,18 @@ impl Cursor<'_> {
             self.variable()?;
             return Ok(());
         }
+        // gram.y resolves a ColId followed by TO, FROM, '.' or '=' as a
+        // generic setting, even if the name also starts a special form.
+        if self.peek().is_some_and(|a| name(a, 1))
+            && self.t.get(self.pos + 1).is_some_and(|a| {
+                keyword(Some(a), "to")
+                    || keyword(Some(a), "from")
+                    || a.token.kind == K::Dot
+                    || a.token.kind == K::Operator && a.token.text(self.sql) == "="
+            })
+        {
+            return self.generic_setting();
+        }
         if self.eat("time") {
             self.need("zone")?;
             if self.eat("local") || self.eat("default") {
@@ -417,6 +429,9 @@ impl Cursor<'_> {
             self.string()?;
             return Ok(());
         }
+        self.generic_setting()
+    }
+    fn generic_setting(&mut self) -> Result<()> {
         self.variable()?;
         if self.eat("from") {
             return self.need("current");
@@ -531,6 +546,11 @@ impl Cursor<'_> {
                 }
             } else if is_do {
                 return Err(self.err());
+            } else if self.eat("return") {
+                // opt_routine_body follows all options, including AS. Let
+                // the SQL grammar check its a_expr and end-of-statement.
+                crate::parse(self.source(0, self.t.len())?)?;
+                self.pos = self.t.len();
             } else if self.eat("window")
                 || self.eat("strict")
                 || self.eat("immutable")
@@ -591,6 +611,104 @@ impl Cursor<'_> {
         }
         Ok(r)
     }
+
+    /// Validate RuleStmt without extracting routines from its actions.
+    /// The SQL parser does not yet build RuleStmt nodes, so validate the
+    /// envelope here and reuse SQL parsing for its expressions and actions.
+    fn rule(&mut self) -> Result<()> {
+        self.need("create")?;
+        if self.eat("or") {
+            self.need("replace")?;
+        }
+        self.need("rule")?;
+        self.value(1, false)?;
+        self.need("as")?;
+        self.need("on")?;
+        if !["select", "update", "delete", "insert"]
+            .iter()
+            .any(|word| self.eat(word))
+        {
+            return Err(self.err());
+        }
+        self.need("to")?;
+        if self.qualified(1)?.len() > 3 {
+            return Err(self.err());
+        }
+        if self.eat("where") {
+            let start = self.pos;
+            let mut end = self.boundary(start, |a| keyword(Some(a), "do"));
+            // A reserved word after '.' is an attribute name, not the DO.
+            while end > start && self.t.get(end - 1).is_some_and(|a| a.token.kind == K::Dot) {
+                end = self.boundary(end + 1, |a| keyword(Some(a), "do"));
+            }
+            expression(self.source(start, end)?)?;
+            self.pos = end;
+        }
+        self.need("do")?;
+        if !self.eat("instead") {
+            self.eat("also");
+        }
+        if self.eat("nothing") {
+        } else if self.rule_action(self.pos, self.t.len()).is_ok() {
+            // Includes parenthesized SELECT with an outer ORDER BY, etc.
+            self.pos = self.t.len();
+        } else if self.punct(K::LParen) {
+            loop {
+                let end = self.boundary(self.pos, |a| a.token.kind == K::Semicolon);
+                if end > self.pos {
+                    self.rule_action(self.pos, end)?;
+                }
+                self.pos = end;
+                if self.punct(K::RParen) {
+                    break;
+                }
+                if !self.punct(K::Semicolon) {
+                    return Err(self.err());
+                }
+            }
+        } else {
+            self.rule_action(self.pos, self.t.len())?;
+            self.pos = self.t.len();
+        }
+        if self.peek().is_some() {
+            return Err(self.err());
+        }
+        Ok(())
+    }
+
+    fn rule_action(&self, start: usize, end: usize) -> Result<()> {
+        if !self.t.get(start).is_some_and(|a| {
+            a.token.kind == K::LParen
+                || [
+                    "select", "values", "table", "with", "insert", "update", "delete", "notify",
+                ]
+                .iter()
+                .any(|word| keyword(Some(a), word))
+        }) {
+            return Err(self.err());
+        }
+        let parsed = crate::parse(self.source(start, end)?)?;
+        if parsed.protobuf.stmts.len() != 1
+            || !matches!(
+                parsed
+                    .protobuf
+                    .stmts
+                    .first()
+                    .and_then(|s| s.stmt.as_deref())
+                    .and_then(|n| n.node.as_ref()),
+                Some(
+                    N::SelectStmt(_)
+                        | N::InsertStmt(_)
+                        | N::UpdateStmt(_)
+                        | N::DeleteStmt(_)
+                        | N::NotifyStmt(_)
+                )
+            )
+        {
+            return Err(self.err());
+        }
+        Ok(())
+    }
 }
 
 fn option(a: &Atom) -> bool {
@@ -622,9 +740,18 @@ fn option(a: &Atom) -> bool {
     .any(|word| keyword(Some(a), word))
 }
 
+// A wrapped fragment never ends a statement: `SELECT int;` would still parse.
+fn reject_semicolon(tokens: &[Atom]) -> Result<()> {
+    match tokens.iter().find(|a| a.token.kind == K::Semicolon) {
+        Some(a) => Err(syntax(a.token.span.start)),
+        None => Ok(()),
+    }
+}
+
 // Reuse the SQL grammar, checking the exact node shape so aliases, extra casts
 // and statement injection cannot turn a malformed type/default into success.
 fn expression(sql: &str) -> Result<crate::protobuf::Node> {
+    reject_semicolon(&atoms(sql)?)?;
     let parsed = crate::parse(&format!("SELECT {sql}"))?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(syntax(0));
@@ -654,10 +781,18 @@ fn expression(sql: &str) -> Result<crate::protobuf::Node> {
     if !target.name.is_empty() {
         return Err(syntax(0));
     }
-    target.val.map(|n| *n).ok_or_else(|| syntax(0))
+    let value = target.val.map(|n| *n).ok_or_else(|| syntax(0))?;
+    // SELECT permits a bare '*' target where gram.y's a_expr does not.
+    if matches!(&value.node, Some(N::ColumnRef(column))
+        if matches!(column.fields.as_slice(), [field] if matches!(field.node, Some(N::AStar(_)))))
+    {
+        return Err(syntax(0));
+    }
+    Ok(value)
 }
 fn read_type(sql: &str) -> Result<TypeName> {
     let tokens = atoms(sql)?;
+    reject_semicolon(&tokens)?;
     if keyword(tokens.last(), "type")
         && tokens
             .len()
@@ -722,8 +857,7 @@ fn format_type(ty: &TypeName) -> Result<String> {
         let safe = bytes
             .next()
             .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-            && bytes
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$'))
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             && crate::keywords::lookup_keyword(text).is_none_or(|k| k.kind == Q::UnreservedKeyword);
         names.push(if safe {
             text.clone()
@@ -743,7 +877,11 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
     crate::input::reject_oversized(sql)?;
     let t = atoms(sql)?;
     let mut stack = Vec::new();
-    for a in &t {
+    // Each statement keeps the offset of its first ';' inside brackets.
+    let mut statements = Vec::new();
+    let mut nested = None;
+    let mut start = 0;
+    for (index, a) in t.iter().enumerate() {
         match a.token.kind {
             K::LParen | K::LBracket => {
                 stack.push(a.token.kind.clone());
@@ -764,15 +902,22 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
                     return Err(syntax(a.token.span.start));
                 }
             }
-            K::Semicolon if !stack.is_empty() => return Err(syntax(a.token.span.start)),
+            K::Semicolon if stack.is_empty() => {
+                statements.push((&t[start..index], nested.take()));
+                start = index + 1;
+            }
+            K::Semicolon => {
+                nested.get_or_insert(a.token.span.start);
+            }
             _ => {}
         }
     }
     if !stack.is_empty() {
         return Err(syntax(sql.len()));
     }
+    statements.push((&t[start..], nested));
     let mut routines = Vec::new();
-    for stmt in t.split(|a| a.token.kind == K::Semicolon) {
+    for (stmt, nested) in statements {
         if stmt.is_empty() {
             continue;
         }
@@ -788,11 +933,18 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
         } else {
             1
         };
+        let rule = create && keyword(stmt.get(kind), "rule");
+        // Only RuleActionMulti puts ';' inside parentheses.
+        if let Some(offset) = nested.filter(|_| !rule) {
+            return Err(syntax(offset));
+        }
         if is_do
             || create
                 && (keyword(stmt.get(kind), "function") || keyword(stmt.get(kind), "procedure"))
         {
             routines.push(c.routine(is_do)?);
+        } else if rule {
+            c.rule()?;
         } else {
             crate::parse(c.source(0, stmt.len())?)?;
         }
@@ -951,5 +1103,40 @@ mod edge_tests {
         let r = extract(&format!("CREATE FUNCTION f({params}) AS 'BEGIN END'"))
             .expect("long parameter list");
         assert_eq!(r[0].params.len(), 1000);
+    }
+
+    #[test]
+    fn wrapped_fragments_reject_semicolons() {
+        // `SELECT 1;` and `SELECT NULL::int;` parse, so the guard must fire.
+        for sql in ["1;", "1 /* c */ ;", "(1;)"] {
+            assert!(
+                matches!(expression(sql), Err(Error::Syntax { .. })),
+                "{sql}"
+            );
+        }
+        for sql in ["int;", "int /* c */ ;", "t.c%TYPE;"] {
+            assert!(matches!(read_type(sql), Err(Error::Syntax { .. })), "{sql}");
+        }
+        assert!(expression("1").is_ok() && read_type("int").is_ok());
+    }
+
+    #[test]
+    fn nested_semicolons_only_in_rules() {
+        // The statement split rejects at the ';' itself, before any fragment.
+        for (sql, offset) in [
+            ("CREATE FUNCTION f(a int;) AS 'BEGIN END'", 23),
+            (
+                "CREATE OR REPLACE PROCEDURE p(a int DEFAULT 1;) AS 'BEGIN END'",
+                45,
+            ),
+            ("DO $$BEGIN END$$; SELECT (1;)", 27),
+        ] {
+            assert!(
+                matches!(extract(sql), Err(Error::Syntax { offset: o, .. }) if o == offset),
+                "{sql}: {:?}",
+                extract(sql)
+            );
+        }
+        assert!(extract("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a; NOTIFY b)").is_ok());
     }
 }

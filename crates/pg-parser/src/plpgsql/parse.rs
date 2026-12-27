@@ -149,9 +149,13 @@ pub(super) fn function(routine: Routine) -> Result<PlPgSqlFunction> {
             Kind::Scalar
         };
         datum.is_cursor = false;
-        let id = p.add_named(datum)?;
+        // compile_create_function_stmt adds argument names directly to the
+        // namespace. A later argument with the same name shadows the first;
+        // declaration duplicate checks do not apply to these bindings.
+        let id = p.add(datum);
+        p.bind(positional.clone(), id)?;
         if name != positional {
-            p.add_alias(positional, id)?;
+            p.bind(name, id)?;
         }
         if param.output {
             p.out_param = id as i64;
