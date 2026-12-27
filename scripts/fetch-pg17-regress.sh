@@ -94,9 +94,8 @@ within() { [ "$1" = "$2" ] || case $1 in "${2%/}"/*) true ;; *) false ;; esac; }
 # guard_dest <abs-dest> <kind>: die unless <abs-dest> is safe to replace.
 # Never /, $HOME, the repository, a folder that holds the repository or
 # the cache, or a non-directory. Under .cache/ anything else is fine.
-# Outside it, the folder must be missing or empty, or hold only what
-# this script wrote there: the verified regress SQL (kind fetch), or
-# only .sql files and folders (kind strip).
+# Outside it, the folder must be missing or empty, or (kind fetch only)
+# already hold the exact verified regress SQL.
 guard_dest() {
     local dst=$1 kind=$2 root home cache
     root=$(pwd -P)
@@ -112,9 +111,9 @@ guard_dest() {
     [ -n "$(find "$dst" -mindepth 1 -maxdepth 1 -print -quit)" ] || return 0
     case $kind in
         fetch) check_sql "$dst" 2>/dev/null && return 0 ;;
-        strip) [ -z "$(find "$dst" -mindepth 1 ! -type d ! \( -type f -name '*.sql' \) -print -quit)" ] && return 0 ;;
+        strip) ;;
     esac
-    die "$dst: outside .cache and holds files this script did not write; pick an empty or new folder"
+    die "$dst: outside .cache and non-empty; pick an empty or new folder"
 }
 
 # replace_dir <new> <abs-dest> <tmp>: put the finished folder <new> at
