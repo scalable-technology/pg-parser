@@ -101,68 +101,107 @@ impl Parser<'_> {
         }
         let missing_ok = self.parse_opt_if_exists();
         let relation = match objtype {
-            ObjectType::ObjectTable | ObjectType::ObjectForeignTable => {
-                self.parse_relation_expr()?
-            }
-            _ => self.parse_qualified_name()?,
-        };
+            ObjectType::ObjectTable | ObjectType::ObjectForeignTable => self.parse_relation_expr(),
+            _ => self.parse_qualified_name(),
+        }?;
+        let stmt = self.table_alter_table_tail(objtype, relation, missing_ok);
+        self.finished(stmt)
+    }
+
+    /// What follows `ALTER <object> [IF EXISTS] name` (the forms of
+    /// [`Parser::table_alter_table_family`]), each form in a function of
+    /// its own: this frame is under every expression an `alter_table_cmd`
+    /// holds (parser/ddl/mod.rs, "Stack").
+    fn table_alter_table_tail(
+        &mut self,
+        objtype: ObjectType,
+        relation: RangeVar,
+        missing_ok: bool,
+    ) -> Result<Node> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
         let next = keyword_id(self.peek_nth(1));
-        let stmt = match keyword_id(Some(token)) {
-            Some(PgToken::Rename) => self.parse_rename_tail(objtype, relation, missing_ok)?,
+        match keyword_id(Some(token)) {
+            Some(PgToken::Rename) => self.parse_rename_tail(objtype, relation, missing_ok),
             Some(PgToken::Set)
                 if next == Some(PgToken::Schema) && objtype != ObjectType::ObjectIndex =>
             {
-                self.pos += 2;
-                let newschema = self.parse_col_id()?;
-                node_of(node::Node::AlterObjectSchemaStmt(Box::new(
-                    AlterObjectSchemaStmt {
-                        object_type: objtype.into(),
-                        relation: Some(relation),
-                        object: None,
-                        newschema,
-                        missing_ok,
-                    },
-                )))
+                self.table_alter_set_schema(objtype, relation, missing_ok)
             }
             Some(PgToken::Depends) | Some(PgToken::No)
                 if matches!(objtype, ObjectType::ObjectIndex | ObjectType::ObjectMatview)
                     && !missing_ok
                     && (is_keyword(token, PgToken::Depends) || next == Some(PgToken::Depends)) =>
             {
-                self.parse_depends_on_extension(objtype, Some(relation), None)?
+                self.parse_depends_on_extension(objtype, Some(relation), None)
             }
             Some(PgToken::Attach | PgToken::Detach) => {
-                let partition_cmd = match objtype {
-                    ObjectType::ObjectTable => self.table_partition_cmd()?,
-                    ObjectType::ObjectIndex
-                        if !missing_ok && is_keyword(token, PgToken::Attach) =>
-                    {
-                        self.bump();
-                        self.expect_kw(PgToken::Partition)?;
-                        let name = self.parse_qualified_name()?;
-                        with_def(
-                            At::AtAttachPartition,
-                            partition_cmd_node(PartitionCmd {
-                                name: Some(name),
-                                bound: None,
-                                concurrent: false,
-                            }),
-                        )
-                    }
-                    _ => return Err(self.syntax(Some(token))),
-                };
-                alter_table_stmt(relation, vec![cmd_node(partition_cmd)], objtype, missing_ok)
+                self.table_alter_partition(objtype, relation, missing_ok)
             }
-            _ => {
-                let cmds = self.table_alter_table_cmds()?;
-                alter_table_stmt(relation, cmds, objtype, missing_ok)
-            }
+            _ => self.parse_alter_table_cmds_stmt(relation, objtype, missing_ok),
+        }
+    }
+
+    /// `ALTER <object> [IF EXISTS] name SET SCHEMA name` (the cursor at
+    /// `SET`): an `AlterObjectSchemaStmt`.
+    #[inline(never)]
+    fn table_alter_set_schema(
+        &mut self,
+        objtype: ObjectType,
+        relation: RangeVar,
+        missing_ok: bool,
+    ) -> Result<Node> {
+        self.pos += 2;
+        let newschema = self.parse_col_id()?;
+        Ok(node_of(node::Node::AlterObjectSchemaStmt(Box::new(
+            AlterObjectSchemaStmt {
+                object_type: objtype.into(),
+                relation: Some(relation),
+                object: None,
+                newschema,
+                missing_ok,
+            },
+        ))))
+    }
+
+    /// `ATTACH` or `DETACH` after `ALTER <object> [IF EXISTS] name`: the
+    /// `AlterTableStmt` of one `partition_cmd` for a table, one
+    /// `index_partition_cmd` (`ATTACH PARTITION qualified_name`) for an
+    /// index with no `IF EXISTS`, else a syntax error at the keyword.
+    #[inline(never)]
+    fn table_alter_partition(
+        &mut self,
+        objtype: ObjectType,
+        relation: RangeVar,
+        missing_ok: bool,
+    ) -> Result<Node> {
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
         };
-        self.finish_stmt()?;
-        Ok(stmt)
+        let partition_cmd = match objtype {
+            ObjectType::ObjectTable => self.table_partition_cmd()?,
+            ObjectType::ObjectIndex if !missing_ok && is_keyword(token, PgToken::Attach) => {
+                self.bump();
+                self.expect_kw(PgToken::Partition)?;
+                let name = self.parse_qualified_name()?;
+                with_def(
+                    At::AtAttachPartition,
+                    partition_cmd_node(PartitionCmd {
+                        name: Some(name),
+                        bound: None,
+                        concurrent: false,
+                    }),
+                )
+            }
+            _ => return Err(self.syntax(Some(token))),
+        };
+        Ok(alter_table_stmt(
+            relation,
+            vec![cmd_node(partition_cmd)],
+            objtype,
+            missing_ok,
+        ))
     }
 
     /// `alter_table_cmds` at the cursor, after `ALTER <object> [IF
@@ -178,8 +217,8 @@ impl Parser<'_> {
         objtype: ObjectType,
         missing_ok: bool,
     ) -> Result<Node> {
-        let cmds = self.table_alter_table_cmds()?;
-        Ok(alter_table_stmt(relation, cmds, objtype, missing_ok))
+        self.table_alter_table_cmds()
+            .map(|cmds| alter_table_stmt(relation, cmds, objtype, missing_ok))
     }
 
     /// The `RenameStmt` forms after `ALTER <object> [IF EXISTS] name` (the
@@ -270,7 +309,10 @@ impl Parser<'_> {
 
     /// One `alter_table_cmd` (gram.y 2371) at the cursor. A token that
     /// starts none is a syntax error there (every form starts with a
-    /// keyword listed here). The caller sees what follows it.
+    /// keyword listed here). The caller sees what follows it. The forms
+    /// that build a node here are [`Parser::table_node_cmd`]'s: this frame
+    /// is under the expressions of `ADD` and `ALTER` (parser/ddl/mod.rs,
+    /// "Stack").
     fn table_alter_table_cmd(&mut self) -> Result<AlterTableCmd> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
@@ -302,13 +344,6 @@ impl Parser<'_> {
                 self.bump();
                 self.table_set_cmd()
             }
-            Some(PgToken::Reset) => {
-                self.bump();
-                Ok(with_def(
-                    At::AtResetRelOptions,
-                    list_node(self.parse_reloptions()?),
-                ))
-            }
             Some(PgToken::Cluster) => {
                 self.bump();
                 self.expect_kw(PgToken::On)?;
@@ -332,19 +367,52 @@ impl Parser<'_> {
                 self.table_expect_row_level_security()?;
                 Ok(cmd(At::AtNoForceRowSecurity))
             }
-            Some(PgToken::No) => {
+            Some(PgToken::Not) => {
                 self.bump();
+                self.expect_kw(PgToken::Of)?;
+                Ok(cmd(At::AtDropOf))
+            }
+            Some(PgToken::Replica) => {
+                self.bump();
+                self.expect_kw(PgToken::IdentityP)?;
+                self.table_replica_identity()
+            }
+            Some(
+                PgToken::Reset
+                | PgToken::No
+                | PgToken::Inherit
+                | PgToken::Of
+                | PgToken::Owner
+                | PgToken::Options,
+            ) => self.table_node_cmd(),
+            _ => Err(self.syntax(Some(token))),
+        }
+    }
+
+    /// The `alter_table_cmd` forms that build their `def` or owner node
+    /// here, the cursor at the first keyword: `RESET reloptions`, `NO
+    /// INHERIT qualified_name`, `INHERIT qualified_name`, `OF any_name`,
+    /// `OWNER TO RoleSpec`, `OPTIONS (...)`. In a frame of their own, off
+    /// [`Parser::table_alter_table_cmd`]'s (parser/ddl/mod.rs, "Stack").
+    #[inline(never)]
+    fn table_node_cmd(&mut self) -> Result<AlterTableCmd> {
+        let id = keyword_id(self.peek());
+        self.bump();
+        match id {
+            Some(PgToken::Reset) => Ok(with_def(
+                At::AtResetRelOptions,
+                list_node(self.parse_reloptions()?),
+            )),
+            Some(PgToken::No) => {
                 self.expect_kw(PgToken::Inherit)?;
                 let parent = self.parse_qualified_name()?;
                 Ok(with_def(At::AtDropInherit, range_var_node(parent)))
             }
             Some(PgToken::Inherit) => {
-                self.bump();
                 let parent = self.parse_qualified_name()?;
                 Ok(with_def(At::AtAddInherit, range_var_node(parent)))
             }
             Some(PgToken::Of) => {
-                self.bump();
                 let location = self.cursor_location()?;
                 let names = self.parse_any_name_nodes()?;
                 let type_name = type_name_from_names(names, location);
@@ -353,13 +421,7 @@ impl Parser<'_> {
                     node_of(node::Node::TypeName(type_name)),
                 ))
             }
-            Some(PgToken::Not) => {
-                self.bump();
-                self.expect_kw(PgToken::Of)?;
-                Ok(cmd(At::AtDropOf))
-            }
             Some(PgToken::Owner) => {
-                self.bump();
                 self.expect_kw(PgToken::To)?;
                 let role = self.parse_role_spec()?;
                 Ok(AlterTableCmd {
@@ -367,19 +429,11 @@ impl Parser<'_> {
                     ..cmd(At::AtChangeOwner)
                 })
             }
-            Some(PgToken::Replica) => {
-                self.bump();
-                self.expect_kw(PgToken::IdentityP)?;
-                self.table_replica_identity()
-            }
-            Some(PgToken::Options) => {
-                self.bump();
-                Ok(with_def(
-                    At::AtGenericOptions,
-                    list_node(self.table_alter_generic_options()?),
-                ))
-            }
-            _ => Err(self.syntax(Some(token))),
+            // `OPTIONS`, the one form left.
+            _ => Ok(with_def(
+                At::AtGenericOptions,
+                list_node(self.table_alter_generic_options()?),
+            )),
         }
     }
 
@@ -399,12 +453,12 @@ impl Parser<'_> {
     fn table_add_cmd(&mut self) -> Result<AlterTableCmd> {
         let column = self.eat_keyword(PgToken::Column);
         if !column && self.table_at_constraint() {
-            let def = self.table_constraint()?;
-            return Ok(with_def(At::AtAddConstraint, def));
+            return self
+                .table_constraint()
+                .map(|def| with_def(At::AtAddConstraint, def));
         }
         let missing_ok = self.parse_opt_if_not_exists()?;
-        let def = self.table_column_def()?;
-        Ok(AlterTableCmd {
+        self.table_column_def().map(|def| AlterTableCmd {
             missing_ok,
             ..with_def(At::AtAddColumn, column_def_node(def))
         })
@@ -454,28 +508,17 @@ impl Parser<'_> {
 
     /// After `ALTER [COLUMN]`: the column (a `ColId`, or an `Iconst` for
     /// `SET STATISTICS` only, 1 to 32767: the action's error at it), then
-    /// one of the column forms of `alter_table_cmd`.
+    /// one of the column forms of `alter_table_cmd`. The forms that build
+    /// a node and hold no expression are in functions of their own: this
+    /// frame is under `SET DEFAULT`, `SET EXPRESSION` and `USING`
+    /// (parser/ddl/mod.rs, "Stack").
     fn table_alter_column_cmd(&mut self) -> Result<AlterTableCmd> {
         let Some(column) = self.peek() else {
             return Err(self.syntax(None));
         };
         let location = offset_i32(column.span.start)?;
         if column.kind == TokenKind::IntegerLiteral {
-            let (num, _) = self.parse_iconst_value()?;
-            self.expect_kw(PgToken::Set)?;
-            self.expect_kw(PgToken::Statistics)?;
-            let def = self.table_set_statistics_value()?;
-            if num <= 0 || num > i32::from(i16::MAX) {
-                return Err(Error::Syntax {
-                    message: "column number must be in range from 1 to 32767".into(),
-                    offset: column.span.start,
-                });
-            }
-            return Ok(AlterTableCmd {
-                num,
-                def: def.map(Box::new),
-                ..cmd(At::AtSetStatistics)
-            });
+            return self.table_alter_column_number();
         }
         let name = self.parse_col_id()?;
         let Some(token) = self.peek() else {
@@ -488,15 +531,52 @@ impl Parser<'_> {
                 self.bump();
                 self.table_alter_column_drop(name)
             }
-            Some(PgToken::Reset) => {
-                self.bump();
-                Ok(AlterTableCmd {
-                    def: Some(Box::new(list_node(self.parse_reloptions()?))),
-                    ..named(At::AtResetOptions, name)
-                })
+            Some(PgToken::Reset | PgToken::AddP | PgToken::Options) => {
+                self.table_alter_column_node_cmd(name)
             }
+            Some(PgToken::Restart) => self.table_identity_options(name),
+            Some(PgToken::TypeP) => self.table_alter_column_type(name, location),
+            _ => Err(self.syntax(Some(token))),
+        }
+    }
+
+    /// `ALTER [COLUMN] Iconst SET STATISTICS set_statistics_value`, the
+    /// cursor at the `Iconst`: the column number must be 1 to 32767 (the
+    /// action's error at it).
+    #[inline(never)]
+    fn table_alter_column_number(&mut self) -> Result<AlterTableCmd> {
+        let at = self.peek().map_or(self.sql.len(), |t| t.span.start);
+        let (num, _) = self.parse_iconst_value()?;
+        self.expect_kw(PgToken::Set)?;
+        self.expect_kw(PgToken::Statistics)?;
+        let def = self.table_set_statistics_value()?;
+        if num <= 0 || num > i32::from(i16::MAX) {
+            return Err(Error::Syntax {
+                message: "column number must be in range from 1 to 32767".into(),
+                offset: at,
+            });
+        }
+        Ok(AlterTableCmd {
+            num,
+            def,
+            ..cmd(At::AtSetStatistics)
+        })
+    }
+
+    /// `ALTER [COLUMN] name` then `RESET reloptions`, `ADD GENERATED
+    /// generated_when AS IDENTITY OptParenthesizedSeqOptList` (a
+    /// `CONSTR_IDENTITY` `Constraint` at `GENERATED`) or `OPTIONS (...)`,
+    /// the cursor at the first keyword.
+    #[inline(never)]
+    fn table_alter_column_node_cmd(&mut self, name: String) -> Result<AlterTableCmd> {
+        let id = keyword_id(self.peek());
+        self.bump();
+        match id {
+            Some(PgToken::Reset) => Ok(AlterTableCmd {
+                def: Some(Box::new(list_node(self.parse_reloptions()?))),
+                ..named(At::AtResetOptions, name)
+            }),
             Some(PgToken::AddP) => {
-                self.bump();
                 let Some(generated) = self.peek() else {
                     return Err(self.syntax(None));
                 };
@@ -513,16 +593,11 @@ impl Parser<'_> {
                     ..named(At::AtAddIdentity, name)
                 })
             }
-            Some(PgToken::Restart) => self.table_identity_options(name),
-            Some(PgToken::TypeP) => self.table_alter_column_type(name, location),
-            Some(PgToken::Options) => {
-                self.bump();
-                Ok(AlterTableCmd {
-                    def: Some(Box::new(list_node(self.table_alter_generic_options()?))),
-                    ..named(At::AtAlterColumnGenericOptions, name)
-                })
-            }
-            _ => Err(self.syntax(Some(token))),
+            // `OPTIONS`, the one form left.
+            _ => Ok(AlterTableCmd {
+                def: Some(Box::new(list_node(self.table_alter_generic_options()?))),
+                ..named(At::AtAlterColumnGenericOptions, name)
+            }),
         }
     }
 
@@ -530,7 +605,9 @@ impl Parser<'_> {
     /// keyword after it): `DEFAULT a_expr`, `NOT NULL`, `EXPRESSION AS
     /// '(' a_expr ')'`, `STATISTICS set_statistics_value`, `reloptions`,
     /// `STORAGE`, `COMPRESSION`, `DATA TYPE ...`, or an identity option
-    /// list (`SET GENERATED ...`, `SET <seq option>`).
+    /// list (`SET GENERATED ...`, `SET <seq option>`). The forms that
+    /// build a node and hold no expression are
+    /// [`Parser::table_alter_column_set_node`]'s.
     fn parse_alter_column_set(
         &mut self,
         name: String,
@@ -548,12 +625,6 @@ impl Parser<'_> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
-        if token.kind == TokenKind::LParen {
-            return Ok(AlterTableCmd {
-                def: Some(Box::new(list_node(self.parse_reloptions()?))),
-                ..named(At::AtSetOptions, name)
-            });
-        }
         match keyword_id(Some(token)) {
             Some(PgToken::Default) => {
                 self.bump();
@@ -574,36 +645,52 @@ impl Parser<'_> {
                 self.expect_kw(PgToken::As)?;
                 let expr = self.parse_paren_a_expr()?;
                 Ok(AlterTableCmd {
-                    def: Some(Box::new(expr)),
+                    def: Some(expr),
                     ..named(At::AtSetExpression, name)
                 })
             }
+            _ => self.table_alter_column_set_node(name),
+        }
+    }
+
+    /// `ALTER [COLUMN] name SET` then `reloptions`, `STATISTICS
+    /// set_statistics_value`, `STORAGE` or `COMPRESSION` (the cursor after
+    /// `SET`); any other token is a syntax error there.
+    #[inline(never)]
+    fn table_alter_column_set_node(&mut self, name: String) -> Result<AlterTableCmd> {
+        let Some(token) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        if token.kind == TokenKind::LParen {
+            return Ok(AlterTableCmd {
+                def: Some(Box::new(list_node(self.parse_reloptions()?))),
+                ..named(At::AtSetOptions, name)
+            });
+        }
+        let (subtype, def) = match keyword_id(Some(token)) {
             Some(PgToken::Statistics) => {
                 self.bump();
-                let def = self.table_set_statistics_value()?;
-                Ok(AlterTableCmd {
-                    def: def.map(Box::new),
-                    ..named(At::AtSetStatistics, name)
-                })
+                (At::AtSetStatistics, self.table_set_statistics_value()?)
             }
             Some(PgToken::Storage) => {
                 self.bump();
                 let storage = self.table_storage_name()?;
-                Ok(AlterTableCmd {
-                    def: Some(Box::new(string_node(storage))),
-                    ..named(At::AtSetStorage, name)
-                })
+                (At::AtSetStorage, Some(Box::new(string_node(storage))))
             }
             Some(PgToken::Compression) => {
                 self.bump();
                 let compression = self.table_storage_name()?;
-                Ok(AlterTableCmd {
-                    def: Some(Box::new(string_node(compression))),
-                    ..named(At::AtSetCompression, name)
-                })
+                (
+                    At::AtSetCompression,
+                    Some(Box::new(string_node(compression))),
+                )
             }
-            _ => Err(self.syntax(Some(token))),
-        }
+            _ => return Err(self.syntax(Some(token))),
+        };
+        Ok(AlterTableCmd {
+            def,
+            ..named(subtype, name)
+        })
     }
 
     /// `ALTER [COLUMN] name DROP ...` after `DROP`: `DEFAULT`
@@ -646,12 +733,9 @@ impl Parser<'_> {
     /// the `USING` expression as `raw_default`, and the column's location.
     fn table_alter_column_type(&mut self, name: String, location: i32) -> Result<AlterTableCmd> {
         self.expect_kw(PgToken::TypeP)?;
-        let type_name = self.parse_typename()?;
-        let mut def = ColumnDef {
-            type_name: Some(type_name),
-            location,
-            ..ColumnDef::default()
-        };
+        let mut def: Box<ColumnDef> = Box::default();
+        def.type_name = Some(self.parse_typename()?);
+        def.location = location;
         if let Some(collate) = self.peek().filter(|t| is_keyword(t, PgToken::Collate)) {
             self.bump();
             let collname = self.parse_any_name_nodes()?;
@@ -753,12 +837,12 @@ impl Parser<'_> {
 
     /// `set_statistics_value: SignedIconst | DEFAULT` (gram.y 3093): an
     /// `Integer`, or no `def` for `DEFAULT`.
-    fn table_set_statistics_value(&mut self) -> Result<Option<Node>> {
+    fn table_set_statistics_value(&mut self) -> Result<Option<Box<Node>>> {
         if self.eat_keyword(PgToken::Default) {
             return Ok(None);
         }
         let (value, _) = self.parse_signed_iconst()?;
-        Ok(Some(NumericValue::Integer(value).into_node()))
+        Ok(Some(Box::new(NumericValue::Integer(value).into_node())))
     }
 
     /// After a table-level `SET`: `WITHOUT OIDS`, `WITHOUT CLUSTER`,

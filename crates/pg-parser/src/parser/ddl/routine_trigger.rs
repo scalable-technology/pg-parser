@@ -110,7 +110,7 @@ impl<'a> Parser<'a> {
             stmt.row = self.parse_trigger_for_spec()?;
         }
         if self.eat_keyword(PgToken::When) {
-            stmt.when_clause = Some(Box::new(self.parse_paren_a_expr()?));
+            stmt.when_clause = Some(self.parse_paren_a_expr()?);
         }
         self.expect_kw(PgToken::Execute)?;
         match keyword_id(self.peek()) {

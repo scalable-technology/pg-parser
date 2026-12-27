@@ -207,7 +207,7 @@ impl Parser<'_> {
             if let Some(select) = next.filter(|t| keyword_id(Some(t)) == Some(PgToken::Select)) {
                 return Err(self.syntax(Some(select)));
             }
-            elem.expr = Some(Box::new(self.parse_paren_a_expr()?));
+            elem.expr = Some(self.parse_paren_a_expr()?);
         } else if let Some(end) = self.func_name_end().filter(|&end| {
             self.tokens
                 .get(end)

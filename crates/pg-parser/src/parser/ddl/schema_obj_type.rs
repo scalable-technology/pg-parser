@@ -338,7 +338,7 @@ impl Parser<'_> {
             }
             Some(PgToken::Check) => {
                 self.bump();
-                constraint.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
+                constraint.raw_expr = Some(self.parse_paren_a_expr()?);
                 if self.eat_keyword(PgToken::No) {
                     self.expect_kw(PgToken::Inherit)?;
                     constraint.is_no_inherit = true;

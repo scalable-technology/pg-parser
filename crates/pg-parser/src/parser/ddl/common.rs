@@ -510,6 +510,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `stmt`, a statement built whole, then [`Parser::finish_stmt`]: a
+    /// reader passes the result of its last step here instead of holding
+    /// the node in its own frame while that step parses (parser/ddl/mod.rs,
+    /// "Stack").
+    pub(in crate::parser) fn finished(&self, stmt: Result<Node>) -> Result<Node> {
+        let stmt = stmt?;
+        self.finish_stmt()?;
+        Ok(stmt)
+    }
+
     // ---- CREATE head -------------------------------------------------
 
     /// `CREATE [OR REPLACE] [OptTemp]` at the cursor (which is `CREATE`),
@@ -1190,14 +1200,15 @@ impl<'a> Parser<'a> {
     /// its own, and no such rule takes one (the oracle, at each caller:
     /// `CHECK (a, b)`, `USING (a, b)`, `WHEN (x, y)`, `CREATE INDEX ON t
     /// ((a, b))`, `PARTITION BY RANGE ((a, b))`). Any other token that is
-    /// not the `)` is [`Parser::expr_follow_error`]'s.
-    pub(in crate::parser) fn parse_paren_a_expr(&mut self) -> Result<Node> {
+    /// not the `)` is [`Parser::expr_follow_error`]'s. Boxed, as
+    /// [`Parser::parse_expr`] returns it (parser/ddl/mod.rs, "Stack").
+    pub(in crate::parser) fn parse_paren_a_expr(&mut self) -> Result<Box<Node>> {
         self.expect_token(TokenKind::LParen)?;
         let expr = self.parse_expr()?;
         match self.peek() {
             Some(t) if t.kind == TokenKind::RParen => {
                 self.bump();
-                Ok(*expr)
+                Ok(expr)
             }
             Some(t) if t.kind == TokenKind::Comma => Err(self.syntax(Some(t))),
             t => Err(self.expr_follow_error(t)),

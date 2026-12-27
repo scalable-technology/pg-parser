@@ -85,8 +85,8 @@ impl Parser<'_> {
             return self.table_create_foreign_table();
         }
         self.expect_kw(PgToken::Table)?;
-        let stmt = self.table_create_stmt(head.persistence.unwrap_or("p"))?;
-        Ok(node_of(node::Node::CreateStmt(stmt)))
+        self.table_create_stmt(head.persistence.unwrap_or("p"))
+            .map(|stmt| node_of(node::Node::CreateStmt(*stmt)))
     }
 
     /// `CreateStmt` (gram.y 3568) after `CREATE OptTemp TABLE`, with
@@ -107,14 +107,17 @@ impl Parser<'_> {
     /// `PARTITION`, or by `(` and a bare column name and `,` or `)` (its
     /// `opt_column_list`; `CREATE TABLE t (a)` is the oracle's error at the
     /// end, which is no `CreateStmt` either), is Unsupported there.
-    fn table_create_stmt(&mut self, persistence: &str) -> Result<CreateStmt> {
-        let if_not_exists = self.parse_opt_if_not_exists()?;
+    ///
+    /// Built in place on the heap, the clauses after the elements in a
+    /// frame of their own ([`Parser::table_create_stmt_tail`]): this frame
+    /// is under every expression of the elements (parser/ddl/mod.rs,
+    /// "Stack").
+    fn table_create_stmt(&mut self, persistence: &str) -> Result<Box<CreateStmt>> {
+        let mut stmt: Box<CreateStmt> = Box::default();
+        stmt.if_not_exists = self.parse_opt_if_not_exists()?;
         let mut relation = self.parse_qualified_name()?;
         relation.relpersistence = persistence.into();
-        let mut stmt = CreateStmt {
-            if_not_exists,
-            ..CreateStmt::default()
-        };
+        stmt.relation = Some(relation);
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
@@ -144,7 +147,15 @@ impl Parser<'_> {
             }
             _ => return Err(self.unsupported(token, "CREATE TABLE AS")),
         }
-        stmt.relation = Some(relation);
+        self.table_create_stmt_tail(&mut stmt)?;
+        Ok(stmt)
+    }
+
+    /// `OptPartitionSpec table_access_method_clause OptWith
+    /// OnCommitOption OptTableSpace` after a `CreateStmt`'s elements, into
+    /// `stmt`, then the end of the statement.
+    #[inline(never)]
+    fn table_create_stmt_tail(&mut self, stmt: &mut CreateStmt) -> Result<()> {
         stmt.partspec = self.table_opt_partition_spec()?;
         stmt.access_method = self.table_access_method_clause()?;
         stmt.options = self.table_opt_with()?;
@@ -152,8 +163,7 @@ impl Parser<'_> {
         if self.eat_keyword(PgToken::Tablespace) {
             stmt.tablespacename = self.parse_col_id()?;
         }
-        self.finish_stmt()?;
-        Ok(stmt)
+        self.finish_stmt()
     }
 
     /// Whether the cursor (a `(`) starts `create_as_target`'s
@@ -326,7 +336,7 @@ impl Parser<'_> {
             ..PartitionElem::default()
         };
         if token.kind == TokenKind::LParen {
-            elem.expr = Some(Box::new(self.parse_paren_a_expr()?));
+            elem.expr = Some(self.parse_paren_a_expr()?);
         } else if is_col_id(&token.kind)
             && !self
                 .peek_nth(1)

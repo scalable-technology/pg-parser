@@ -532,13 +532,13 @@ impl<'a> Parser<'a> {
     /// ([`Parser::parse_expr`]) and rejects a `,` after the expression.
     fn parse_policy_exprs(&mut self) -> Result<PolicyExprs> {
         let qual = if self.eat_keyword(PgToken::Using) {
-            Some(Box::new(self.parse_paren_a_expr()?))
+            Some(self.parse_paren_a_expr()?)
         } else {
             None
         };
         let with_check = if self.eat_keyword(PgToken::With) {
             self.expect_kw(PgToken::Check)?;
-            Some(Box::new(self.parse_paren_a_expr()?))
+            Some(self.parse_paren_a_expr()?)
         } else {
             None
         };

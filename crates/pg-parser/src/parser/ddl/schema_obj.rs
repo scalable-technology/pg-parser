@@ -45,8 +45,8 @@ use crate::error::{Error, Result};
 use crate::lexer::Token;
 use crate::protobuf::{
     node, AlterExtensionStmt, AlterObjectSchemaStmt, AlterSeqStmt, CreateExtensionStmt,
-    CreateSchemaStmt, CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RefreshMatViewStmt,
-    RenameStmt, Token as PgToken,
+    CreateSchemaStmt, CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RangeVar,
+    RefreshMatViewStmt, RenameStmt, Token as PgToken,
 };
 
 impl Parser<'_> {
@@ -317,6 +317,10 @@ impl Parser<'_> {
     /// it is the option only before `CYCLE`, `MAXVALUE` or `MINVALUE`.
     /// No `SeqOptElem` starts like an `alter_table_cmd` otherwise
     /// (`OWNED` and `OWNER`, `RESTART` and `RESET` are distinct tokens).
+    ///
+    /// The forms but `alter_table_cmds` are
+    /// [`Parser::parse_alter_seq_stmt`]'s: this frame is under every
+    /// expression of a command (parser/ddl/mod.rs, "Stack").
     fn parse_alter_seq(&mut self) -> Result<Node> {
         let missing_ok = self.parse_opt_if_exists();
         let sequence = self.parse_qualified_name()?;
@@ -328,6 +332,26 @@ impl Parser<'_> {
                     second,
                     Some(PgToken::Cycle | PgToken::Maxvalue | PgToken::Minvalue)
                 ));
+        let set_schema = first == Some(PgToken::Set) && second == Some(PgToken::Schema);
+        if seq_opt || set_schema || first == Some(PgToken::Rename) {
+            return self.parse_alter_seq_stmt(sequence, missing_ok, seq_opt);
+        }
+        let stmt =
+            self.parse_alter_table_cmds_stmt(sequence, ObjectType::ObjectSequence, missing_ok);
+        self.finished(stmt)
+    }
+
+    /// The `AlterSeqStmt` (`seq_opt`), `RENAME TO` and `SET SCHEMA` forms
+    /// of [`Parser::parse_alter_seq`], the cursor after the name.
+    #[inline(never)]
+    fn parse_alter_seq_stmt(
+        &mut self,
+        sequence: RangeVar,
+        missing_ok: bool,
+        seq_opt: bool,
+    ) -> Result<Node> {
+        let first = keyword_id(self.peek());
+        let second = keyword_id(self.peek_nth(1));
         let stmt = if seq_opt {
             let options = self.parse_seq_opt_list()?;
             node::Node::AlterSeqStmt(AlterSeqStmt {
@@ -354,14 +378,10 @@ impl Parser<'_> {
                 newschema,
                 missing_ok,
             }))
-        } else if first == Some(PgToken::Rename) {
-            // No `alter_table_cmd` starts with `RENAME`: only `RENAME TO`.
-            return Err(self.syntax(self.peek_nth(1)));
         } else {
-            let stmt =
-                self.parse_alter_table_cmds_stmt(sequence, ObjectType::ObjectSequence, missing_ok)?;
-            self.finish_stmt()?;
-            return Ok(stmt);
+            // `RENAME` with no `TO`: no `alter_table_cmd` starts with
+            // `RENAME`, so only `RENAME TO`.
+            return Err(self.syntax(self.peek_nth(1)));
         };
         self.finish_stmt()?;
         Ok(node_of(stmt))

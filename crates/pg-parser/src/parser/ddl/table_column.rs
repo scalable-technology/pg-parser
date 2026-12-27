@@ -25,24 +25,54 @@ use crate::protobuf::{
 /// `CREATE_TABLE_LIKE_ALL` (`PG_INT32_MAX`).
 const LIKE_ALL: u32 = 0x7FFF_FFFF;
 
-/// A `Constraint` of `contype` at `location`, every other field empty
-/// (`makeNode`).
-pub(in crate::parser) fn constraint(contype: ConstrType, location: i32) -> Constraint {
-    Constraint {
-        contype: contype.into(),
-        location,
-        ..Constraint::default()
+/// The `ConstraintAttributeSpec` flags a table `CHECK` takes (`NOT VALID`,
+/// `NO INHERIT`).
+const CHECK_TAKES: CasTakes = CasTakes {
+    what: "CHECK",
+    deferrable: false,
+    not_valid: true,
+    no_inherit: true,
+};
+
+/// The flags a table `FOREIGN KEY` takes (`DEFERRABLE`, `INITIALLY ...`,
+/// `NOT VALID`).
+const FOREIGN_KEY_TAKES: CasTakes = CasTakes {
+    what: "FOREIGN KEY",
+    deferrable: true,
+    not_valid: true,
+    no_inherit: false,
+};
+
+/// The flags a table `UNIQUE` or `PRIMARY KEY` (`what`) takes
+/// (`DEFERRABLE`, `INITIALLY ...`).
+fn index_takes(what: &'static str) -> CasTakes {
+    CasTakes {
+        what,
+        deferrable: true,
+        not_valid: false,
+        no_inherit: false,
     }
 }
 
+/// A `Constraint` of `contype` at `location`, every other field empty
+/// (`makeNode`), built on the heap: a reader fills it in place, so the
+/// 600-byte struct is no local of a frame under an expression
+/// (parser/ddl/mod.rs, "Stack").
+pub(in crate::parser) fn constraint(contype: ConstrType, location: i32) -> Box<Constraint> {
+    let mut c: Box<Constraint> = Box::default();
+    c.contype = contype.into();
+    c.location = location;
+    c
+}
+
 /// A `Constraint` as a `Node`.
-pub(in crate::parser) fn constraint_node(c: Constraint) -> Node {
-    node_of(node::Node::Constraint(Box::new(c)))
+pub(in crate::parser) fn constraint_node(c: Box<Constraint>) -> Node {
+    node_of(node::Node::Constraint(c))
 }
 
 /// A `ColumnDef` as a `Node`.
-pub(in crate::parser) fn column_def_node(c: ColumnDef) -> Node {
-    node_of(node::Node::ColumnDef(Box::new(c)))
+pub(in crate::parser) fn column_def_node(c: Box<ColumnDef>) -> Node {
+    node_of(node::Node::ColumnDef(c))
 }
 
 impl Parser<'_> {
@@ -115,7 +145,7 @@ impl Parser<'_> {
         if typed {
             self.table_column_options()
         } else {
-            Ok(column_def_node(self.table_column_def()?))
+            self.table_column_def().map(column_def_node)
         }
     }
 
@@ -184,34 +214,27 @@ impl Parser<'_> {
     /// `columnDef` (gram.y 3770): `ColId Typename opt_column_storage
     /// opt_column_compression create_generic_options ColQualList`, at the
     /// name; `is_local` true, the `COLLATE` clause out of the constraint
-    /// list (`SplitColQualList`).
-    pub(in crate::parser) fn table_column_def(&mut self) -> Result<ColumnDef> {
-        let location = self.cursor_location()?;
-        let colname = self.parse_col_id()?;
-        let type_name = self.parse_typename()?;
-        let storage_name = self.table_opt_storage_like(PgToken::Storage)?;
-        let compression = self.table_opt_storage_like(PgToken::Compression)?;
-        let fdwoptions = self.table_create_generic_options()?;
-        let (constraints, coll_clause) = self.parse_col_qual_list()?;
-        Ok(ColumnDef {
-            colname,
-            type_name: Some(type_name),
-            compression,
-            storage_name,
-            is_local: true,
-            fdwoptions,
-            constraints,
-            coll_clause,
-            location,
-            ..ColumnDef::default()
-        })
+    /// list (`SplitColQualList`). Built in place on the heap
+    /// (parser/ddl/mod.rs, "Stack").
+    pub(in crate::parser) fn table_column_def(&mut self) -> Result<Box<ColumnDef>> {
+        let mut def: Box<ColumnDef> = Box::default();
+        def.location = self.cursor_location()?;
+        def.colname = self.parse_col_id()?;
+        def.type_name = Some(self.parse_typename()?);
+        def.storage_name = self.table_opt_storage_like(PgToken::Storage)?;
+        def.compression = self.table_opt_storage_like(PgToken::Compression)?;
+        def.fdwoptions = self.table_create_generic_options()?;
+        def.is_local = true;
+        (def.constraints, def.coll_clause) = self.parse_col_qual_list()?;
+        Ok(def)
     }
 
     /// `columnOptions` (gram.y 3794): `ColId ColQualList` or `ColId WITH
     /// OPTIONS ColQualList`, a `ColumnDef` with no type.
     fn table_column_options(&mut self) -> Result<Node> {
-        let location = self.cursor_location()?;
-        let colname = self.parse_col_id()?;
+        let mut def: Box<ColumnDef> = Box::default();
+        def.location = self.cursor_location()?;
+        def.colname = self.parse_col_id()?;
         if self.at_keyword(PgToken::With)
             && self
                 .peek_nth(1)
@@ -219,15 +242,9 @@ impl Parser<'_> {
         {
             self.pos += 2;
         }
-        let (constraints, coll_clause) = self.parse_col_qual_list()?;
-        Ok(column_def_node(ColumnDef {
-            colname,
-            is_local: true,
-            constraints,
-            coll_clause,
-            location,
-            ..ColumnDef::default()
-        }))
+        def.is_local = true;
+        (def.constraints, def.coll_clause) = self.parse_col_qual_list()?;
+        Ok(column_def_node(def))
     }
 
     /// `opt_column_storage` / `opt_column_compression` (gram.y 3834,
@@ -258,7 +275,9 @@ impl Parser<'_> {
         let mut collate: Option<Box<CollateClause>> = None;
         while let Some(token) = self.peek().filter(|t| starts_col_constraint(t)) {
             let location = offset_i32(token.span.start)?;
-            match keyword_id(Some(token)) {
+            // One boxed `Constraint` per element, one push (module docs:
+            // this frame is under a `DEFAULT` or `CHECK` expression).
+            let c = match keyword_id(Some(token)) {
                 Some(PgToken::Collate) => {
                     self.bump();
                     let collname = self.parse_any_name_nodes()?;
@@ -273,6 +292,7 @@ impl Parser<'_> {
                         collname,
                         location,
                     }));
+                    continue;
                 }
                 Some(PgToken::Constraint) => {
                     self.bump();
@@ -280,14 +300,11 @@ impl Parser<'_> {
                     let mut c = self.table_col_constraint_elem()?;
                     c.conname = conname;
                     c.location = location;
-                    constraints.push(constraint_node(c));
+                    c
                 }
                 Some(PgToken::Deferrable) => {
                     self.bump();
-                    constraints.push(constraint_node(constraint(
-                        ConstrType::ConstrAttrDeferrable,
-                        location,
-                    )));
+                    constraint(ConstrType::ConstrAttrDeferrable, location)
                 }
                 Some(PgToken::Initially) => {
                     self.bump();
@@ -297,7 +314,7 @@ impl Parser<'_> {
                         _ => return Err(self.syntax(self.peek())),
                     };
                     self.bump();
-                    constraints.push(constraint_node(constraint(contype, location)));
+                    constraint(contype, location)
                 }
                 Some(PgToken::Not)
                     if self
@@ -305,16 +322,11 @@ impl Parser<'_> {
                         .is_some_and(|t| is_keyword(t, PgToken::Deferrable)) =>
                 {
                     self.pos += 2;
-                    constraints.push(constraint_node(constraint(
-                        ConstrType::ConstrAttrNotDeferrable,
-                        location,
-                    )));
+                    constraint(ConstrType::ConstrAttrNotDeferrable, location)
                 }
-                _ => {
-                    let c = self.table_col_constraint_elem()?;
-                    constraints.push(constraint_node(c));
-                }
-            }
+                _ => self.table_col_constraint_elem()?,
+            };
+            constraints.push(constraint_node(c));
         }
         Ok((constraints, collate))
     }
@@ -334,68 +346,66 @@ impl Parser<'_> {
     ///   `ALWAYS`: the action's error at `generated_when`);
     /// - `REFERENCES qualified_name opt_column_list key_match
     ///   key_actions` (`initially_valid`).
-    fn table_col_constraint_elem(&mut self) -> Result<Constraint> {
+    ///
+    /// One boxed `Constraint` per element, filled in place: this frame is
+    /// under the `CHECK`, `DEFAULT` or `GENERATED` expression
+    /// (parser/ddl/mod.rs, "Stack").
+    fn table_col_constraint_elem(&mut self) -> Result<Box<Constraint>> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
-        match keyword_id(Some(token)) {
+        let id = keyword_id(Some(token));
+        let contype = match id {
+            Some(PgToken::Not) => ConstrType::ConstrNotnull,
+            Some(PgToken::NullP) => ConstrType::ConstrNull,
+            Some(PgToken::Unique) => ConstrType::ConstrUnique,
+            Some(PgToken::Primary) => ConstrType::ConstrPrimary,
+            Some(PgToken::Check) => ConstrType::ConstrCheck,
+            Some(PgToken::Default) => ConstrType::ConstrDefault,
+            // `GENERATED ... AS IDENTITY` is `CONSTR_IDENTITY` (below).
+            Some(PgToken::Generated) => ConstrType::ConstrGenerated,
+            Some(PgToken::References) => ConstrType::ConstrForeign,
+            _ => return Err(self.syntax(Some(token))),
+        };
+        self.bump();
+        let mut c = constraint(contype, location);
+        match id {
             Some(PgToken::Not) => {
-                self.bump();
                 self.expect_kw(PgToken::NullP)?;
-                Ok(constraint(ConstrType::ConstrNotnull, location))
-            }
-            Some(PgToken::NullP) => {
-                self.bump();
-                Ok(constraint(ConstrType::ConstrNull, location))
             }
             Some(PgToken::Unique) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrUnique, location);
                 c.nulls_not_distinct = self.table_opt_unique_null_treatment()?;
                 c.options = self.parse_opt_definition()?;
                 c.indexspace = self.table_opt_cons_table_space()?;
-                Ok(c)
             }
             Some(PgToken::Primary) => {
-                self.bump();
                 self.expect_kw(PgToken::Key)?;
-                let mut c = constraint(ConstrType::ConstrPrimary, location);
                 c.options = self.parse_opt_definition()?;
                 c.indexspace = self.table_opt_cons_table_space()?;
-                Ok(c)
             }
             Some(PgToken::Check) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrCheck, location);
-                c.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
+                c.raw_expr = Some(self.parse_paren_a_expr()?);
                 if self.eat_keyword(PgToken::No) {
                     self.expect_kw(PgToken::Inherit)?;
                     c.is_no_inherit = true;
                 }
                 c.initially_valid = true;
-                Ok(c)
             }
             Some(PgToken::Default) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrDefault, location);
                 c.raw_expr = Some(self.parse_default_b_expr()?);
                 self.default_b_expr_follow(true)?;
-                Ok(c)
             }
             Some(PgToken::Generated) => {
-                self.bump();
                 let (generated_when, when_at) = self.table_generated_when()?;
                 self.expect_kw(PgToken::As)?;
+                c.generated_when = generated_when.into();
                 if self.eat_keyword(PgToken::IdentityP) {
-                    let mut c = constraint(ConstrType::ConstrIdentity, location);
-                    c.generated_when = generated_when.into();
+                    c.contype = ConstrType::ConstrIdentity.into();
                     c.options = self.table_opt_parenthesized_seq_opt_list()?;
                     return Ok(c);
                 }
-                let mut c = constraint(ConstrType::ConstrGenerated, location);
-                c.generated_when = generated_when.into();
-                c.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
+                c.raw_expr = Some(self.parse_paren_a_expr()?);
                 self.expect_kw(PgToken::Stored)?;
                 if generated_when != "a" {
                     return Err(Error::Syntax {
@@ -404,19 +414,17 @@ impl Parser<'_> {
                         offset: when_at,
                     });
                 }
-                Ok(c)
             }
             Some(PgToken::References) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrForeign, location);
                 c.pktable = Some(self.parse_qualified_name()?);
                 c.pk_attrs = self.parse_opt_column_list()?;
                 self.table_fk_tail(&mut c)?;
                 c.initially_valid = true;
-                Ok(c)
             }
-            _ => Err(self.syntax(Some(token))),
+            // `NULL_P`: nothing more.
+            _ => {}
         }
+        Ok(c)
     }
 
     /// `generated_when: ALWAYS | BY DEFAULT` (gram.y 4025): `a` or `d`
@@ -573,7 +581,7 @@ impl Parser<'_> {
             c.location = offset_i32(token.span.start)?;
             return Ok(constraint_node(c));
         }
-        Ok(constraint_node(self.table_constraint_elem()?))
+        self.table_constraint_elem().map(constraint_node)
     }
 
     /// `ConstraintElem` (gram.y 4129) at the cursor, at its first keyword:
@@ -588,86 +596,54 @@ impl Parser<'_> {
     ///   opt_column_list key_match key_actions ConstraintAttributeSpec`
     ///   (`DEFERRABLE`, `INITIALLY ...`, `NOT VALID`);
     /// - `EXCLUDE ...`: Unsupported.
-    fn table_constraint_elem(&mut self) -> Result<Constraint> {
+    ///
+    /// One boxed `Constraint`, filled in place: this frame is under the
+    /// `CHECK` expression (parser/ddl/mod.rs, "Stack").
+    fn table_constraint_elem(&mut self) -> Result<Box<Constraint>> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
         let location = offset_i32(token.span.start)?;
-        let index_takes = |what| CasTakes {
-            what,
-            deferrable: true,
-            not_valid: false,
-            no_inherit: false,
+        let id = keyword_id(Some(token));
+        let (contype, takes) = match id {
+            Some(PgToken::Check) => (ConstrType::ConstrCheck, CHECK_TAKES),
+            Some(PgToken::Unique) => (ConstrType::ConstrUnique, index_takes("UNIQUE")),
+            Some(PgToken::Primary) => (ConstrType::ConstrPrimary, index_takes("PRIMARY KEY")),
+            Some(PgToken::Foreign) => (ConstrType::ConstrForeign, FOREIGN_KEY_TAKES),
+            Some(PgToken::Exclude) => return Err(self.unsupported(token, "EXCLUDE constraint")),
+            _ => return Err(self.syntax(Some(token))),
         };
-        match keyword_id(Some(token)) {
-            Some(PgToken::Check) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrCheck, location);
-                c.raw_expr = Some(Box::new(self.parse_paren_a_expr()?));
-                let cas = self.parse_constraint_attribute_spec()?;
-                cas.apply(
-                    &mut c,
-                    CasTakes {
-                        what: "CHECK",
-                        deferrable: false,
-                        not_valid: true,
-                        no_inherit: true,
-                    },
-                )?;
-                c.initially_valid = !c.skip_validation;
-                Ok(c)
-            }
-            Some(PgToken::Unique) => {
-                self.bump();
-                let mut c = constraint(ConstrType::ConstrUnique, location);
+        self.bump();
+        if matches!(id, Some(PgToken::Primary | PgToken::Foreign)) {
+            self.expect_kw(PgToken::Key)?;
+        }
+        let mut c = constraint(contype, location);
+        match id {
+            Some(PgToken::Check) => c.raw_expr = Some(self.parse_paren_a_expr()?),
+            Some(PgToken::Unique | PgToken::Primary) => {
                 if self.at_keyword(PgToken::Using) {
                     c.indexname = self.table_existing_index()?;
                 } else {
-                    c.nulls_not_distinct = self.table_opt_unique_null_treatment()?;
+                    if id == Some(PgToken::Unique) {
+                        c.nulls_not_distinct = self.table_opt_unique_null_treatment()?;
+                    }
                     self.table_index_constraint_body(&mut c)?;
                 }
-                let cas = self.parse_constraint_attribute_spec()?;
-                cas.apply(&mut c, index_takes("UNIQUE"))?;
-                Ok(c)
             }
-            Some(PgToken::Primary) => {
-                self.bump();
-                self.expect_kw(PgToken::Key)?;
-                let mut c = constraint(ConstrType::ConstrPrimary, location);
-                if self.at_keyword(PgToken::Using) {
-                    c.indexname = self.table_existing_index()?;
-                } else {
-                    self.table_index_constraint_body(&mut c)?;
-                }
-                let cas = self.parse_constraint_attribute_spec()?;
-                cas.apply(&mut c, index_takes("PRIMARY KEY"))?;
-                Ok(c)
-            }
-            Some(PgToken::Foreign) => {
-                self.bump();
-                self.expect_kw(PgToken::Key)?;
-                let mut c = constraint(ConstrType::ConstrForeign, location);
+            _ => {
                 c.fk_attrs = self.parse_column_list()?;
                 self.expect_kw(PgToken::References)?;
                 c.pktable = Some(self.parse_qualified_name()?);
                 c.pk_attrs = self.parse_opt_column_list()?;
                 self.table_fk_tail(&mut c)?;
-                let cas = self.parse_constraint_attribute_spec()?;
-                cas.apply(
-                    &mut c,
-                    CasTakes {
-                        what: "FOREIGN KEY",
-                        deferrable: true,
-                        not_valid: true,
-                        no_inherit: false,
-                    },
-                )?;
-                c.initially_valid = !c.skip_validation;
-                Ok(c)
             }
-            Some(PgToken::Exclude) => Err(self.unsupported(token, "EXCLUDE constraint")),
-            _ => Err(self.syntax(Some(token))),
         }
+        let cas = self.parse_constraint_attribute_spec()?;
+        cas.apply(&mut c, takes)?;
+        if matches!(id, Some(PgToken::Check | PgToken::Foreign)) {
+            c.initially_valid = !c.skip_validation;
+        }
+        Ok(c)
     }
 
     /// `'(' columnList ')' opt_c_include opt_definition OptConsTableSpace`

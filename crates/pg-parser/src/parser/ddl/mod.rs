@@ -55,6 +55,22 @@
 //! `parse_expr` stops before them there. In DDL nothing takes a label
 //! after an expression, so such a keyword left at the cursor is the
 //! oracle's syntax error: [`Parser::expr_follow_error`] says so.
+//!
+//! **Stack.** An expression in a statement nests to `max_depth` on top of
+//! the frames of every statement reader that leads to it, and a debug
+//! build gives each reader one frame slot per temporary of every match
+//! arm (a `Node` is 584 bytes). So a reader on the way to an expression
+//! keeps its frame small: it returns a large node boxed (`Box<Constraint>`,
+//! `Box<ColumnDef>`, `Box<CreateStmt>`, the `Box<Node>` of
+//! [`Parser::parse_paren_a_expr`]), builds it in place (`Box::default()`,
+//! not a by-value local per arm), maps a reader's result instead of
+//! holding it (`.map(column_def_node)`), and gives the arms that build
+//! nodes and hold no expression their own `#[inline(never)]` function.
+//! What runs after the expression, such as [`Parser::finished`], is no
+//! frame under it. crates/pg-parser-oracle/tests/ddl_stack.rs checks the
+//! statements that hold an expression at `max_depth` on a 256 KiB debug
+//! thread, and on a smaller canary stack, so a frame that grows fails
+//! there first.
 
 mod common;
 mod routine;
@@ -96,13 +112,22 @@ impl<'a> Parser<'a> {
     /// router checks it (the fail-closed contract, module docs).
     pub(super) fn parse_ddl_stmt(&mut self, token: &'a Token) -> Result<Node> {
         let stmt = match self.route() {
-            Some(Family::Utility) => self.parse_utility_stmt()?,
-            Some(Family::Security) => self.parse_security_stmt()?,
-            Some(Family::SchemaObj) => self.parse_schema_obj_stmt()?,
-            Some(Family::Table) => self.parse_table_stmt()?,
-            Some(Family::Routine) => self.parse_routine_stmt()?,
-            None => return Err(self.unsupported(token, "statement")),
+            Some(Family::Utility) => self.parse_utility_stmt(),
+            Some(Family::Security) => self.parse_security_stmt(),
+            Some(Family::SchemaObj) => self.parse_schema_obj_stmt(),
+            Some(Family::Table) => self.parse_table_stmt(),
+            Some(Family::Routine) => self.parse_routine_stmt(),
+            None => Err(self.unsupported(token, "statement")),
         };
+        self.ddl_stmt_end(stmt)
+    }
+
+    /// The router's check of what follows a statement (the fail-closed
+    /// contract, module docs), in its own frame: the statement's node is
+    /// no local of [`Parser::parse_ddl_stmt`], whose frame is under every
+    /// deep expression a statement holds (module docs, "Stack").
+    fn ddl_stmt_end(&self, stmt: Result<Node>) -> Result<Node> {
+        let stmt = stmt?;
         match self.peek() {
             None => Ok(stmt),
             Some(t) if t.kind == TokenKind::Semicolon => Ok(stmt),
