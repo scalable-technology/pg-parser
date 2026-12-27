@@ -552,6 +552,9 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn read_select_offset(&mut self, limits: &mut SelectLimits<'a>) -> Result<()> {
         let at = self.peek().ok_or_else(|| self.syntax(None))?;
+        if let Some(err) = self.clause_expr_start_error() {
+            return Err(err);
+        }
         let (value, simple) = self.parse_offset_expr()?;
         if self.peek().is_some_and(row_keyword) {
             if !simple {
@@ -577,6 +580,9 @@ impl<'a> Parser<'a> {
                 self.parse_expr()?
             };
             if self.eat_kind(TokenKind::Comma) {
+                if let Some(err) = self.clause_expr_start_error() {
+                    return Err(err);
+                }
                 let _ = self.parse_expr()?;
                 return Err(Error::Syntax {
                     message: "LIMIT #,# syntax is not supported".into(),
@@ -598,6 +604,9 @@ impl<'a> Parser<'a> {
                 self.height = 0;
                 select_const(Some(1), -1)
             } else {
+                if let Some(err) = self.clause_expr_start_error() {
+                    return Err(err);
+                }
                 self.parse_fetch_value()?
             };
             if !self.eat_keyword(PgToken::Row) {

@@ -132,3 +132,55 @@ fn m3b_negative_fixtures_are_rejected_by_both_parsers() {
         );
     }
 }
+
+#[test]
+fn m3ab_cold_audit_regressions() {
+    // Finding #2: CTE CYCLE TO/DEFAULT only accepts AexprConst, never FuncCall
+    // or trailing casts.
+    for sql in [
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO f(1) DEFAULT 'N' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO f((SELECT 1)) DEFAULT 'N' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO count(*) DEFAULT 0 USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO f(1) FILTER (WHERE true) DEFAULT 'N' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO f(1) WITHIN GROUP (ORDER BY 1) DEFAULT 'N' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO f() DEFAULT 'N' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO text 'Y'::text DEFAULT 'N' USING p SELECT * FROM a",
+        // Finding #3: windowless function slots (FROM / ROWS FROM / ON CONFLICT)
+        // must never accept bare typed literals like `current_schema 'x'` or `$1`.
+        "SELECT * FROM current_schema 'x'",
+        "SELECT * FROM current_schema $1",
+        "SELECT * FROM ROWS FROM (current_schema 'x')",
+        "INSERT INTO t VALUES (1) ON CONFLICT (current_schema 'x') DO NOTHING",
+        "INSERT INTO t VALUES (1) ON CONFLICT (current_schema $1) DO NOTHING",
+        // Finding #4: _LA tokens in ON CONFLICT opclass option values must be
+        // syntax errors, never internal Unsupported errors.
+        "INSERT INTO t VALUES (1) ON CONFLICT (a op(k = not in)) DO NOTHING",
+        "INSERT INTO t VALUES (1) ON CONFLICT (a op(k = with time)) DO NOTHING",
+        "INSERT INTO t VALUES (1) ON CONFLICT (a op(k = with ordinality)) DO NOTHING",
+    ] {
+        assert!(
+            matches!(pg_query::parse(sql), Err(pg_query::Error::Parse(_))),
+            "oracle must reject {sql}"
+        );
+        let pure = pg_parser::parse(sql);
+        assert!(
+            matches!(pure, Err(pg_parser::Error::Syntax { .. })),
+            "pg_parser must return Syntax for {sql}, got {pure:?}"
+        );
+    }
+
+    // Valid forms that must remain accepted with exact AST parity (incl. Finding #5).
+    for sql in [
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO numeric(10, 2) '1.23' DEFAULT '0' USING p SELECT * FROM a",
+        "WITH a(x) AS (SELECT 1) CYCLE x SET m TO mytype(1) 'Y' DEFAULT 'N' USING p SELECT * FROM a",
+        "SELECT * FROM current_schema()",
+        "SELECT * FROM current_schema",
+        "SELECT JSON_ARRAY(WITH a AS (SELECT 1) SELECT * FROM a)",
+        "SELECT JSON_ARRAY(WITH a AS (SELECT 1) SELECT * FROM a FORMAT JSON RETURNING jsonb)",
+    ] {
+        let oracle = pg_query::parse(sql).unwrap_or_else(|e| panic!("oracle rejected {sql}: {e}"));
+        let pure = pg_parser::parse(sql).unwrap_or_else(|e| panic!("pg_parser rejected {sql}: {e}"));
+        pg_parser_oracle::compare_trees(&pure.protobuf, &oracle.protobuf)
+            .unwrap_or_else(|e| panic!("tree mismatch for {sql}: {e}"));
+    }
+}

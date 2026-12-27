@@ -219,12 +219,148 @@ fn m3cd_256_kib_stack() {
             name: "merge-cte",
             open: "(WITH m AS (MERGE INTO t USING s ON ",
             close: " WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m)",
-            levels: 18,
+            levels: 30,
+            flat: false,
+        },
+        Shape {
+            name: "merge-using",
+            open: "(WITH m AS (MERGE INTO t USING (SELECT ",
+            close: ") AS s ON true WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m)",
+            levels: 30,
+            flat: false,
+        },
+        Shape {
+            name: "merge-when-and",
+            open: "(WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED AND ",
+            close: " THEN DELETE RETURNING *) SELECT * FROM m)",
+            levels: 40,
+            flat: false,
+        },
+        Shape {
+            name: "merge-update-rhs",
+            open: "(WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET a = ",
+            close: " RETURNING *) SELECT * FROM m)",
+            levels: 40,
+            flat: false,
+        },
+        Shape {
+            name: "merge-update-indirection",
+            open: "(WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET a[",
+            close: "] = 1 RETURNING *) SELECT * FROM m)",
+            levels: 48,
+            flat: false,
+        },
+        Shape {
+            name: "merge-update-multi",
+            open:
+                "(WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET (a, b) = (",
+            close: ") RETURNING *) SELECT * FROM m)",
+            levels: 41,
+            flat: false,
+        },
+        Shape {
+            name: "merge-insert-indirection",
+            open: "(WITH m AS (MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT (a[",
+            close: "]) VALUES (1) RETURNING *) SELECT * FROM m)",
+            levels: 58,
+            flat: false,
+        },
+        Shape {
+            name: "merge-insert-values",
+            open: "(WITH m AS (MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT VALUES (",
+            close: ") RETURNING *) SELECT * FROM m)",
+            levels: 51,
             flat: false,
         },
     ];
     let report = stack::check_frame("stack_child", &frame, &shapes, &[]);
     assert!(report.failures.is_empty(), "{}", report.failures.join("\n"));
+
+    // All 8 bare-CTE / top-level MERGE audit repros must fail closed with
+    // RecursionLimit (never SIGABRT) at depth 20 and depth 200 on 256 KiB.
+    for (name, open, inner, close) in [
+        (
+            "bare-merge-insert-indirection",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT (a[(",
+            "SELECT 1",
+            ")]) VALUES (1) RETURNING *) SELECT 1",
+        ),
+        (
+            "bare-merge-update-indirection",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET a[(",
+            "SELECT 1",
+            ")] = 1 RETURNING *) SELECT 1",
+        ),
+        (
+            "bare-merge-update-multi",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET (a, b) = ((",
+            "SELECT 1",
+            ")) RETURNING *) SELECT 1",
+        ),
+        (
+            "bare-merge-update-rhs",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET a = (",
+            "SELECT 1",
+            ") RETURNING *) SELECT 1",
+        ),
+        (
+            "bare-merge-insert-values",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT VALUES ((",
+            "SELECT 1",
+            ")) RETURNING *) SELECT 1",
+        ),
+        (
+            "bare-merge-when-and",
+            "WITH m AS (MERGE INTO t USING s ON true WHEN MATCHED AND (",
+            "SELECT 1",
+            ") THEN DELETE RETURNING *) SELECT 1",
+        ),
+        (
+            "top-merge-using-cte",
+            "MERGE INTO t USING (WITH m AS (",
+            "SELECT 1",
+            ") SELECT * FROM m) AS s ON true WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "bare-merge-using",
+            "WITH m AS (MERGE INTO t USING (",
+            "SELECT 1",
+            ") AS s ON true WHEN MATCHED THEN DELETE RETURNING *) SELECT 1",
+        ),
+    ] {
+        for depth in [20usize, 200] {
+            let sql = format!("{}{inner}{}", open.repeat(depth), close.repeat(depth));
+            let outcome = stack::outcome_in_child("stack_child", &sql).unwrap_or_else(|e| {
+                panic!("{name} at depth {depth} overflowed 256 KiB debug stack: {e}")
+            });
+            assert!(
+                outcome.starts_with("RecursionLimit"),
+                "{name} at depth {depth}: expected RecursionLimit, got {outcome}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m3cd_audit_syntax_errors() {
+    for sql in [
+        "SELECT f() OVER (rows ORDER BY a)",
+        "SELECT f() OVER (ROWS all PRECEDING)",
+        "SELECT 1 OFFSET ALL",
+        "SELECT 1 OFFSET ALL ROWS",
+        "SELECT 1 FETCH FIRST ALL ROW ONLY",
+        "SELECT 1 LIMIT 1, ALL",
+    ] {
+        assert!(
+            matches!(pg_query::parse(sql), Err(pg_query::Error::Parse(_))),
+            "oracle must reject {sql}"
+        );
+        let pure = pg_parser::parse(sql);
+        assert!(
+            matches!(pure, Err(pg_parser::Error::Syntax { .. })),
+            "pg_parser must return Syntax for {sql}, got {pure:?}"
+        );
+    }
 }
 
 #[test]

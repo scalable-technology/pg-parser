@@ -3,7 +3,7 @@
 use super::cte::string_node;
 use super::from::Step;
 use super::indirection::is_star;
-use super::names::{is_col_id, is_col_label, is_type_function_name};
+use super::names::{is_col_id, is_col_label, is_reserved_keyword, is_type_function_name};
 use super::operators::binary_operator;
 use super::sublink::starts_select;
 use super::{is_keyword, offset_i32, Parser};
@@ -40,33 +40,40 @@ impl<'a> Parser<'a> {
         Ok(stmt)
     }
 
+    pub(super) fn enter_dml_frame(
+        &mut self,
+        token: &Token,
+        extra: usize,
+    ) -> Result<(usize, Option<usize>)> {
+        let levels = if self.depth == 0 { 0 } else { extra };
+        let outer = self.subquery;
+        self.enter_levels(token, levels)?;
+        if outer.is_some() {
+            self.subquery = Some(self.depth);
+        }
+        Ok((levels, outer))
+    }
+
+    pub(super) fn leave_dml_frame(&mut self, frame: (usize, Option<usize>)) {
+        self.depth -= frame.0;
+        self.subquery = frame.1;
+    }
+
     #[inline(never)]
     fn read_dml_statement(&mut self, token: &Token) -> Result<Box<Node>> {
         match token.kind {
             TokenKind::Keyword {
                 token: PgToken::Insert,
                 ..
-            } => self.read_insert(token).map(|stmt| {
-                Box::new(Node {
-                    node: Some(node::Node::InsertStmt(stmt)),
-                })
-            }),
+            } => self.read_insert(token).map(wrap_insert_stmt),
             TokenKind::Keyword {
                 token: PgToken::Update,
                 ..
-            } => self.read_update(token).map(|stmt| {
-                Box::new(Node {
-                    node: Some(node::Node::UpdateStmt(stmt)),
-                })
-            }),
+            } => self.read_update(token).map(wrap_update_stmt),
             TokenKind::Keyword {
                 token: PgToken::DeleteP,
                 ..
-            } => self.read_delete(token).map(|stmt| {
-                Box::new(Node {
-                    node: Some(node::Node::DeleteStmt(stmt)),
-                })
-            }),
+            } => self.read_delete(token).map(wrap_delete_stmt),
             _ => Err(self.syntax(Some(token))),
         }
     }
@@ -250,12 +257,7 @@ impl<'a> Parser<'a> {
         {
             self.bump();
             self.bump();
-            return Ok(Some(Box::new(Node {
-                node: Some(node::Node::CurrentOfExpr(Box::new(CurrentOfExpr {
-                    cursor_name: self.read_col_id()?,
-                    ..Default::default()
-                }))),
-            })));
+            return Ok(Some(wrap_current_of(self.read_col_id()?)));
         }
         self.parse_expr().map(Some)
     }
@@ -291,15 +293,17 @@ impl<'a> Parser<'a> {
     /// in the indirection list, including names before the first subscript.
     #[inline(never)]
     fn read_target_indirection(&mut self) -> Result<Vec<Node>> {
-        let base = Box::new(Node {
-            node: Some(node::Node::ParamRef(ParamRef::default())),
-        });
+        let token = self.peek().ok_or_else(|| self.syntax(None))?;
+        let frame = self.enter_dml_frame(token, 8)?;
+        let base = wrap_empty_param();
         let mut ind = self.start_indirection(base);
         while self.indirection_step(&mut ind) {
             let bound = self.parse_expr()?;
             self.push_bound(&mut ind, bound);
         }
-        let value = self.finish_indirection(&mut ind)?;
+        let value = self.finish_indirection(&mut ind);
+        self.leave_dml_frame(frame);
+        let value = value?;
         if let Some(node::Node::AIndirection(ind)) = value.node {
             return Ok(ind.indirection);
         }
@@ -400,6 +404,7 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn read_conflict(&mut self, on: &Token) -> Result<Box<OnConflictClause>> {
+        let frame = self.enter_dml_frame(on, 10)?;
         self.require_keyword(PgToken::Conflict)?;
         let mut clause = Box::new(OnConflictClause {
             infer: self.read_conflict_inference()?,
@@ -421,6 +426,7 @@ impl<'a> Parser<'a> {
             clause.where_clause = self.read_dml_where(false)?;
             tallest = tallest.max(self.height + 1);
         }
+        self.leave_dml_frame(frame);
         self.height = self.checked_height(on, tallest)?;
         Ok(clause)
     }
@@ -443,6 +449,7 @@ impl<'a> Parser<'a> {
         if !self.eat_kind(TokenKind::LParen) {
             return Ok(None);
         }
+        let frame = self.enter_dml_frame(first, 10)?;
         let mut infer = Box::new(InferClause {
             location: offset_i32(first.span.start)?,
             ..Default::default()
@@ -457,6 +464,7 @@ impl<'a> Parser<'a> {
         }
         self.require_kind(TokenKind::RParen)?;
         infer.where_clause = self.read_dml_where(false)?;
+        self.leave_dml_frame(frame);
         self.height = self.checked_height(first, tallest.max(self.height) + 2)?;
         Ok(Some(infer))
     }
@@ -524,9 +532,7 @@ impl<'a> Parser<'a> {
         }
         .into();
         self.height = self.checked_height(first, height)?;
-        Ok(Node {
-            node: Some(node::Node::IndexElem(elem)),
-        })
+        Ok(wrap_index_elem(elem))
     }
 
     #[inline(never)]
@@ -541,6 +547,8 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn read_opclass_options(&mut self) -> Result<Vec<Node>> {
+        let start = self.peek().ok_or_else(|| self.syntax(None))?;
+        let frame = self.enter_dml_frame(start, 16)?;
         let mut options = Vec::new();
         let mut tallest = 0;
         loop {
@@ -560,16 +568,15 @@ impl<'a> Parser<'a> {
                 arg = Some(self.read_opclass_option_value()?);
                 tallest = tallest.max(self.height + 1);
             }
-            options.push(Node {
-                node: Some(node::Node::DefElem(Box::new(DefElem {
-                    defnamespace: namespace,
-                    defname: name,
-                    arg,
-                    defaction: DefElemAction::DefelemUnspec.into(),
-                    location: offset_i32(first.span.start)?,
-                }))),
-            });
+            push_def_elem(
+                &mut options,
+                namespace,
+                name,
+                arg,
+                offset_i32(first.span.start)?,
+            );
             if !self.eat_kind(TokenKind::Comma) {
+                self.leave_dml_frame(frame);
                 self.height = tallest;
                 return Ok(options);
             }
@@ -585,9 +592,6 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn read_opclass_option_value(&mut self) -> Result<Box<Node>> {
-        use crate::protobuf::KeywordKind;
-        use crate::protobuf::List;
-
         self.height = 0;
         let first = self.peek().ok_or_else(|| self.syntax(None))?;
         let sign = match first.text(self.sql) {
@@ -635,32 +639,20 @@ impl<'a> Parser<'a> {
                 };
                 Ok(Box::new(Node { node: Some(node) }))
             }
-            TokenKind::Keyword {
-                kind: KeywordKind::ReservedKeyword,
-                ..
-            } => self.take_name(value).map(string_node).map(Box::new),
-            _ if is_keyword(value, PgToken::None) => {
-                self.take_name(value).map(string_node).map(Box::new)
+            _ if is_reserved_keyword(&value.kind) || is_keyword(value, PgToken::None) => {
+                self.take_name(value).map(wrap_string)
             }
             _ if self.at_qual_op() => {
                 let names = self.read_qual_op()?;
                 self.height = 1;
-                Ok(Box::new(Node {
-                    node: Some(node::Node::List(List {
-                        items: names.into_iter().map(string_node).collect(),
-                    })),
-                }))
+                Ok(wrap_list(names))
             }
             TokenKind::Operator => {
                 let (operator, _) =
                     binary_operator(self.sql, value).ok_or_else(|| self.syntax(Some(value)))?;
                 self.bump();
                 self.height = 1;
-                Ok(Box::new(Node {
-                    node: Some(node::Node::List(List {
-                        items: vec![string_node(operator.to_owned())],
-                    })),
-                }))
+                Ok(wrap_list(vec![operator.to_owned()]))
             }
             _ => self.read_opclass_option_type(),
         }
@@ -711,9 +703,7 @@ impl<'a> Parser<'a> {
         self.height = self.height.max(usize::from(
             !ty.typmods.is_empty() || !ty.array_bounds.is_empty(),
         ));
-        Ok(Box::new(Node {
-            node: Some(node::Node::TypeName(*ty)),
-        }))
+        Ok(wrap_typename(ty))
     }
 
     /// The first name in func_type's qualified %TYPE form, if present.
@@ -777,21 +767,114 @@ fn wrap_target(target: ResTarget) -> Node {
     }
 }
 
+#[inline(never)]
+fn wrap_insert_stmt(stmt: Box<InsertStmt>) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::InsertStmt(stmt)),
+    })
+}
+
+#[inline(never)]
+fn wrap_update_stmt(stmt: Box<UpdateStmt>) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::UpdateStmt(stmt)),
+    })
+}
+
+#[inline(never)]
+fn wrap_delete_stmt(stmt: Box<DeleteStmt>) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::DeleteStmt(stmt)),
+    })
+}
+
+#[inline(never)]
+fn wrap_current_of(cursor_name: String) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::CurrentOfExpr(Box::new(CurrentOfExpr {
+            cursor_name,
+            ..Default::default()
+        }))),
+    })
+}
+
+#[inline(never)]
+fn wrap_empty_param() -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::ParamRef(ParamRef::default())),
+    })
+}
+
+#[inline(never)]
+fn wrap_index_elem(elem: Box<IndexElem>) -> Node {
+    Node {
+        node: Some(node::Node::IndexElem(elem)),
+    }
+}
+
+#[inline(never)]
+fn push_def_elem(
+    options: &mut Vec<Node>,
+    defnamespace: String,
+    defname: String,
+    arg: Option<Box<Node>>,
+    location: i32,
+) {
+    options.push(Node {
+        node: Some(node::Node::DefElem(Box::new(DefElem {
+            defnamespace,
+            defname,
+            arg,
+            defaction: DefElemAction::DefelemUnspec.into(),
+            location,
+        }))),
+    });
+}
+
+#[inline(never)]
+fn wrap_string(name: String) -> Box<Node> {
+    Box::new(string_node(name))
+}
+
+#[inline(never)]
+fn wrap_list(names: Vec<String>) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::List(crate::protobuf::List {
+            items: names.into_iter().map(string_node).collect(),
+        })),
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::boxed_local)] // keep TypeName off the recursive caller's debug stack frame
+fn wrap_typename(ty: Box<crate::protobuf::TypeName>) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::TypeName(*ty)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{parse, Error};
 
     const STACK: usize = 256 * 1024;
     const PROBE: &str = "PG_PARSER_M3B_STACK_PROBE";
-    const SHAPES: &[&str] = &[
-        "cte",
-        "dml-cte",
-        "dml-cte-rhs",
-        "scalar",
-        "insert",
-        "update",
-        "delete",
-        "copy",
+    const SHAPES: &[(&str, usize)] = &[
+        ("cte", 16),
+        ("dml-cte", 16),
+        ("dml-cte-rhs", 16),
+        ("scalar", 16),
+        ("insert", 16),
+        ("update", 16),
+        ("delete", 16),
+        ("copy", 16),
+        ("conflict-opclass", 4),
+        ("conflict-paren", 6),
+        ("conflict-func", 6),
+        ("conflict-where", 6),
+        ("conflict-update-multi", 6),
+        ("conflict-update-single", 6),
+        ("cte-cycle-typmod", 8),
     ];
 
     fn nested(shape: &str, levels: usize) -> String {
@@ -831,6 +914,41 @@ mod tests {
                 ),
             ),
             "copy" => format!("UPDATE t SET (a,b) = x{}", "::int".repeat(levels)),
+            "conflict-opclass" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (a op(k = numeric((",
+                "SELECT 1",
+                ")))) DO NOTHING) SELECT 1",
+            ),
+            "conflict-paren" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (((",
+                "SELECT 1",
+                "))) DO NOTHING) SELECT 1",
+            ),
+            "conflict-func" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (f((",
+                "SELECT 1",
+                "))) DO NOTHING) SELECT 1",
+            ),
+            "conflict-where" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE (",
+                "SELECT 1",
+                ") DO NOTHING) SELECT 1",
+            ),
+            "conflict-update-multi" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET (a[(",
+                "SELECT 1",
+                ")], b) = (1, 2) RETURNING 1) SELECT 1",
+            ),
+            "conflict-update-single" => layers(
+                "WITH q AS (INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET a[(",
+                "SELECT 1",
+                ")] = 1 RETURNING 1) SELECT 1",
+            ),
+            "cte-cycle-typmod" => layers(
+                "WITH a(x) AS (SELECT 1) CYCLE x SET m TO numeric((",
+                "SELECT 1",
+                ")) 'Y' DEFAULT 'N' USING p SELECT * FROM a",
+            ),
             _ => panic!("unknown shape {shape}"),
         }
     }
@@ -898,9 +1016,12 @@ mod tests {
 
     #[test]
     fn m3b_nested_statements_parse_and_drop_on_256_kib() {
-        for shape in SHAPES {
+        for &(shape, min_levels) in SHAPES {
             let levels = deepest(shape);
-            assert!(levels >= 16, "{shape} parsed only {levels} levels");
+            assert!(
+                levels >= min_levels,
+                "{shape} parsed only {levels} levels (need >= {min_levels})"
+            );
             assert_eq!(
                 probe(shape, levels, STACK).as_deref(),
                 Some("ok"),
@@ -930,7 +1051,7 @@ mod tests {
             "merge-source",
         ] {
             let levels = deepest(shape);
-            assert!(levels >= 8, "{shape} parsed only {levels} levels");
+            assert!(levels >= 6, "{shape} parsed only {levels} levels");
             assert_eq!(
                 probe(shape, levels, STACK).as_deref(),
                 Some("ok"),
@@ -952,7 +1073,7 @@ mod tests {
     #[test]
     #[ignore = "measure debug stack with one subprocess per probe"]
     fn m3b_stack_measurements() {
-        for shape in SHAPES {
+        for &(shape, _) in SHAPES {
             let levels = deepest(shape);
             let mut low = 0;
             let mut high = STACK / 4096;

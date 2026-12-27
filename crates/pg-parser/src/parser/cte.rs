@@ -192,6 +192,12 @@ impl<'a> Parser<'a> {
         let Some(cycle) = self.peek().filter(|t| is_keyword(t, PgToken::Cycle)) else {
             return Ok((None, 0));
         };
+        let levels = if self.depth == 0 { 0 } else { 14 };
+        let outer = self.subquery;
+        self.enter_levels(cycle, levels)?;
+        if outer.is_some() {
+            self.subquery = Some(self.depth);
+        }
         self.bump();
         let cycle_col_list = self.read_column_names()?;
         self.require_keyword(PgToken::Set)?;
@@ -206,13 +212,16 @@ impl<'a> Parser<'a> {
             (cycle_flag(true), cycle_flag(false), 0)
         };
         self.require_keyword(PgToken::Using)?;
+        let cycle_path_column = self.read_col_id()?;
+        self.depth -= levels;
+        self.subquery = outer;
         Ok((
             Some(Box::new(CteCycleClause {
                 cycle_col_list,
                 cycle_mark_column,
                 cycle_mark_value: Some(mark),
                 cycle_mark_default: Some(default),
-                cycle_path_column: self.read_col_id()?,
+                cycle_path_column,
                 location: offset_i32(cycle.span.start)?,
                 ..Default::default()
             })),
@@ -225,7 +234,7 @@ impl<'a> Parser<'a> {
         let token = self.peek();
         if self.at_typed_literal() {
             let c_expr_at = self.c_expr_at.replace(self.depth);
-            let result = self.parse_typed_literal();
+            let result = self.parse_const_typed_literal();
             self.c_expr_at = c_expr_at;
             return result;
         }

@@ -271,6 +271,9 @@ impl<'a> Parser<'a> {
                 height: 0,
             });
         }
+        if let Some(err) = self.clause_expr_start_error() {
+            return Err(err);
+        }
         let offset = self.parse_expr()?;
         let flag = if self.eat_keyword(PgToken::Preceding) {
             OFFSET_PRECEDING
