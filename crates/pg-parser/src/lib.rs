@@ -41,9 +41,9 @@ pub use keywords::lookup_keyword;
 pub use lexer::{scan, Token, TokenKind};
 pub use nodes::{push_children, NodeEnum, NodeMut, NodeRef};
 pub use parser::{parse, ParseResult, ParserOptions};
-pub use plpgsql::{parse_plpgsql, PlPgSqlFunction};
+pub use plpgsql::{parse_plpgsql, parse_plpgsql_json, PlPgSqlFunction};
 pub use protobuf::RawStmt;
-pub use splitter::split_with_scanner;
+pub use splitter::{split_with_parser, split_with_scanner};
 
 /// PostgreSQL major version targeted by this parser (`170004` = PostgreSQL 17.4).
 pub const PG_VERSION_NUM: u32 = 170004;

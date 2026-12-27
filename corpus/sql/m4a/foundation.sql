@@ -1,0 +1,71 @@
+-- M4a-0: the statements the DDL foundation builds whole, DISCARD, RESET
+-- and the generic SET (var_name, var_list, var_value, NumericOnly,
+-- Sconst, PARAM). Every unit is accepted by the oracle and parses to the
+-- same tree.
+DISCARD ALL;
+DISCARD PLANS;
+DISCARD SEQUENCES;
+DISCARD TEMP;
+DISCARD temporary;
+discard all ;
+RESET a;
+RESET a.b.c;
+RESET "A"."b";
+RESET ALL;
+RESET "all";
+RESET time;
+RESET session;
+RESET transaction;
+RESET TIME ZONE;
+RESET SESSION AUTHORIZATION;
+RESET TRANSACTION ISOLATION LEVEL;
+RESET int;
+RESET local;
+RESET role;
+SET a TO 1;
+SET a = 1;
+SET a TO DEFAULT;
+SET a = DEFAULT;
+SET a FROM CURRENT;
+SET LOCAL a TO 1;
+SET LOCAL a FROM CURRENT;
+SET SESSION a = DEFAULT;
+SET local TO 1;
+SET LOCAL LOCAL TO 1;
+SET session TO 1;
+SET SESSION session TO 1;
+SET SESSION local = 'x';
+SET local.x TO 1;
+SET session FROM current;
+SET role TO x;
+SET time TO x;
+SET schema = 'x';
+SET names TO x;
+SET transaction TO 1;
+SET xml TO 1;
+SET catalog TO 1;
+SET role.x TO 1;
+SET schema.x = 1;
+SET a.b.c.d.e TO 1;
+SET "A" TO E'x';
+SET search_path TO a, 'b', 1, -2.5, on, true;
+SET a = 1e5, 'x', on, off, true, false, "Q", none, int, public, trim, interval;
+SET a TO -1;
+SET a TO + 1;
+SET a TO -1.5;
+SET a TO +1.5;
+SET a TO -2147483648;
+SET a TO 2147483648;
+SET a TO 2147483647;
+SET a TO -2147483647;
+SET a TO -0x10;
+SET a TO 0b101, 0o17, 1_000, 01, .5, 1., -.5e-3;
+SET a TO $1;
+SET a TO $1, $2, 'x';
+SET a TO U&'d!0061t' UESCAPE '!';
+SET a TO $$dollar$$, $q$quoted$q$;
+SET a TO 'x'
+'y';
+SET a=-1;
+SET a = /* c */ 1 -- d
+;

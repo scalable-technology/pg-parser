@@ -1,0 +1,1 @@
+ALTER TYPE a DROP VALUE 'x'

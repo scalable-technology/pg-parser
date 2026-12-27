@@ -219,7 +219,7 @@ pub(super) fn binary_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a st
 /// `%prec` of its rule, `'+' a_expr %prec UMINUS`, `'-' a_expr %prec
 /// UMINUS` and `qual_Op a_expr %prec Op` (any `Op`: `~ a`, `@ - 1`). No
 /// other operator token starts an `a_expr`.
-fn prefix_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
+pub(super) fn prefix_operator<'a>(sql: &'a str, token: &Token) -> Option<(&'a str, &'static str)> {
     match binary_operator(sql, token)? {
         (name @ ("+" | "-"), _) => Some((name, "UMINUS")),
         (name, "Op") => Some((name, "Op")),
@@ -743,6 +743,76 @@ impl<'a> Parser<'a> {
         self.finish_operators(&mut ops)
     }
 
+    /// OFFSET with ROW/ROWS takes a c_expr or a signed numeric literal.
+    /// The ordinary a_expr reader records the last operand and cast, so
+    /// checking the narrower form does not reparse a nested offset.
+    #[inline(never)]
+    pub(super) fn parse_offset_expr(&mut self) -> Result<(Box<Node>, bool)> {
+        let start = self.pos;
+        let signed = self.signed_fetch_number();
+        let value = self.parse_expr()?;
+        Ok((
+            value,
+            self.expr_is_c_expr(start) || (signed && self.pos == start + 2),
+        ))
+    }
+
+    /// The last expression was a single operand with no outer cast or
+    /// prefix or postfix operator. DEFAULT is an a_expr on its own.
+    pub(super) fn expr_is_c_expr(&self, start: usize) -> bool {
+        self.last_operand == (start, self.pos)
+            && self.last_cast != self.pos
+            && !self
+                .tokens
+                .get(start)
+                .is_some_and(|t| is_keyword(t, PgToken::Default))
+    }
+
+    fn signed_fetch_number(&self) -> bool {
+        self.peek()
+            .is_some_and(|t| matches!(t.text(self.sql), "+" | "-"))
+            && self.tokens.get(self.pos + 1).is_some_and(|t| {
+                matches!(t.kind, TokenKind::IntegerLiteral | TokenKind::FloatLiteral)
+            })
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_fetch_value(&mut self) -> Result<Box<Node>> {
+        if !self.signed_fetch_number() {
+            return self.parse_fetch_operand();
+        }
+        let sign = self.peek().ok_or_else(|| self.syntax(None))?;
+        self.bump();
+        let mut number = self.parse_atom(self.peek())?;
+        self.height = 0;
+        let location = offset_i32(sign.span.start)?;
+        if sign.text(self.sql) == "-" {
+            negate(&mut number, location);
+            return Ok(number);
+        }
+        self.height = self.checked_height(sign, 1)?;
+        Ok(Box::new(Node {
+            node: Some(node::Node::AExpr(Box::new(AExpr {
+                kind: AExprKind::AexprOp.into(),
+                name: vec![string_node("+".into())],
+                lexpr: None,
+                rexpr: Some(number),
+                location,
+            }))),
+        }))
+    }
+
+    #[inline(never)]
+    fn parse_fetch_operand(&mut self) -> Result<Box<Node>> {
+        if let Some(e) = self.c_expr_start_error() {
+            return Err(e);
+        }
+        let outer = self.c_expr_at.replace(self.depth);
+        let operand = self.parse_operand();
+        self.c_expr_at = outer;
+        operand
+    }
+
     #[inline(never)]
     fn start_operators(&self) -> Box<Operators<'a>> {
         Box::new(Operators {
@@ -828,15 +898,15 @@ impl<'a> Parser<'a> {
             let right = self.parse_overlaps_row();
             self.push_overlaps(ops, right, at);
         }
-        while let Some(form) = ops.recast.take() {
-            let operand = self.parse_typecasts(form);
-            self.push_operand(ops, operand);
-        }
-        // The subquery after IN or ANY (M2e-8), in its own frame, so the
-        // frame of this one (on the recursion of the two above) does not
-        // grow.
-        if ops.subquery.is_some() {
-            self.read_subqueries(ops);
+        loop {
+            if let Some(form) = ops.recast.take() {
+                let operand = self.parse_typecasts(form);
+                self.push_operand(ops, operand);
+            } else if ops.subquery.is_some() {
+                self.read_subqueries(ops);
+            } else {
+                break;
+            }
         }
         if ops.done || ops.error.is_some() {
             return false;
@@ -855,22 +925,15 @@ impl<'a> Parser<'a> {
     }
 
     /// The subquery waiting after IN or ANY ([`Operators::subquery`],
-    /// M2e-8), read as the row after OVERLAPS is, then any cast or other
-    /// subquery that waits after its form, until none does
-    /// (`a IN (SELECT 1) IN (SELECT 2)`, `a IN (SELECT 1)::int IN
-    /// (SELECT 2)`).
+    /// M2e-8), read in its own frame so [`Parser::operator_step`] stays small.
+    /// Any trailing cast (`ops.recast`) is handled after this frame returns,
+    /// so `a IN (SELECT 1)::t(a IN (SELECT 1)::t(...))` does not pin both
+    /// `read_subqueries` and `parse_typecasts` on the recursion stack.
     #[inline(never)]
     fn read_subqueries(&mut self, ops: &mut Operators<'a>) {
-        loop {
-            if let Some(subquery) = ops.subquery.take() {
-                let select = self.parse_subquery_operand();
-                self.push_subquery(ops, subquery, select);
-            } else if let Some(form) = ops.recast.take() {
-                let operand = self.parse_typecasts(form);
-                self.push_operand(ops, operand);
-            } else {
-                break;
-            }
+        while let Some(subquery) = ops.subquery.take() {
+            let select = self.parse_subquery_operand();
+            self.push_subquery(ops, subquery, select);
         }
     }
 
@@ -1084,6 +1147,12 @@ impl<'a> Parser<'a> {
                 }
                 return self.end_operators(ops, None);
             };
+            if ops.lists > 0
+                && super::select::starts_select_tail(token)
+                && self.extend_list_query(ops)?
+            {
+                continue;
+            }
             if let Some(symbol) = test_keyword(token) {
                 if !self.test_step(ops, token, symbol)? {
                     return Ok(());
@@ -1851,6 +1920,7 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + 1).is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
+                || self.ends_query_suffix(t)
                 || (self.subquery == Some(self.depth) && self.closes_subquery(t))
         })
     }
@@ -2286,6 +2356,29 @@ impl<'a> Parser<'a> {
             self.reduce(ops)?;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn extend_list_query(&mut self, ops: &mut Operators<'a>) -> Result<bool> {
+        let Some(Pending {
+            name: OpName::Open(open),
+            ..
+        }) = ops.pending.last()
+        else {
+            return Ok(false);
+        };
+        if ops.operands.len() != open.start + 1 {
+            return Ok(false);
+        }
+        let Some((expr, height)) = ops.operands.last_mut() else {
+            return Ok(false);
+        };
+        self.height = *height;
+        let extended = self.extend_subquery_expr(expr, offset_i32(open.first)?)?;
+        if extended {
+            *height = self.height;
+        }
+        Ok(extended)
     }
 
     /// The end of the expression, at `next` (no operator token): reduce
@@ -3345,10 +3438,12 @@ mod tests {
         ] {
             syntax_at(sql, offset);
         }
-        // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
-        // built the `'(' a_expr ')'` form these pinned first).
-        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1 FROM t)", 35);
-        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t)", 46);
+        for sql in [
+            "SELECT a OPERATOR(=) ANY (SELECT 1 FROM t WINDOW w AS ())",
+            "SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t WINDOW w AS ())",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
+        }
     }
 
     /// `makeBoolExpr(boolop, args, location)`.
@@ -3584,24 +3679,18 @@ mod tests {
         }
     }
 
-    /// What M2d-4 does not build stays Unsupported: the infix `NOT_LA`
-    /// form before `IN` over a subquery (`a NOT IN (SELECT ...)`, M3), `IN`
-    /// over a subquery under AND or NOT (it binds tighter, so it takes
-    /// their operand), and the label `and` before a clause (M3). (M2d-6
-    /// built the LIKE forms these pinned first, M2d-7 the BETWEEN forms,
-    /// M2d-8 the IN lists.)
     #[test]
-    fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a not in (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT NOT a NOT IN (SELECT b FROM t)", 30),
-            ("SELECT a AND b NOT IN (SELECT c FROM t)", 32),
-            ("SELECT a AND b IN (VALUES (c))", 19),
-            ("SELECT NOT a IN (TABLE b)", 17),
-            ("SELECT a and from t", 9),
+    fn subqueries_and_window_clauses_follow_boolean_operators() {
+        for sql in [
+            "SELECT a not in (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))",
+            "SELECT NOT a NOT IN (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a AND b NOT IN (SELECT c FROM t WINDOW w AS ())",
+            "SELECT a AND b IN (VALUES (c) UNION SELECT 1)",
+            "SELECT NOT a IN (TABLE b UNION TABLE c)",
+            "SELECT a and window w as ()",
         ] {
-            unsupported_at(sql, offset);
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -4565,26 +4654,20 @@ mod tests {
         }
     }
 
-    /// What M2d-6 does not build stays Unsupported, at the same token as
-    /// before it: `LIKE`, `ILIKE` and `NOT LIKE` over `ANY`, `SOME` or `ALL`
-    /// and a subquery (`subquery_Op`, M3) at the operator, `NOT_LA` before
-    /// `IN` and a subquery (M3) at the `NOT`, and a label before a clause
-    /// (M3). (M2d-8 built the `'(' a_expr ')'` and list forms these pinned
-    /// first.)
     #[test]
-    fn unbuilt_pattern_neighbors_stay_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a LIKE ANY (SELECT b FROM t)", 28),
-            ("SELECT a NOT LIKE ALL (SELECT b FROM t)", 32),
-            ("SELECT a ILIKE SOME (SELECT b FROM t)", 30),
-            ("SELECT a NOT ILIKE ANY (SELECT b FROM t)", 33),
-            ("SELECT a < b LIKE ANY (SELECT c FROM t)", 32),
-            ("SELECT a NOT IN (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT a LIKE b AND c NOT IN (SELECT d FROM t)", 39),
-            ("SELECT a like from t", 9),
+    fn pattern_operators_with_subqueries() {
+        for sql in [
+            "SELECT a LIKE ANY (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a NOT LIKE ALL (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a ILIKE SOME (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a NOT ILIKE ANY (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a < b LIKE ANY (SELECT c FROM t WINDOW w AS ())",
+            "SELECT a NOT IN (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))",
+            "SELECT a LIKE b AND c NOT IN (SELECT d FROM t WINDOW w AS ())",
+            "SELECT a like window w as ()",
         ] {
-            unsupported_at(sql, offset);
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -5400,11 +5483,9 @@ mod tests {
         }
     }
 
-    /// A call in a lower bound is a `c_expr`, which a `b_expr` takes: each
-    /// call shape that was Unsupported here (M2d) parses now; a window call
-    /// (M3) is Unsupported at its OVER, never a syntax error.
+    /// A BETWEEN lower bound takes a `c_expr`, including a window call.
     #[test]
-    fn calls_in_a_lower_bound_parse_and_windows_stay_unsupported() {
+    fn calls_and_windows_in_a_lower_bound_parse() {
         // M2e-2 and M2e-3 built calls and their decorations, M2e-5 coalesce,
         // nullif, greatest and least, M2e-8 `exists (SELECT 1)`, M2e-9 the
         // XML forms, M2e-10 the JSON constructors and M2e-6 the plain
@@ -5417,14 +5498,13 @@ mod tests {
         ] {
             assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
-        // A window call (M3) in a lower bound is Unsupported at its OVER.
         for sql in [
             "SELECT a BETWEEN f(b) OVER () AND c",
             "SELECT a BETWEEN - f(b) OVER () AND c",
             "SELECT a BETWEEN b + f(1) OVER () AND c",
             "SELECT a BETWEEN b IS DISTINCT FROM f(a) OVER () AND c",
         ] {
-            unsupported_at(sql, sql.find("OVER").expect("OVER"));
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -5464,21 +5544,16 @@ mod tests {
         }
     }
 
-    /// What M2d-7 does not build stays Unsupported: an operator over `ANY`
-    /// and a subquery after a whole BETWEEN (M3; M2d-8 built `= ANY (d)`
-    /// and M2d-9 `COLLATE` and `AT TIME ZONE` on the upper bound, which
-    /// this pinned first), a label
-    /// before a clause (M3) and a function call in a bound (M2e). `ALL`
-    /// after an operator in the lower bound is the oracle's syntax error,
-    /// as `SOME` and `ANY` are, but an operand that starts with `ALL` is
-    /// Unsupported (parser/expr.rs: `ALL` is not in `NEVER_STARTS`), so it
-    /// stays Unsupported here too.
     #[test]
-    fn unbuilt_between_neighbors_stay_unsupported() {
+    fn between_with_windows_and_subqueries() {
+        for sql in [
+            "SELECT a between window w as ()",
+            "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t WINDOW w AS ())",
+            "SELECT a BETWEEN b(f(c) OVER ()) AND c",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
+        }
         for (sql, offset) in [
-            ("SELECT a BETWEEN b AND c = ANY (SELECT d FROM t)", 41),
-            ("SELECT a between from t", 9),
-            ("SELECT a BETWEEN b(f(c) OVER ()) AND c", 24),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
         ] {
@@ -5955,56 +6030,40 @@ mod tests {
         }
     }
 
-    /// `in_expr: select_with_parens` and `a_expr subquery_Op sub_type
-    /// select_with_parens` make a `SubLink` (M2e-8: the trees are in
-    /// parser/sublink.rs's tests). A subquery that needs more than the seed
-    /// SELECT is M3: Unsupported at its first token not built (`VALUES`,
-    /// `WITH`, `TABLE`, a set operation, `FROM`), never Ok and never another
-    /// tree, whatever the nesting (the oracle makes `a IN ((values (1)))`
-    /// and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
     #[test]
-    fn subqueries_after_in_and_any_beyond_the_seed_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 26),
-            ("SELECT a IN (VALUES (1))", 13),
-            ("SELECT a IN (values (1), 2)", 13),
-            ("SELECT a IN ((values (1)))", 14),
-            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (TABLE t)", 13),
-            ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
-            ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
-            ("SELECT a IN (SELECT 1 FROM t)", 22),
-            ("SELECT a = ANY ((SELECT 1 UNION SELECT 2))", 26),
-            ("SELECT a IN (1, (SELECT 1 FROM t))", 26),
+    fn subqueries_after_in_and_any_take_query_clauses() {
+        for sql in [
+            "SELECT a OPERATOR(=) ALL (VALUES (1) ORDER BY 1)",
+            "SELECT a IN (VALUES (1) LIMIT 1)",
+            "SELECT a IN (values (1), (2) UNION SELECT 1)",
+            "SELECT a IN ((values (1)) UNION SELECT 1)",
+            "SELECT a IN (TABLE t FOR UPDATE)",
+            "SELECT a IN (((SELECT 1)) UNION (SELECT 2))",
+            "SELECT a IN ((SELECT 1) UNION (SELECT 2))",
+            "SELECT a IN (SELECT 1 FROM t WINDOW w AS ())",
+            "SELECT a = ANY ((SELECT 1 UNION SELECT 2))",
+            "SELECT a IN (1, (SELECT 1 FROM t WINDOW w AS ()))",
         ] {
-            unsupported_at(sql, offset);
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
-    /// What M2d-8 does not build stays Unsupported: `SIMILAR TO ALL` and
-    /// `ALL` after a non-subquery_Op (an operand that starts with `ALL` is
-    /// Unsupported, parser/expr.rs), and in a list or an ANY operand a
-    /// token after an element that may continue it (a call's `(`) or that
-    /// `parse_operand` does not build (a row). (M2d-9 built the COLLATE
-    /// and AT forms these pinned first: see
-    /// [`collate_and_at_trees_match_the_oracle_dump`].)
     #[test]
-    fn unbuilt_in_and_any_neighbors_stay_unsupported() {
+    fn in_and_any_with_windows() {
+        for sql in [
+            "SELECT a in window w as ()",
+            "SELECT a IN (f(a) OVER ())",
+            "SELECT a = ANY ((b, f(c) OVER ()))",
+            "SELECT 1 + any(f(b) OVER ())",
+            "SELECT a IN (b) COLLATE \"C\" + f(a) OVER ()",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
+        }
         for (sql, offset) in [
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
-            ("SELECT a IN (f(a) OVER ())", 18),
-            // M2e-7 built `((b, c))` and `array[1]` here.
-            ("SELECT a = ANY ((b, f(c) OVER ()))", 25),
-            ("SELECT 1 + any(f(b) OVER ())", 20),
-            ("SELECT a IN (b) COLLATE \"C\" + f(a) OVER ()", 35),
-            // A `(` after an element, as after a parenthesis (`close_paren`):
-            // the oracle rejects these two at the `(`, but a `(` after a
-            // name is a call (M2e).
             ("SELECT a IN ((values) (1))", 22),
             ("SELECT a IN (1, values (1))", 23),
-            ("SELECT a in from t", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -6492,42 +6551,24 @@ mod tests {
         }
     }
 
-    /// What this slice does not build stays Unsupported:
-    /// - IN over a subquery that needs more than the seed SELECT (M3;
-    ///   M2e-8 built the seed one; M2d-6 built `LIKE`, `ILIKE` and
-    ///   `SIMILAR TO`, M2d-7 `BETWEEN`, M2d-8 the IN lists, M2d-9
-    ///   `AT TIME ZONE`, `AT LOCAL` and `COLLATE`, which these pinned
-    ///   first: see [`collate_and_at_trees_match_the_oracle_dump`] and
-    ///   [`invalid_collate_and_at_uses_are_syntax_errors`]);
-    /// - `MathOp sub_type` over such a subquery (`a = ANY (SELECT b FROM
-    ///   t)`, M3; M2d-8 built `'(' a_expr ')'`): the oracle accepts it, so
-    ///   never the syntax error `ANY` is at an expression start;
-    /// - (M2d-2) `OPERATOR` with no `(` after it when it binds tighter than
-    ///   a pending operator: it takes that operator's right operand, so it
-    ///   is never a label (the oracle rejects `SELECT a < b operator` at
-    ///   the end).
     #[test]
-    fn unbuilt_operators_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a < b in (SELECT c FROM t)", 26),
-            ("SELECT a < b not in (SELECT c FROM t)", 30),
-            ("SELECT a < b in (VALUES (c))", 17),
-            ("SELECT a < b operator", 13),
-            ("SELECT a = ANY (SELECT b FROM t)", 25),
-            ("SELECT a || some (TABLE b)", 18),
-            ("SELECT a < b not in ((SELECT c FROM t))", 31),
-            ("SELECT - 1 in (SELECT b FROM t)", 24),
-            // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
-            // call in its operand is not (M3; M2e-7 built the `array[1]`
-            // these had, M2e-9 the XML call after them).
-            ("SELECT 1 + any(f(b) OVER ())", 20),
-            ("SELECT 1 * some(f(b) OVER ())", 21),
-            ("SELECT 1 - all(f(b) OVER ())", 20),
-            // (M2e-5 built `current_date`, which was here, M2e-9 an XML call.)
-            ("SELECT 1 + f(b) OVER ()", 16),
+    fn operators_with_windows_and_subqueries() {
+        for sql in [
+            "SELECT a < b in (SELECT c FROM t WINDOW w AS ())",
+            "SELECT a < b not in (SELECT c FROM t WINDOW w AS ())",
+            "SELECT a < b in (VALUES (c) EXCEPT SELECT 1)",
+            "SELECT a = ANY (SELECT b FROM t WINDOW w AS ())",
+            "SELECT a || some (TABLE b INTERSECT TABLE c)",
+            "SELECT a < b not in ((SELECT c FROM t WINDOW w AS ()))",
+            "SELECT - 1 in (SELECT b FROM t WINDOW w AS ())",
+            "SELECT 1 + any(f(b) OVER ())",
+            "SELECT 1 * some(f(b) OVER ())",
+            "SELECT 1 - all(f(b) OVER ())",
+            "SELECT 1 + f(b) OVER ()",
         ] {
-            unsupported_at(sql, offset);
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
+        unsupported_at("SELECT a < b operator", 13);
     }
 
     fn limit(sql: &str, max_depth: usize) -> Option<usize> {
@@ -7400,5 +7441,49 @@ mod tests {
             limited[2]
         );
         assert!(ok[0] > 0 && limited[2] > 0, "the bound is reached and held");
+    }
+
+    /// Regression test for report `6r5raf`: recasting an `IN (SELECT ...)` /
+    /// `ANY (SELECT ...)` / `NOT IN (SELECT ...)` operand with a type modifier
+    /// (`::t(...)`), alone or inside `OVERLAPS`, must never overflow a 256 KiB
+    /// debug stack under default `max_depth = 256` (parse and drop).
+    #[test]
+    fn recast_subquery_and_overlaps_mixes_stay_within_256k_stack() {
+        let shapes: &[(&str, &str, &str)] = &[
+            ("in_select_recast", "a IN (SELECT 1)::t(", ")"),
+            ("any_select_recast", "a = ANY (SELECT 1)::t(", ")"),
+            ("not_in_select_recast", "a NOT IN (SELECT 1)::t(", ")"),
+            (
+                "overlaps_in_select_recast",
+                "(1, 2) OVERLAPS (1, a IN (SELECT 1)::t(",
+                "))",
+            ),
+        ];
+        for &(name, open, close) in shapes {
+            for n in [115usize, 116, 190, 191, 255, 256, 260, 1_000] {
+                let sql = format!("SELECT {}1{}", open.repeat(n), close.repeat(n));
+                let handle = std::thread::Builder::new()
+                    .name(format!("{name}-{n}"))
+                    .stack_size(SMALL_STACK)
+                    .spawn(move || {
+                        let res = crate::parse(&sql);
+                        match &res {
+                            Ok(_) | Err(Error::RecursionLimit { limit: 256, .. }) => {}
+                            Err(other) => panic!("unexpected error on {name} x{n}: {other:?}"),
+                        }
+                        if n >= 260 {
+                            assert!(
+                                matches!(res, Err(Error::RecursionLimit { limit: 256, .. })),
+                                "{name} x{n} must hit RecursionLimit"
+                            );
+                        }
+                        drop(res);
+                    })
+                    .expect("spawn 256 KiB thread");
+                handle
+                    .join()
+                    .unwrap_or_else(|e| panic!("{name} x{n} panicked on 256 KiB stack: {e:?}"));
+            }
+        }
     }
 }

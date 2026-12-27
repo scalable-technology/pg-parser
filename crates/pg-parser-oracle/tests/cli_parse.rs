@@ -15,16 +15,14 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A corpus of two files: two statements outside the seed grammar
-/// (unsupported: the FROM clause is M3; M2d-2 built the `||` they used
-/// before) and a lexer error that both parsers reject (equal).
+/// A corpus of two files: two unbuilt statements and a lexer error.
 fn corpus(name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let sql = dir.join("sql");
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "SELECT 'a' FROM t;\n-- c\nSELECT 'b' FROM t;\n",
+        "CREATE RULE r AS ON INSERT TO t DO NOTHING;\n-- c\nCOPY t FROM STDIN;\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");

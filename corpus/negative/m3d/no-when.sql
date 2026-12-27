@@ -1,0 +1,1 @@
+MERGE INTO d USING s ON true RETURNING *;

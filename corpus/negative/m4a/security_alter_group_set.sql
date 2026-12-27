@@ -1,0 +1,1 @@
+ALTER GROUP a SET x TO 1

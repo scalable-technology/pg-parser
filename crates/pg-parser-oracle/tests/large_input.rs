@@ -87,19 +87,16 @@ fn small_padded_select_is_accepted_by_both() {
 }
 
 /// The padded function is valid PL/pgSQL to the oracle at a small size, so
-/// the large probe's rejections can only come from the length. pg_parser's
-/// PL/pgSQL parser is Unsupported until Milestone 3.
+/// the large probe's rejections can only come from the length.
 #[test]
-fn small_padded_plpgsql_is_accepted_by_the_oracle() {
+fn small_padded_plpgsql_is_accepted_by_both() {
     let sql = with_prefix(padded_select(4096), PLPGSQL_PREFIX);
     assert_eq!(sql.len(), 4096);
     assert!(sql.starts_with(PLPGSQL_PREFIX));
     assert!(sql[PLPGSQL_PREFIX.len()..].bytes().all(|b| b == b' '));
     assert!(pg_query::parse_plpgsql(&sql).is_ok());
-    assert!(matches!(
-        pg_parser::parse_plpgsql(&sql),
-        Err(pg_parser::Error::Unsupported { .. })
-    ));
+    assert!(pg_parser::parse_plpgsql(&sql).is_ok());
+    assert!(pg_parser_oracle::diff_plpgsql(&sql).is_ok());
 }
 
 /// Probe exact input lengths around `MaxAllocSize`, then 1.5 GiB and

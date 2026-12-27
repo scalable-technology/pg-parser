@@ -1,0 +1,1 @@
+PREPARE p (int) SELECT 1;

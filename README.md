@@ -37,9 +37,9 @@ let fast = split_with_scanner("SELECT 1; SELECT 2;")?;
 //    pg_query::ParseResult. Its `protobuf` field is the pg_query.proto tree
 //    (pg_parser::protobuf), equal to pg_query::parse(sql)?.protobuf, so
 //    `parsed.protobuf.stmts` reads as it does with pg_query.
-//    Today the grammar is a seed: SELECT of integers, bare names, aliases and
-//    parentheses. Any other statement returns Error::Unsupported, which callers
-//    must treat as a rejection.
+//    The grammar includes SELECT with set operations, query limits, row locks
+//    and windows, plus CTEs and INSERT, UPDATE, DELETE and MERGE.
+//    Treat Error::Unsupported as a rejection.
 let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
 let count = parsed.protobuf.stmts.len();
 

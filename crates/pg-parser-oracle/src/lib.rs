@@ -123,8 +123,8 @@ const PARSE_STACK: usize = 256 * 1024 * 1024;
 ///
 /// Runs on its own thread with a 256 MiB stack, so callers need none.
 ///
-/// `pg_parser::parse` rejects a statement outside the grammar built so far as
-/// Unsupported, so such input that the oracle accepts is a mismatch here.
+/// A grammar gap, recursion limit, or oracle failure without a PostgreSQL
+/// verdict is a mismatch here.
 pub fn diff_parse(sql: &str) -> ParseDiff {
     on_parse_stack(
         || diff_parse_on_this_thread(sql),
@@ -138,38 +138,38 @@ pub fn diff_parse(sql: &str) -> ParseDiff {
 }
 
 fn diff_parse_on_this_thread(sql: &str) -> ParseDiff {
-    let oracle = pg_query::parse(sql);
-    let pure = pg_parser::parse(sql);
-    match (oracle, pure) {
-        (Ok(o), Ok(p)) => {
-            let compared = compare_trees(&p.protobuf, &o.protobuf);
-            ParseDiff {
-                oracle_ok: true,
-                pure_ok: true,
-                matched: compared.is_ok(),
-                detail: compared.err().map(|e| e.to_string()),
-            }
+    compare_parse_results(
+        pg_query::parse(sql).map(|r| r.protobuf),
+        pg_parser::parse(sql).map(|r| r.protobuf),
+    )
+}
+
+fn compare_parse_results(
+    oracle: Result<pg_query::protobuf::ParseResult, pg_query::Error>,
+    pure: pg_parser::Result<pg_parser::protobuf::ParseResult>,
+) -> ParseDiff {
+    use pg_parser::Error as E;
+    let oracle_ok = oracle.is_ok();
+    let pure_ok = pure.is_ok();
+    let detail = match (oracle, pure) {
+        (Ok(o), Ok(p)) => compare_trees(&p, &o).err().map(|e| e.to_string()),
+        (Err(e), _) if !matches!(e, pg_query::Error::Parse(_)) => {
+            Some(format!("oracle failed without a verdict: {e}"))
         }
-        (Err(_), Err(_)) => ParseDiff {
-            oracle_ok: false,
-            pure_ok: false,
-            matched: true,
-            detail: None,
-        },
-        (Ok(_), Err(pe)) => ParseDiff {
-            oracle_ok: true,
-            pure_ok: false,
-            matched: false,
-            detail: Some(format!("oracle accepted, pg_parser rejected: {pe}")),
-        },
-        (Err(oe), Ok(_)) => ParseDiff {
-            oracle_ok: false,
-            pure_ok: true,
-            matched: false,
-            detail: Some(format!(
-                "FAIL-OPEN: oracle rejected ({oe}), pg_parser accepted"
-            )),
-        },
+        (Err(oe), Err(pe @ (E::Unsupported { .. } | E::RecursionLimit { .. }))) => Some(format!(
+            "oracle rejected ({oe}); pg_parser gave no syntax verdict: {pe}"
+        )),
+        (Err(_), Err(_)) => None,
+        (Ok(_), Err(pe)) => Some(format!("oracle accepted, pg_parser rejected: {pe}")),
+        (Err(oe), Ok(_)) => Some(format!(
+            "FAIL-OPEN: oracle rejected ({oe}), pg_parser accepted"
+        )),
+    };
+    ParseDiff {
+        oracle_ok,
+        pure_ok,
+        matched: detail.is_none(),
+        detail,
     }
 }
 
@@ -183,15 +183,13 @@ pub enum Outcome {
     /// pg-parser returned [`pg_parser::Error::Unsupported`]: the grammar is
     /// not built yet. Never a pass, even when the oracle also rejects.
     Unsupported,
-    /// Both accept with different trees, or the oracle accepts and pg-parser
-    /// rejects with a syntax or lexer error (or RecursionLimit on input that
-    /// is not deep: neither its tree nor its bracket nesting).
+    /// Different trees, an oracle acceptance with a pure syntax or lexer
+    /// error, or a recursion limit without evidence of deep nesting.
     Mismatch(String),
     /// The oracle rejects and pg-parser accepts. The worst bucket.
     FailOpen(String),
     /// pg-parser hit its depth bound ([`pg_parser::Error::RecursionLimit`]),
-    /// and the oracle rejects, or its tree or the input's bracket nesting is
-    /// deeper than that bound.
+    /// and the oracle tree or the input's bracket nesting exceeds that bound.
     Depth,
     /// The oracle failed without a PostgreSQL verdict (for example a protobuf
     /// decode error). A failure, so it is investigated, never binned.
@@ -217,13 +215,12 @@ impl Outcome {
 /// 1. An oracle error that is not a PostgreSQL rejection is `OracleError`,
 ///    whatever pg-parser did, so it is never hidden in `Unsupported`.
 /// 2. pg-parser `Unsupported` is `Unsupported`, whatever the oracle did.
-/// 3. pg-parser `RecursionLimit` is `Depth` if the oracle rejects, or its
-///    tree nests more [`Node`](pg_query::protobuf::Node)s than the default
+/// 3. pg-parser `RecursionLimit` is `Depth` if the oracle's tree
+///    nests more [`Node`](pg_query::protobuf::Node)s than the default
 ///    [`pg_parser::ParserOptions::max_depth`], or `unit`'s brackets nest
 ///    deeper than it ([`bracket_depth`]: parentheses make no `Node`, so
 ///    `SELECT ((...(1)...))` is a shallow tree that pg-parser must still
-///    descend into). Otherwise it is a `Mismatch` (the bound fired on valid
-///    SQL it should have parsed).
+///    descend into). Otherwise it is a `Mismatch`.
 /// 4. Then accept/reject parity and, if both accept, [`compare_trees`].
 ///
 /// A deep tree needs a big stack (the comparison recurses); call this on a
@@ -241,7 +238,16 @@ pub fn classify(
     };
     match (oracle, pure) {
         (_, Err(E::Unsupported { .. })) => Outcome::Unsupported,
-        (Err(_), Err(E::RecursionLimit { .. })) => Outcome::Depth,
+        (Err(oe), Err(pe @ E::RecursionLimit { .. })) => {
+            let max = pg_parser::ParserOptions::default().max_depth;
+            match bracket_depth(unit) {
+                Ok(brackets) if brackets > max => Outcome::Depth,
+                Ok(brackets) => Outcome::Mismatch(format!(
+                    "oracle rejected ({oe}) with brackets nested {brackets} deep (bound {max}), pg_parser rejected: {pe}"
+                )),
+                Err(e) => Outcome::OracleError(format!("oracle bracket depth: {e}")),
+            }
+        }
         (Ok(tree), Err(pe @ E::RecursionLimit { .. })) => {
             let max = pg_parser::ParserOptions::default().max_depth;
             let depth = match node_depth(tree) {
@@ -596,35 +602,112 @@ fn json_value_text(value: Option<&serde_json::Value>) -> String {
     text
 }
 
-/// Compare PL/pgSQL parsing between `pg_parser::parse_plpgsql` and `pg_query::parse_plpgsql`.
+/// Compare the exact PL/pgSQL JSON tree and the PostgreSQL syntax verdict.
 pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
     let oracle = pg_query::parse_plpgsql(sql);
-    let pure = pg_parser::parse_plpgsql(sql);
+    let pure = pg_parser::parse_plpgsql_json(sql);
     match (oracle, pure) {
-        (Err(_), Err(_)) => Ok(()),
-        (Ok(_), Ok(_)) => Ok(()),
-        (Ok(_), Err(pe)) => Err(format!(
-            "oracle accepted PL/pgSQL, pg_parser rejected: {pe}"
+        (Ok(oracle), Ok(pure)) => {
+            let pure = serde_json::from_str::<serde_json::Value>(&pure)
+                .map_err(|error| format!("could not decode pg_parser PL/pgSQL JSON: {error}"))?;
+            match json_diff(&pure, &oracle) {
+                None => Ok(()),
+                Some(diff) => Err(format!("PL/pgSQL JSON differs {diff}")),
+            }
+        }
+        (Ok(_), Err(error)) => Err(format!(
+            "oracle accepted PL/pgSQL, pg_parser rejected: {error}"
         )),
-        (Err(oe), Ok(_)) => Err(format!(
-            "FAIL-OPEN: oracle rejected PL/pgSQL ({oe}), pg_parser accepted"
-        )),
+        (Err(error @ (pg_query::Error::Parse(_) | pg_query::Error::Conversion(_))), pure) => {
+            match pure {
+                Ok(_) => Err(format!(
+                    "FAIL-OPEN: oracle rejected PL/pgSQL ({error}), pg_parser accepted"
+                )),
+                Err(pure @ pg_parser::Error::Unsupported { .. }) => Err(format!(
+                    "oracle rejected PL/pgSQL ({error}), pg_parser did not validate it: {pure}"
+                )),
+                Err(_) => Ok(()),
+            }
+        }
+        (Err(error), _) => Err(format!("PL/pgSQL oracle failed: {error}")),
     }
 }
 
-/// Verify the deparse round trip: `pg_query::parse` must accept the SQL that
-/// `pg_parser::deparse` renders from `pg_parser::parse(sql)`.
+/// Parse with the oracle, then verify the pure deparser preserves that tree.
 ///
-/// `pg_parser::deparse` is Unsupported until Milestone 6, so today this fails
-/// on every input: with "pg_parser::parse failed" when the input holds a
-/// statement, else with "pg_parser::deparse failed".
+/// The pure parser is deliberately not involved: its grammar coverage and
+/// any mistakes in its tree must not limit or define the deparser's expected
+/// result. Rejected input is an error, even if the pure parser accepts it.
+/// Runs on a 256 MiB stack, like [`diff_parse`].
 pub fn diff_deparse(sql: &str) -> Result<(), String> {
-    let parsed = pg_parser::parse(sql).map_err(|e| format!("pg_parser::parse failed: {e}"))?;
-    let deparsed = pg_parser::deparse(&parsed.protobuf)
-        .map_err(|e| format!("pg_parser::deparse failed: {e}"))?;
-    pg_query::parse(&deparsed)
-        .map_err(|e| format!("deparsed SQL rejected by PG17 oracle (`{deparsed}`): {e}"))?;
-    Ok(())
+    on_parse_stack(
+        || {
+            let oracle =
+                pg_query::parse(sql).map_err(|e| format!("pg_query::parse failed: {e}"))?;
+            diff_deparse_tree_with(&oracle.protobuf, pg_parser::deparse)
+        },
+        Err,
+    )
+}
+
+/// Convert an oracle tree to pure Rust, deparse it, then reparse with PG17.
+///
+/// The original oracle tree is the independent expected result. The round
+/// trip must preserve every field except `location`, `stmt_location`,
+/// `stmt_len`, and `name_location`, which describe original source positions.
+/// Runs on a 256 MiB stack, like [`diff_parse`].
+pub fn diff_deparse_tree(oracle: &pg_query::protobuf::ParseResult) -> Result<(), String> {
+    on_parse_stack(|| diff_deparse_tree_with(oracle, pg_parser::deparse), Err)
+}
+
+/// A supplied renderer lets tests inject valid SQL with the wrong semantics.
+fn diff_deparse_tree_with(
+    oracle: &pg_query::protobuf::ParseResult,
+    deparse: impl FnOnce(&pg_parser::protobuf::ParseResult) -> pg_parser::Result<String>,
+) -> Result<(), String> {
+    let native = convert::from_oracle(oracle);
+    let deparsed = deparse(&native).map_err(|e| format!("pg_parser::deparse failed: {e}"))?;
+    let reparsed = pg_query::parse(&deparsed)
+        .map_err(|e| format!("deparsed SQL rejected by PG17 oracle: {e}"))?;
+    compare_deparse_trees(&reparsed.protobuf, oracle)
+}
+
+/// Compare reparsed SQL against its original oracle tree through JSON.
+///
+/// Only the four source position fields are removed. The expected tree is
+/// never derived from a converted or deparsed tree. Serialization and drop
+/// recurse, so deep trees need a large stack (as in [`diff_deparse_tree`]).
+pub fn compare_deparse_trees(
+    reparsed: &pg_query::protobuf::ParseResult,
+    oracle: &pg_query::protobuf::ParseResult,
+) -> Result<(), String> {
+    let mut actual = serde_json::to_value(reparsed)
+        .map_err(|e| format!("reparsed tree did not serialize: {e}"))?;
+    let mut expected = serde_json::to_value(oracle)
+        .map_err(|e| format!("original oracle tree did not serialize: {e}"))?;
+    strip_deparse_locations(&mut actual);
+    strip_deparse_locations(&mut expected);
+    match json_diff(&actual, &expected) {
+        Some(diff) => Err(format!("deparse tree mismatch {diff}")),
+        None => Ok(()),
+    }
+}
+
+/// Walk objects and arrays without adding recursion of our own.
+fn strip_deparse_locations(value: &mut serde_json::Value) {
+    let mut work = vec![value];
+    while let Some(value) = work.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                for field in ["location", "stmt_location", "stmt_len", "name_location"] {
+                    map.remove(field);
+                }
+                work.extend(map.values_mut());
+            }
+            serde_json::Value::Array(items) => work.extend(items),
+            _ => {}
+        }
+    }
 }
 
 /// Dump `libpg_query`'s exact token stream for inspection.
@@ -662,6 +745,68 @@ pub fn dump_plpgsql(sql: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deparse_comparison_rejects_a_semantic_change() {
+        let expected = pg_query::parse("SELECT 1 AS original").expect("public fixture");
+        let error =
+            diff_deparse_tree_with(&expected.protobuf, |_| Ok("SELECT 2 AS original".into()))
+                .expect_err("valid SQL with a changed constant must fail");
+        assert!(error.contains("tree mismatch"), "{error}");
+        assert!(
+            error.contains("ival"),
+            "comparison must reach the constant: {error}"
+        );
+
+        let error =
+            diff_deparse_tree_with(&expected.protobuf, |_| Ok("SELECT 1 AS changed".into()))
+                .expect_err("a changed alias must fail");
+        assert!(
+            error.contains("name"),
+            "comparison must reach the alias: {error}"
+        );
+    }
+
+    #[test]
+    fn deparse_comparison_uses_the_original_oracle_tree() {
+        let expected = pg_query::parse("SELECT 1 - 2").expect("public fixture");
+        diff_deparse_tree_with(&expected.protobuf, |native| {
+            assert_eq!(convert::to_oracle(native), expected.protobuf);
+            Ok("  /* different locations */ SELECT 1 - 2;".into())
+        })
+        .expect("only source positions changed");
+        let error = diff_deparse_tree_with(&expected.protobuf, |_| Ok(String::new()))
+            .expect_err("the emitted tree cannot become its own expected value");
+        assert!(error.contains("stmts[0]"), "{error}");
+    }
+
+    #[test]
+    fn deparse_comparison_rejects_invalid_output() {
+        let expected = pg_query::parse("SELECT 1").expect("public fixture");
+        let error = diff_deparse_tree_with(&expected.protobuf, |_| Ok("SELECT (".into()))
+            .expect_err("invalid output must fail");
+        assert!(
+            error.starts_with("deparsed SQL rejected by PG17 oracle"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn deparse_strips_only_the_four_source_position_fields() {
+        let mut value = serde_json::json!({
+            "location": 1, "stmt_location": 2, "stmt_len": 3,
+            "nested": [{"location": 4, "name_location": 2_000_000, "value": 5}],
+            "end_location": 6, "version": 170004, "name": "location"
+        });
+        strip_deparse_locations(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "nested": [{"value": 5}], "end_location": 6,
+                "version": 170004, "name": "location"
+            })
+        );
+    }
 
     /// The oracle must be the libpg_query that consumers ship (pg_query 6.1.1,
     /// PostgreSQL 17.4), and `PG_VERSION_NUM` must name that same release.
@@ -947,30 +1092,19 @@ mod tests {
         }
     }
 
-    /// A statement the oracle accepts but the seed grammar does not cover is
-    /// rejected as Unsupported at the first token it cannot handle (here
-    /// the `OVER` of a window call, M3's; it was `LIKE` until M2d-6 built
-    /// it, then `IN` until M2d-8, then `COLLATE` until M2d-9, then `ARRAY`
-    /// until M2e-7, then the `(` of `xmlconcat(` until M2e-9), and
-    /// diff_parse reports that as a mismatch.
-    /// deparse is Unsupported until M6, so diff_deparse fails on every input.
+    /// A grammar gap is Unsupported, and diff_parse reports it as a mismatch.
     #[test]
-    fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
-        let sql = "SELECT 1 AS one, f('hi') OVER (), true, NULL, $1";
-        let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
+    fn oracle_parse_and_deparse_of_ddl_are_unsupported() {
+        let sql = "CREATE RULE r AS ON INSERT TO t DO NOTHING";
+        let oracle = pg_query::parse(sql).expect("oracle accepts the rule");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 25, .. })),
+            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
             "{pure:?}"
         );
         let d = diff_parse(sql);
         assert_eq!((d.oracle_ok, d.pure_ok, d.matched), (true, false, false));
-
-        let e = diff_deparse(sql).expect_err("parse is Unsupported");
-        assert!(e.contains("pg_parser::parse failed"), "{e}");
-        let e = diff_deparse("").expect_err("deparse is Unsupported");
-        assert!(e.contains("pg_parser::deparse failed"), "{e}");
     }
 
     use pg_parser::protobuf as ours;
@@ -1384,6 +1518,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn diff_parse_requires_a_syntax_verdict_on_both_sides() {
+        let diff = diff_parse("CREATE RULE");
+        assert_eq!(
+            (diff.oracle_ok, diff.pure_ok, diff.matched),
+            (false, false, false)
+        );
+        assert!(diff
+            .detail
+            .is_some_and(|d| d.contains("unsupported PostgreSQL syntax")));
+
+        let diff = compare_parse_results(pg_rejects(), recursion_limit());
+        assert!(!diff.matched);
+        assert!(diff
+            .detail
+            .is_some_and(|d| d.contains("recursion depth limit")));
+
+        let (pure, _) = trees("SELECT 1");
+        for pure in [Ok(pure), syntax(), unsupported(), recursion_limit()] {
+            let pure_ok = pure.is_ok();
+            let diff = compare_parse_results(decode_error(), pure);
+            assert_eq!(
+                (diff.oracle_ok, diff.pure_ok, diff.matched),
+                (false, pure_ok, false)
+            );
+            assert!(diff.detail.is_some_and(|d| d.contains("without a verdict")));
+        }
+    }
+
     /// RecursionLimit is Depth on a tree deeper than the bound; on a shallow
     /// tree of shallow input the bound fired on SQL it should have parsed.
     #[test]
@@ -1417,11 +1580,25 @@ mod tests {
                 Outcome::Depth
             );
         });
-        assert_eq!(
-            classify("SELECT FROM;", &pg_rejects(), &recursion_limit()),
-            Outcome::Depth
-        );
         assert!(!Outcome::Depth.is_failure());
+    }
+
+    #[test]
+    fn classified_rejection_requires_deep_brackets_for_a_depth_limit() {
+        let max = pg_parser::ParserOptions::default().max_depth;
+        for depth in [0, max, max + 1] {
+            let sql = format!("{} FROM", nested_parens(depth));
+            // The synthetic parser results isolate the classification rule.
+            let got = classify(&sql, &pg_rejects(), &recursion_limit());
+            if depth > max {
+                assert_eq!(got, Outcome::Depth);
+            } else {
+                assert!(
+                    matches!(&got, Outcome::Mismatch(d) if d.contains(&format!("brackets nested {depth} deep"))),
+                    "{got:?}"
+                );
+            }
+        }
     }
 
     fn nested_parens(depth: usize) -> String {
@@ -1508,10 +1685,8 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            // A window call is not built yet (M3; M2e-3 built the named
-            // argument this case had, M2e-9 the XML call after it).
             check_parse_block("SELECT f('a') OVER (); -- c\nSELECT f('b') OVER ();"),
-            vec![Outcome::Unsupported, Outcome::Unsupported]
+            vec![Outcome::Equal, Outcome::Equal]
         );
         assert_eq!(
             check_parse_block("SELECT 'a'; -- c\nSELECT $1 b;"),
@@ -1536,15 +1711,9 @@ mod tests {
             check_parse_block("SELECT 1; SELECT 'unterminated"),
             vec![Outcome::Equal]
         );
-        // Rejected by both, but pg_parser only for a missing grammar (a
-        // window call, not built yet; `SELECT array[1 2];` was this case until
-        // M2e-7 built ARRAY, `SELECT xmlconcat(1 2);` until M2e-9; `SELECT FROM;` is a proven
-        // syntax error since M2c-12, `SELECT 1 + ;` since M2d-1,
-        // `SELECT 1 < ;` since M2d-2, `SELECT 1 and );` since M2d-4,
-        // `SELECT 1 like );` since M2d-6, `SELECT 1 between );` since M2d-7,
-        // `SELECT 1 in );` since M2d-8, `SELECT 1 collate );` since M2d-9).
+        // A rejected block with an unbuilt statement still counts once.
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT f(1) OVER (1 2);"),
+            check_parse_block("SELECT 1; CREATE RULE"),
             vec![Outcome::Unsupported]
         );
     }

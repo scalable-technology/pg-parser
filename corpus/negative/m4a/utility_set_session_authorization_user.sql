@@ -1,0 +1,1 @@
+SET SESSION AUTHORIZATION current_user

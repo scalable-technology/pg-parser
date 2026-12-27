@@ -1,0 +1,68 @@
+# Unsupported cases per row of crates/pg-parser-oracle/tests/statements/dml.rs,
+# swept by tests/statements.rs (M3a-0b). Every such case matches a row of
+# REASONS there, which fails on a case no row explains: a later M3 slice
+# builds it (the oracle accepts), or pg-parser fails closed on SQL the
+# oracle rejects.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: <row> and <row>; SELECT 1 = 2 cases per line.
+alone:insert-values unsupported=0
+alone:insert-select unsupported=0
+alone:insert-default-values-returning unsupported=0
+alone:insert-target-source unsupported=0
+alone:on-conflict-do-update unsupported=0
+alone:on-conflict-on-constraint unsupported=0
+alone:on-conflict-index-where unsupported=0
+alone:update-from-returning unsupported=0
+alone:update-multi-current-of unsupported=0
+alone:delete-using-returning unsupported=0
+alone:delete-relation-returning unsupported=0
+alone:delete-plain unsupported=0
+alone:total unsupported=0
+
+# Family context: the row in the 7 statement contexts = 7 cases per line.
+context:insert-values unsupported=1
+context:insert-select unsupported=1
+context:insert-default-values-returning unsupported=1
+context:insert-target-source unsupported=1
+context:on-conflict-do-update unsupported=1
+context:on-conflict-on-constraint unsupported=1
+context:on-conflict-index-where unsupported=1
+context:update-from-returning unsupported=0
+context:update-multi-current-of unsupported=0
+context:delete-using-returning unsupported=1
+context:delete-relation-returning unsupported=1
+context:delete-plain unsupported=1
+context:total unsupported=10
+
+# Family operand: each kind in each slot of the row (its slot kinds' kinds).
+operand:insert-values unsupported=48
+operand:insert-select unsupported=48
+operand:insert-default-values-returning unsupported=0
+operand:insert-target-source unsupported=0
+operand:on-conflict-do-update unsupported=210
+operand:on-conflict-on-constraint unsupported=0
+operand:on-conflict-index-where unsupported=160
+operand:update-from-returning unsupported=210
+operand:update-multi-current-of unsupported=48
+operand:delete-using-returning unsupported=80
+operand:delete-relation-returning unsupported=176
+operand:delete-plain unsupported=0
+operand:total unsupported=980
+
+# Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
+kw:insert-values unsupported=0
+kw:insert-select unsupported=2
+kw:insert-default-values-returning unsupported=0
+kw:insert-target-source unsupported=2
+kw:on-conflict-do-update unsupported=2
+kw:on-conflict-on-constraint unsupported=0
+kw:on-conflict-index-where unsupported=0
+kw:update-from-returning unsupported=2
+kw:update-multi-current-of unsupported=0
+kw:delete-using-returning unsupported=0
+kw:delete-relation-returning unsupported=0
+kw:delete-plain unsupported=0
+kw:total unsupported=8

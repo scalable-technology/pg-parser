@@ -154,6 +154,7 @@ pub fn nodes(schema: &Schema) -> Result<String, String> {
     out.push_str(PREAMBLE);
     render_enums(&mut out, &variants);
     render_enum_impls(&mut out, &variants);
+    out.push_str(WALK);
     render_push_children(&mut out, schema, &variants, &by_type)?;
     render_message_impls(&mut out, &variants);
     Ok(out)
@@ -276,23 +277,106 @@ const PUSH_DOC: &str = r#"
 /// so a new schema field fails to compile until it is visited. A field that
 /// is not visited goes to `leaf`, which compiles only for scalars, enums and
 /// lists of them.
-#[deny(unused_variables)]
 pub fn push_children<'a>(node: NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
+    visit_children(node, |child, _| out.push(child));
+}
+
+#[deny(unused_variables)]
+fn visit_children<'a>(node: NodeRef<'a>, mut out: impl FnMut(NodeRef<'a>, bool)) {
     match node {
+"#;
+
+const WALK: &str = r#"
+/// Statement context carried by [NodeEnum::nodes].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    None,
+    Select,
+    DML,
+    DDL,
+    Call,
+}
+
+impl NodeEnum {
+    /// Walk this node and every descendant in breadth-first order.
+    ///
+    /// The tuple contains the node, its one-based depth, the enclosing
+    /// statement context, and whether the node is under a WHERE clause.
+    /// Child order follows the schema. The walk includes all node fields,
+    /// including those omitted by pg_query's helper.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        use std::collections::VecDeque;
+
+        let mut work = VecDeque::from([(self.to_ref(), 1_i32, Context::None, false)]);
+        let mut nodes = Vec::new();
+        while let Some((node, depth, context, filter)) = work.pop_front() {
+            nodes.push((node, depth, context, filter));
+            let (child_context, inherited_filter) = match node {
+                NodeRef::SelectStmt(_) => (Context::Select, false),
+                NodeRef::InsertStmt(_)
+                | NodeRef::UpdateStmt(_)
+                | NodeRef::DeleteStmt(_)
+                | NodeRef::MergeStmt(_)
+                | NodeRef::CopyStmt(_) => (Context::DML, false),
+                NodeRef::CallStmt(_) => (Context::Call, false),
+                NodeRef::AlterTableStmt(_)
+                | NodeRef::CreateStmt(_)
+                | NodeRef::CreateTableAsStmt(_)
+                | NodeRef::TruncateStmt(_)
+                | NodeRef::ViewStmt(_)
+                | NodeRef::IndexStmt(_)
+                | NodeRef::CreateTrigStmt(_)
+                | NodeRef::RuleStmt(_)
+                | NodeRef::VacuumStmt(_)
+                | NodeRef::RefreshMatViewStmt(_)
+                | NodeRef::GrantStmt(_)
+                | NodeRef::LockStmt(_) => (Context::DDL, false),
+                _ => (context, filter),
+            };
+            visit_children(node, |child, is_filter| {
+                work.push_back((
+                    child,
+                    depth.saturating_add(1),
+                    child_context,
+                    is_filter || inherited_filter,
+                ));
+            });
+        }
+        nodes
+    }
+}
+
+impl protobuf::ParseResult {
+    /// Walk the statement roots and their descendants in statement order.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        self.stmts
+            .iter()
+            .filter_map(|raw| raw.stmt.as_deref()?.node.as_ref())
+            .flat_map(NodeEnum::nodes)
+            .collect()
+    }
+}
+
+impl crate::parser::ParseResult {
+    /// Walk the nodes in the underlying raw parse tree.
+    pub fn nodes(&self) -> Vec<(NodeRef<'_>, i32, Context, bool)> {
+        self.protobuf.nodes()
+    }
+}
 "#;
 
 const PUSH_HELPERS: &str = r#"
 /// The node inside a `Node`, if its oneof is set.
-fn push_node<'a>(node: &'a protobuf::Node, out: &mut Vec<NodeRef<'a>>) {
+fn push_node<'a>(node: &'a protobuf::Node, out: &mut impl FnMut(NodeRef<'a>, bool), filter: bool) {
     if let Some(n) = &node.node {
-        out.push(n.to_ref());
+        out(n.to_ref(), filter);
     }
 }
 
 /// The nodes inside a list of `Node`s.
-fn push_nodes<'a>(nodes: &'a [protobuf::Node], out: &mut Vec<NodeRef<'a>>) {
+fn push_nodes<'a>(nodes: &'a [protobuf::Node], out: &mut impl FnMut(NodeRef<'a>, bool)) {
     for n in nodes {
-        push_node(n, out);
+        push_node(n, out, false);
     }
 }
 
@@ -368,8 +452,8 @@ fn render_push_children(
                 let pattern = format!("{path}::{}(n)", type_name(&member.name));
                 let expr = match classify(schema, member, by_type, &message.name)? {
                     Visit::Leaf => "leaf(n)".to_owned(),
-                    Visit::Node { .. } => "push_node(n, out)".to_owned(),
-                    Visit::Typed { variant, .. } => format!("out.push(NodeRef::{variant}(n))"),
+                    Visit::Node { .. } => "push_node(n, &mut out, false)".to_owned(),
+                    Visit::Typed { variant, .. } => format!("out(NodeRef::{variant}(n), false)"),
                 };
                 arm(out, 20, &pattern, &expr);
             }
@@ -385,10 +469,13 @@ fn render_push_children(
 fn render_visit(out: &mut String, name: &str, visit: &Visit) {
     match visit {
         Visit::Leaf => writeln!(out, "            leaf({name});").unwrap(),
-        Visit::Node { repeated: true } => writeln!(out, "            push_nodes({name}, out);").unwrap(),
+        Visit::Node { repeated: true } => {
+            writeln!(out, "            push_nodes({name}, &mut out);").unwrap();
+        }
         Visit::Node { repeated: false } => writeln!(
             out,
-            "            if let Some(n) = {name} {{\n                push_node(n, out);\n            }}"
+            "            if let Some(n) = {name} {{\n                push_node(n, &mut out, {});\n            }}",
+            name == "where_clause"
         )
         .unwrap(),
         Visit::Typed {
@@ -396,7 +483,7 @@ fn render_visit(out: &mut String, name: &str, visit: &Visit) {
             repeated: true,
         } => writeln!(
             out,
-            "            for n in {name} {{\n                out.push(NodeRef::{variant}(n));\n            }}"
+            "            for n in {name} {{\n                out(NodeRef::{variant}(n), false);\n            }}"
         )
         .unwrap(),
         Visit::Typed {
@@ -404,7 +491,7 @@ fn render_visit(out: &mut String, name: &str, visit: &Visit) {
             repeated: false,
         } => writeln!(
             out,
-            "            if let Some(n) = {name} {{\n                out.push(NodeRef::{variant}(n));\n            }}"
+            "            if let Some(n) = {name} {{\n                out(NodeRef::{variant}(n), false);\n            }}"
         )
         .unwrap(),
     }
@@ -536,7 +623,7 @@ mod tests {
     #[test]
     fn push_children_destructures_every_message_exhaustively() {
         let out = nodes(&pinned()).unwrap();
-        let start = out.find("pub fn push_children").unwrap();
+        let start = out.find("fn visit_children").unwrap();
         let end = start + out[start..].find("\n}\n").unwrap();
         let table = &out[start..end];
         assert!(!table.contains(".."), "a rest pattern hides fields");
@@ -550,7 +637,7 @@ mod tests {
                 "{variant}"
             );
         }
-        assert!(out.contains("#[deny(unused_variables)]\npub fn push_children<'a>"));
+        assert!(out.contains("#[deny(unused_variables)]\nfn visit_children<'a>"));
     }
 
     fn walk_of(proto: &str) -> Result<String, String> {
@@ -570,12 +657,12 @@ mod tests {
         )
         .unwrap();
         for expected in [
-            "            if let Some(n) = one {\n                push_node(n, out);\n            }\n",
-            "            push_nodes(many, out);\n",
-            "            if let Some(n) = b {\n                out.push(NodeRef::B(n));\n            }\n",
-            "            for n in bs {\n                out.push(NodeRef::B(n));\n            }\n",
+            "            if let Some(n) = one {\n                push_node(n, &mut out, false);\n            }\n",
+            "            push_nodes(many, &mut out);\n",
+            "            if let Some(n) = b {\n                out(NodeRef::B(n), false);\n            }\n",
+            "            for n in bs {\n                out(NodeRef::B(n), false);\n            }\n",
             "            leaf(x);\n            leaf(e);\n            leaf(ids);\n",
-            "                    protobuf::a::Val::Vb(n) => out.push(NodeRef::B(n)),\n",
+            "                    protobuf::a::Val::Vb(n) => out(NodeRef::B(n), false),\n",
             "                    protobuf::a::Val::Vs(n) => leaf(n),\n",
             "        NodeRef::B(protobuf::B { s }) => {\n            leaf(s);\n        }\n",
         ] {

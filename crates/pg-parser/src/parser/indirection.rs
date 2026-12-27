@@ -583,21 +583,15 @@ mod tests {
         }
     }
 
-    /// The oracle accepts each one with grammar not built yet: an operator
-    /// or a keyword inside brackets, a clause after a target `*`.
     #[test]
-    fn unbuilt_neighbors_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a[1 in (SELECT 2 FROM t)]", 24),
-            ("SELECT a[b NOT IN (SELECT c FROM t)]", 28),
-            ("SELECT * FROM t", 9),
-            ("SELECT a.* in (SELECT 1 FROM t)", 24),
+    fn window_queries_can_follow_indirection() {
+        for sql in [
+            "SELECT a[1 in (SELECT 2 FROM t WINDOW w AS ())]",
+            "SELECT a[b NOT IN (SELECT c FROM t WINDOW w AS ())]",
+            "SELECT * FROM t WINDOW w AS ()",
+            "SELECT a.* in (SELECT 1 FROM t WINDOW w AS ())",
         ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 

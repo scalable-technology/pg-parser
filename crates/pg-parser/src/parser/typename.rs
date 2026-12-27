@@ -243,6 +243,10 @@ struct Literal {
     pending_name: Option<usize>,
     /// `ConstInterval Sconst opt_interval`: the fields come after the value.
     fields: bool,
+    /// Strict `AexprConst` context (e.g. CTE `CYCLE ... TO / DEFAULT`):
+    /// must be a typed literal (`Sconst` or `$n` follows), never a function
+    /// call fallback (`func_application`).
+    const_only: bool,
 }
 
 /// What starts the typed literal at the cursor
@@ -450,15 +454,21 @@ impl Parser<'_> {
     /// one name chain that the literal or the column reference then reads.
     fn typed_literal_start(&self) -> Option<LiteralStart> {
         let token = self.peek()?;
-        match token.kind {
-            TokenKind::NationalChar => return Some(LiteralStart::National),
-            TokenKind::Keyword { token: id, .. } => {
-                let next = self.tokens.get(self.pos + 1);
-                if let Some(start) = next.and_then(|next| const_type_start(id, next)) {
-                    return Some(start);
+        // Inside `func_expr_windowless` (FROM function tables, ON CONFLICT
+        // index functions), typed literals are never valid: only `func_name (`
+        // shares this path to build `func_application`.
+        let allows_value = self.windowless != Some(self.pos);
+        if allows_value {
+            match token.kind {
+                TokenKind::NationalChar => return Some(LiteralStart::National),
+                TokenKind::Keyword { token: id, .. } => {
+                    let next = self.tokens.get(self.pos + 1);
+                    if let Some(start) = next.and_then(|next| const_type_start(id, next)) {
+                        return Some(start);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         // `OPERATOR '('` is qual_Op, never a one-token func_name
         // ([`Parser::at_qual_op`]), except first in an XMLEXISTS operand: a
@@ -469,7 +479,7 @@ impl Parser<'_> {
         }
         let end = self.func_name_end()?;
         let after = self.tokens.get(end)?;
-        (is_literal_value(after) || after.kind == TokenKind::LParen)
+        ((allows_value && is_literal_value(after)) || after.kind == TokenKind::LParen)
             .then_some(LiteralStart::FuncName { end })
     }
 
@@ -512,7 +522,20 @@ impl Parser<'_> {
     /// the rest is in [`Parser::open_typed_literal`] and the cast steps.
     #[inline(never)]
     pub(super) fn parse_typed_literal(&mut self) -> Result<Box<Node>> {
-        let mut casts = self.open_typed_literal();
+        self.parse_typed_literal_mode(false)
+    }
+
+    /// Strict `AexprConst` typed literal (e.g. CTE `CYCLE ... TO / DEFAULT`):
+    /// requires a literal value (`Sconst` or `$n`), never falling back to a
+    /// `FuncCall`.
+    #[inline(never)]
+    pub(super) fn parse_const_typed_literal(&mut self) -> Result<Box<Node>> {
+        self.parse_typed_literal_mode(true)
+    }
+
+    #[inline(never)]
+    fn parse_typed_literal_mode(&mut self, const_only: bool) -> Result<Box<Node>> {
+        let mut casts = self.open_typed_literal(const_only);
         while self.cast_step(&mut casts) {
             let item = self.parse_expr();
             self.push_item(&mut casts, item);
@@ -526,7 +549,7 @@ impl Parser<'_> {
     /// a value held across the call would cost stack in
     /// [`Parser::parse_expr`], which is on the recursion.)
     #[inline(never)]
-    fn open_typed_literal(&mut self) -> Box<Casts> {
+    fn open_typed_literal(&mut self, const_only: bool) -> Box<Casts> {
         let mut casts = Box::new(Casts {
             arg: None,
             list: None,
@@ -538,7 +561,7 @@ impl Parser<'_> {
             call: None,
         });
         let result = match self.typed_literal_start() {
-            Some(start) => self.read_literal_type(&mut casts, start),
+            Some(start) => self.read_literal_type(&mut casts, start, const_only),
             None => Err(self.cast_internal()),
         };
         if let Err(e) = result {
@@ -548,13 +571,21 @@ impl Parser<'_> {
     }
 
     /// [`Parser::open_typed_literal`], with `?`.
-    fn read_literal_type(&mut self, casts: &mut Casts, start: LiteralStart) -> Result<()> {
+    fn read_literal_type(
+        &mut self,
+        casts: &mut Casts,
+        start: LiteralStart,
+        const_only: bool,
+    ) -> Result<()> {
         let type_at = self.pos;
         let Some(first) = self.peek() else {
             return Err(self.cast_internal());
         };
         let location = offset_i32(first.span.start)?;
-        let mut literal = Literal::default();
+        let mut literal = Literal {
+            const_only,
+            ..Literal::default()
+        };
         let (type_name, modifiers) = match start {
             LiteralStart::National => {
                 self.bump();
@@ -598,11 +629,16 @@ impl Parser<'_> {
                 if literal.call.is_some() {
                     // `func_name '(' ')'` and `func_name '(' '*' ')'`
                     // (before `parse_atom` rejects a `*` that starts an
-                    // expression): no argument to read.
+                    // expression): only valid for `func_application`, never
+                    // for strict `AexprConst`.
                     if self
                         .peek()
                         .is_some_and(|t| t.kind == TokenKind::RParen || is_star(self.sql, t))
                     {
+                        if literal.const_only {
+                            self.leave();
+                            return Err(self.syntax(self.peek()));
+                        }
                         return self.close_bare_call(casts, type_at, *type_name, literal);
                     }
                     self.argument_start(&mut literal, true)?;
@@ -695,19 +731,21 @@ impl Parser<'_> {
             return Ok(());
         }
         let at = |parser: &Self, id: PgToken| parser.peek().is_some_and(|t| is_keyword(t, id));
-        if first && at(self, PgToken::All) {
-            self.bump();
-            literal.only_call = true;
-            literal.all = true;
-        } else if first && at(self, PgToken::Distinct) {
-            self.bump();
-            literal.only_call = true;
-            literal.distinct = true;
-        }
-        if !literal.all && !literal.distinct && at(self, PgToken::Variadic) {
-            self.bump();
-            literal.only_call = true;
-            literal.variadic = true;
+        if !literal.const_only {
+            if first && at(self, PgToken::All) {
+                self.bump();
+                literal.only_call = true;
+                literal.all = true;
+            } else if first && at(self, PgToken::Distinct) {
+                self.bump();
+                literal.only_call = true;
+                literal.distinct = true;
+            }
+            if !literal.all && !literal.distinct && at(self, PgToken::Variadic) {
+                self.bump();
+                literal.only_call = true;
+                literal.variadic = true;
+            }
         }
         if let (Some(name), Some(arrow)) = (self.peek(), self.tokens.get(self.pos + 1)) {
             if is_type_function_name(&name.kind)
@@ -753,12 +791,15 @@ impl Parser<'_> {
         typmods_height: usize,
         literal: Literal,
     ) -> Result<()> {
-        let value = match (self.peek(), literal.call) {
-            (Some(t), _) if is_literal_value(t) => t,
-            (_, Some(_)) => {
+        // A FROM function table's call takes no value (parser/from.rs).
+        let windowless = literal.call.is_some() && self.windowless == Some(type_at);
+        let allow_call = literal.call.is_some() && !literal.const_only;
+        let value = match (self.peek(), allow_call) {
+            (Some(t), _) if is_literal_value(t) && !windowless => t,
+            (_, true) => {
                 return self.finish_call(casts, type_at, type_name, typmods_height, literal)
             }
-            (t, None) => return Err(self.syntax(t)),
+            (t, false) => return Err(self.syntax(t)),
         };
         if literal.only_call {
             return Err(self.syntax(Some(value)));
@@ -2142,30 +2183,20 @@ pub(super) mod tests {
         }
     }
 
-    /// A `func_name` and its arguments with no string or `$n` after the `)`
-    /// is a function call (parser/func.rs). What M3 builds in or after one
-    /// is Unsupported: `OVER`, whatever decorations come first, after it
-    /// and after a call in its arguments (an XML call there was the
-    /// placeholder until M2e-9 built it); also inside a typed literal's
-    /// arguments.
     #[test]
-    fn function_calls_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a(f(b) OVER ())", 14),
-            ("SELECT a.b(1, c => f(b) OVER ())", 24),
-            ("SELECT a(b := 1) OVER ()", 17),
-            ("SELECT a(1) OVER ()", 12),
-            ("SELECT a(DISTINCT 1) OVER w", 21),
-            ("SELECT a(VARIADIC b) FILTER (WHERE c) OVER ()", 38),
-            ("SELECT a(1 ORDER BY 1) OVER ()", 23),
-            ("SELECT a(f(b) OVER ()) 'x'", 14),
-            ("SELECT left(f(1) OVER ())", 17),
+    fn function_calls_with_windows_parse() {
+        for sql in [
+            "SELECT a(f(b) OVER ())",
+            "SELECT a.b(1, c => f(b) OVER ())",
+            "SELECT a(b := 1) OVER ()",
+            "SELECT a(1) OVER ()",
+            "SELECT a(DISTINCT 1) OVER w",
+            "SELECT a(VARIADIC b) FILTER (WHERE c) OVER ()",
+            "SELECT a(1 ORDER BY 1) OVER ()",
+            "SELECT a(f(b) OVER ()) 'x'",
+            "SELECT left(f(1) OVER ())",
         ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -2262,11 +2293,7 @@ pub(super) mod tests {
     /// `NEVER_AFTER_TARGET`), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
-        let result = parse("SELECT 1::int in (SELECT 1 FROM t)");
-        assert!(
-            matches!(&result, Err(Error::Unsupported { offset: 27, .. })),
-            "{result:?}"
-        );
+        assert!(parse("SELECT 1::int in (SELECT 1 FROM t WINDOW w AS ())").is_ok());
         for (sql, offset) in [
             ("SELECT 1::interval(1) year", 22),
             ("SELECT 1::interval month to day", 25),
@@ -2366,16 +2393,11 @@ pub(super) mod tests {
     /// an operator. Unsupported at that token.
     #[test]
     fn unbuilt_cast_operands_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT CAST(1 int)", 14),
-            ("SELECT CAST(1 in (SELECT 1 FROM t) AS int)", 27),
-        ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
-        }
+        assert!(matches!(
+            parse("SELECT CAST(1 int)"),
+            Err(Error::Unsupported { offset: 14, .. })
+        ));
+        assert!(parse("SELECT CAST(1 in (SELECT 1 FROM t WINDOW w AS ()) AS int)").is_ok());
     }
 
     /// 256 KiB, the bound the parenthesis tests in parser/mod.rs hold. Any

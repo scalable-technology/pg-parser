@@ -40,9 +40,8 @@
 //! order. `f(*)` takes WITHIN GROUP and FILTER (`count(*) WITHIN GROUP
 //! (ORDER BY a)` is accepted).
 //!
-//! **Not built (Unsupported, never Ok).** `OVER` (M3), after the `)`, the
-//! WITHIN GROUP or the FILTER clause, once the token after it can start the
-//! window ([`Parser::over_error`]).
+//! OVER follows the optional WITHIN GROUP and FILTER clauses. A FROM
+//! function table uses the windowless form.
 //!
 //! **Where the arguments are read.** A `func_name '('` is read by the
 //! typed-literal reader (parser/typename.rs), since gram.y's `AexprConst`
@@ -77,7 +76,6 @@
 //! level is two nodes there, so 128 levels reach `max_depth`). So each
 //! opens one level (decision D-c: under 1000 B a level).
 
-use super::names::is_col_id;
 use super::sort::SortList;
 use super::{is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
@@ -146,6 +144,8 @@ pub(super) struct CallClauses {
     within_at: Option<usize>,
     /// The FILTER clause's expression and its height.
     filter: Option<(Box<Node>, usize)>,
+    over: Option<Box<crate::protobuf::WindowDef>>,
+    over_height: usize,
     /// The call, once its `)` is read.
     call: Option<Call>,
 }
@@ -244,11 +244,17 @@ impl Parser<'_> {
         call: Call,
         clauses: &mut Option<Box<CallClauses>>,
     ) -> Result<Option<(Box<Node>, usize)>> {
-        let clause_next = self.peek().is_some_and(|t| {
-            is_keyword(t, PgToken::Within)
-                || is_keyword(t, PgToken::Filter)
-                || is_keyword(t, PgToken::Over)
-        });
+        // A FROM function table's call takes no clause (parser/from.rs).
+        let windowless = self.windowless == Some(call.first);
+        let clause_next = !windowless
+            && self.peek().is_some_and(|t| {
+                is_keyword(t, PgToken::Within)
+                    || is_keyword(t, PgToken::Filter)
+                    || is_keyword(t, PgToken::Over)
+            });
+        if windowless && clauses.is_some() {
+            return self.finish_windowless(call, clauses).map(Some);
+        }
         if clauses.is_none() && !clause_next {
             let mut plain = CallClauses {
                 call: Some(call),
@@ -261,6 +267,21 @@ impl Parser<'_> {
         state.stage = Stage::Clauses;
         state.after = After::Call;
         Ok(None)
+    }
+
+    /// `call`, whose arguments had an `ORDER BY` (`clauses`), as a FROM
+    /// function table's `func_application` (parser/from.rs): whole at its
+    /// `)`.
+    #[cold]
+    #[inline(never)]
+    fn finish_windowless(
+        &mut self,
+        call: Call,
+        clauses: &mut Option<Box<CallClauses>>,
+    ) -> Result<(Box<Node>, usize)> {
+        let mut state = clauses.take().unwrap_or_default();
+        state.call = Some(call);
+        self.finish_func_expr(&mut state)
     }
 
     /// Read on through a call's clauses up to the next expression (`true`:
@@ -321,7 +342,8 @@ impl Parser<'_> {
                         return Ok(true);
                     }
                     if is_keyword(token, PgToken::Over) {
-                        return Err(self.over_error(token));
+                        clauses.over = Some(self.read_over_clause()?);
+                        clauses.over_height = self.height + 1;
                     }
                     return Ok(false);
                 }
@@ -401,22 +423,6 @@ impl Parser<'_> {
         }
     }
 
-    /// `OVER` at `token`, the cursor, after a call or its clauses: the
-    /// `over_clause` (M3), Unsupported once the token after it can start
-    /// it, `OVER window_specification` (`'('`) or `OVER ColId`; else a
-    /// syntax error at that token (the oracle: `SELECT f(1) over`,
-    /// `f(1) over FROM t`, `f(1) over left`).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn over_error(&self, token: &Token) -> Error {
-        match self.tokens.get(self.pos + 1) {
-            Some(t) if t.kind == TokenKind::LParen || is_col_id(&t.kind) => {
-                self.unsupported(token, "call clause")
-            }
-            t => self.syntax(t),
-        }
-    }
-
     /// The whole `func_expr` of `clauses` and its height: the height bound,
     /// the `func_expr` action's errors, the check of the token after it,
     /// and the `FuncCall`.
@@ -447,6 +453,7 @@ impl Parser<'_> {
             .args_height
             .max(clauses.order.height)
             .max(filter_height)
+            .max(clauses.over_height)
             + 1;
         if height > self.max_depth {
             return Err(self.recursion_limit(first));
@@ -468,12 +475,16 @@ impl Parser<'_> {
                 });
             }
         }
+        // In a FROM function table, WITHIN and FILTER are aliases.
+        let windowless = self.windowless == Some(call.first);
         if let Some(next) = self.peek() {
             if matches!(
                 next.kind,
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
-            ) || is_keyword(next, PgToken::Within)
-                || is_keyword(next, PgToken::Filter)
+            ) || (!windowless
+                && (is_keyword(next, PgToken::Within)
+                    || is_keyword(next, PgToken::Filter)
+                    || is_keyword(next, PgToken::Over)))
             {
                 return Err(self.syntax(Some(next)));
             }
@@ -494,13 +505,13 @@ fn func_call(call: Call, clauses: &mut CallClauses, location: i32) -> Box<Node> 
             args: call.args,
             agg_order: std::mem::take(&mut clauses.order.items),
             agg_filter: clauses.filter.take().map(|(filter, _)| filter),
+            over: clauses.over.take(),
             agg_within_group: clauses.within_at.is_some(),
             agg_star: call.agg_star,
             agg_distinct: call.agg_distinct,
             func_variadic: call.func_variadic,
             funcformat: CoercionForm::CoerceExplicitCall.into(),
             location,
-            ..FuncCall::default()
         }))),
     })
 }
@@ -727,11 +738,8 @@ mod tests {
         }
     }
 
-    /// `OVER` (M3) stays Unsupported, never Ok, after the call's `)`, after
-    /// its WITHIN GROUP and after its FILTER, once the token after it can
-    /// start the window; whatever decorations the arguments have.
     #[test]
-    fn over_stays_unsupported() {
+    fn over_follows_function_decorations() {
         for sql in [
             "SELECT f(1) OVER ()",
             "SELECT count(*) OVER w",
@@ -746,20 +754,7 @@ mod tests {
             "SELECT p(1) WITHIN GROUP (ORDER BY a) FILTER (WHERE b) OVER w",
             "SELECT a BETWEEN f(b) FILTER (WHERE c) OVER () AND d",
         ] {
-            let offset = sql
-                .rfind("OVER")
-                .or_else(|| sql.rfind("over"))
-                .expect("OVER");
-            let offset = if sql.ends_with("over over") {
-                sql.find("over").expect("over")
-            } else {
-                offset
-            };
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 

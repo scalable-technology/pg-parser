@@ -1,0 +1,1 @@
+CREATE INDEX ON t (count(a) FILTER (WHERE b))

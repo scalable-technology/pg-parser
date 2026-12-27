@@ -1,0 +1,1 @@
+CREATE POLICY select ON t

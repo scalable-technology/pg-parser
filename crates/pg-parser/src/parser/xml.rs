@@ -915,7 +915,7 @@ impl Parser<'_> {
     /// ([`Parser::parse_xml_c_expr`]), if it is one.
     #[cold]
     #[inline(never)]
-    fn c_expr_start_error(&self) -> Option<Error> {
+    pub(super) fn c_expr_start_error(&self) -> Option<Error> {
         let token = self.peek()?;
         let not_c_expr = token.kind == TokenKind::Operator
             || [

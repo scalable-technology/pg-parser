@@ -1,0 +1,1 @@
+GRANT SELECT ON a.b.c.d TO x

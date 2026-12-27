@@ -79,13 +79,43 @@ crates/pg-parser/src/
 │   ├── sublink.rs         # [M2e-8] select_with_parens in c_expr, EXISTS, ARRAY (SELECT) (gram.y 15384 to 15433), IN in_expr and sub_type over a subquery (15101, 15145)
 │   ├── xml.rs             # [M2e-9] XMLCONCAT, XMLELEMENT, XMLEXISTS, XMLFOREST, XMLPARSE, XMLPI, XMLROOT, XMLSERIALIZE (gram.y 15867 to 15923)
 │   ├── json.rs            # [M2e-10/11/12] JSON_OBJECT, JSON_ARRAY, json_aggregate_func, JSON(), JSON_SCALAR, JSON_SERIALIZE, JSON_QUERY/EXISTS/VALUE (gram.y 15934 to 16081, 17030), IS JSON (15221)
-│   ├── select.rs          # [M3] SELECT / VALUES / TABLE / set ops / WITH [RECURSIVE] / FROM / JOIN / LATERAL / GROUPING SETS / WINDOW / ORDER / LIMIT / FETCH / FOR UPDATE
-│   ├── dml.rs             # [M3] INSERT / ON CONFLICT / OVERRIDING / UPDATE / DELETE / MERGE / RETURNING
-│   ├── ddl_table.rs       # [M4] CREATE/ALTER/DROP TABLE, IDENTITY, GENERATED, PARTITION, CTAS
-│   ├── ddl_schema.rs      # [M4] SCHEMA, VIEW, MATERIALIZED VIEW, INDEX, SEQUENCE, TYPE/ENUM/DOMAIN, EXTENSION
-│   ├── ddl_func.rs        # [M4] FUNCTION, PROCEDURE, TRIGGER, AGGREGATE, OPERATOR, CAST
-│   ├── ddl_security.rs    # [M4] ROLE/USER, GRANT/REVOKE, POLICY (RLS), ALTER DEFAULT PRIVILEGES, SECURITY LABEL
-│   └── utility.rs         # [M4] BEGIN/COMMIT/ROLLBACK/SAVEPOINT, SET/SHOW/RESET, EXPLAIN, COPY, DO, TRUNCATE, COMMENT, LISTEN/NOTIFY, PREPARE/EXECUTE, DISCARD, LOCK, VACUUM/ANALYZE, CALL
+│   ├── select.rs          # [M3a-1/M3a-5/M3c-1/M3c-2] SelectStmt, select_with_parens, select_no_parens, select_clause, simple_select and its target list (gram.y 12678 to 12790, 17079 to 17088), distinct_clause, into_clause, where_clause, group_clause, having_clause, set operations, sort_clause placement, select_limit, for_locking_clause, values_clause, TABLE (12979, 13066, 13086, 13116, 13291, 13357, 13362, 13407, 13909); entry for SELECT / VALUES / TABLE / WITH / WITH_LA / '(' (M3a-0)
+│   ├── from.rs            # [M3a-2/M3a-3/M3a-4] from_clause, from_list, table_ref, joined_table, alias clauses, relation_expr, tablesample_clause, func_table, ROWS FROM (gram.y 13433 to 13904)
+│   ├── window.rs          # [M3c-3] window_clause, window_definition, over_clause, window_specification, opt_frame_clause, frame_extent, frame_bound, EXCLUDE (gram.y 16203 to 16431)
+│   ├── cte.rs             # [M3b-1/M3b-5] with_clause (WITH, WITH_LA, RECURSIVE), cte_list, common_table_expr, MATERIALIZED, SEARCH, CYCLE, opt_with_clause (gram.y 12866 to 12974)
+│   ├── dml.rs             # [M3b-2/M3b-3/M3b-4] InsertStmt, insert_rest, OVERRIDING, opt_on_conflict, returning_clause, DeleteStmt, using_clause, UpdateStmt, set_clause_list (gram.y 12131 to 12415), where_or_current_clause (13915); entry for INSERT / UPDATE / DELETE (M3a-0)
+│   ├── merge.rs           # [M3d-1] MergeStmt, merge_when_clause and its actions (gram.y 12428 to 12592); entry for MERGE (M3a-0)
+│   ├── xmltable.rs        # [M3c-4] xmltable, xmltable_column_list, xmltable_column_el, XMLNAMESPACES (gram.y 13970 to 14105)
+│   ├── json_table.rs      # [M3c-5] json_table, json_table_column_definition_list, json_table_column_definition incl. NESTED [PATH] (gram.y 14131 to 14171)
+│   └── ddl/               # [M4a] every statement but SELECT/DML/MERGE; parse_stmt routes here
+│       ├── mod.rs                # [M4a-0] router by leading keywords, the fail-closed contract (Ok only at `;` or end)
+│       ├── common.rs             # [M4a-0/6a] shared: tokens, node/RenameStmt/DropStmt builders, CREATE head, names, RangeVar, RoleSpec, constants, DefElem and column lists, Typename, ConstraintAttributeSpec, RENAME/OWNER/SET SCHEMA/DEPENDS forms, '(' a_expr ')', DEFAULT b_expr
+│       ├── signature.rs          # [M4a-0] shared: func_name, func_args, func_arg, func_args_with_defaults, function_with_argtypes (ObjectWithArgs)
+│       ├── set.rs                # [M4a-0] shared: generic SET/RESET core (var_name, var_list, SetResetClause, FunctionSetResetClause)
+│       ├── seqopt.rs             # [M4a-0/3] shared: SeqOptList/SeqOptElem (CREATE/ALTER SEQUENCE, identity columns), SimpleTypename
+│       ├── tests.rs              # [M4a-0] unit tests of the shared helpers on the oracle's trees, depth on a small stack
+│       ├── utility.rs            # [M4a-1] entry; SET/RESET/SHOW (special SET forms), DISCARD, SET CONSTRAINTS, ALTER SYSTEM
+│       ├── utility_txn.rs        # [M4a-1] TransactionStmt (BEGIN/START/COMMIT/ROLLBACK/SAVEPOINT/PREPARE TRANSACTION...), transaction_mode_list
+│       ├── utility_misc.rs       # [M4a-1/Wave 2] LISTEN/UNLISTEN/NOTIFY, LOAD, CHECKPOINT, DO, CALL, DEALLOCATE, CLOSE, FETCH/MOVE, EXPLAIN, PREPARE, EXECUTE
+│       ├── utility_maint.rs      # [M4a-1] LOCK, TRUNCATE, VACUUM/ANALYZE, REINDEX, CLUSTER, utility_option_list
+│       ├── utility_comment.rs    # [M4a-1] COMMENT ON (every object but AGGREGATE and OPERATOR)
+│       ├── security.rs           # [M4a-2] entry; ROLE/USER/GROUP, POLICY (RLS), ALTER DATABASE, REASSIGN/DROP OWNED (SECURITY LABEL, user mappings: Unsupported)
+│       ├── security_grant.rs     # [M4a-2] GRANT/REVOKE (privileges, role membership), ALTER DEFAULT PRIVILEGES
+│       ├── security_tests.rs     # [M4a-2] unit tests: policy depth bound, action errors
+│       ├── schema_obj.rs         # [M4a-3] entry; SCHEMA, SEQUENCE (ALTER SEQUENCE alter_table_cmds via table_alter.rs), EXTENSION, SUBSCRIPTION, COLLATION, CONVERSION, TEXT SEARCH, ACCESS METHOD, REFRESH, catalog RENAME/OWNER/SET SCHEMA
+│       ├── schema_obj_type.rs    # [M4a-3] CREATE/ALTER TYPE (enum, range, composite), CREATE/ALTER DOMAIN
+│       ├── schema_obj_index.rs   # [M4a-3] CREATE INDEX (index_params, WHERE), its depth test
+│       ├── schema_obj_drop.rs    # [M4a-3] every generic DROP (DropStmt), DROP SUBSCRIPTION/TABLESPACE/DATABASE
+│       ├── table.rs              # [M4a-4] entry; CREATE [FOREIGN] TABLE, PARTITION BY, PartitionBoundSpec
+│       ├── view.rs               # [Wave 2] CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE TABLE AS SELECT/EXECUTE
+│       ├── table_column.rs       # [M4a-4] columnDef, ColQualList, TableConstraint (no EXCLUDE), foreign keys, LIKE, generic OPTIONS
+│       ├── table_alter.rs        # [M4a-4] ALTER [FOREIGN] TABLE/INDEX/[MATERIALIZED] VIEW: alter_table_cmds, partition cmds, RENAME/SET SCHEMA/DEPENDS
+│       ├── table_tests.rs        # [M4a-4] unit tests: depth on a small stack, wide statements
+│       ├── routine.rs            # [M4a-5] entry; ALTER/DROP FUNCTION/PROCEDURE/ROUTINE, ALTER/DROP TRIGGER and RULE (aggregates, operators, casts, transforms, CREATE LANGUAGE/RULE: Unsupported)
+│       ├── routine_function.rs   # [M4a-5] CREATE FUNCTION/PROCEDURE, createfunc_opt_item, RETURN body (BEGIN ATOMIC is Wave 2)
+│       ├── routine_trigger.rs    # [M4a-5] CREATE [CONSTRAINT] TRIGGER
+│       ├── routine_event.rs      # [M4a-5] CREATE/ALTER/DROP EVENT TRIGGER, ALTER/DROP [PROCEDURAL] LANGUAGE
+│       └── routine_tests.rs      # [M4a-5] unit tests: action-code values, depth on a small stack
 ├── plpgsql/
 │   ├── mod.rs             # [M5] parse_plpgsql entry point + canonical PLpgSQL_function AST (matching pg_query::parse_plpgsql JSON)
 │   ├── lexer.rs           # [M5] PL/pgSQL scanner (#option/#variable_conflict, <<label>>, :=, SQL sub-slices)

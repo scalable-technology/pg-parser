@@ -1,0 +1,1 @@
+WITH x AS NOT (SELECT 1) TABLE x

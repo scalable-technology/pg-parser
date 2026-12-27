@@ -1,0 +1,1 @@
+CREATE FOREIGN TABLE t (a int)

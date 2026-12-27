@@ -1,0 +1,1 @@
+GRANT WHERE ON t TO a

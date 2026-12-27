@@ -108,7 +108,6 @@
 //! | operand | FailClosed | ORDER after the keyword `case`: `f(VARIADIC case ORDER BY a)` | 284 |
 //! | operand | FailClosed | an operator or `:` after the keyword `case`: `case > 1` | 12 |
 //! | operand | FailClosed | a subquery start that is no seed SELECT: `(table, 1)` | 42 |
-//! | operand | M3 | a VALUES subquery: `json_array(values(k))` | 2 |
 //! | operand | FailClosed | `xmlparse(content not preserve whitespace)` | 2 |
 //!
 //! At M2e-0b (base 5b48bf7, no special form built) every case is
@@ -246,6 +245,8 @@ const NO_CALL_CONTEXTS: &[&str] = &[
     "token in a CASE expression",
     "token inside parentheses",
     "token inside brackets",
+    // M3a-1: a WHERE, HAVING, GROUP BY or DISTINCT ON expression.
+    "token after a clause expression",
     "token in a SQL-syntax function",
     "token in an XML function",
     "token in a SQL/JSON expression",
@@ -396,13 +397,6 @@ const REASONS: &[Reason] = &[
         tokens: &["TABLE", "VALUES", "WITH"],
         why: Why::FailClosed,
         label: "a subquery start that is no seed SELECT: `(table, 1)`",
-    },
-    Reason {
-        families: &[Operand],
-        contexts: &["subquery"],
-        tokens: &["VALUES"],
-        why: Why::M3,
-        label: "a VALUES subquery (M3): `json_array(values(k))`",
     },
     Reason {
         families: &[Operand],

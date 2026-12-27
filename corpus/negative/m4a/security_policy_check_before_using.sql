@@ -1,0 +1,1 @@
+CREATE POLICY p ON t WITH CHECK (true) USING (true)

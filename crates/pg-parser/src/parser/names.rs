@@ -145,7 +145,7 @@ impl Parser<'_> {
 //
 // Type names (parser/typename.rs, M2c-6) call `is_type_function_name` and
 // `is_col_label`; column references and aliases (parser/expr.rs and
-// parser/mod.rs, M2c-8) call `is_col_id`, `is_col_label` and
+// parser/select.rs, M2c-8) call `is_col_id`, `is_col_label` and
 // `is_bare_col_label`; an indirection's `attr_name` (parser/indirection.rs,
 // M2c-9) calls `is_col_label`; a typed literal's `func_name` and a named
 // argument's `param_name` (`Parser::func_name_end`, parser/typename.rs,
@@ -245,7 +245,6 @@ pub(super) fn is_type_function_name(kind: &TokenKind) -> bool {
 
 /// `NonReservedWord: IDENT | unreserved_keyword | col_name_keyword |
 /// type_func_name_keyword`.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar in a later slice
 pub(super) fn is_non_reserved_word(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(
@@ -281,6 +280,12 @@ pub(super) fn is_bare_col_label(kind: &TokenKind) -> bool {
 /// of an expression it can only begin a `func_name` (parser/expr.rs).
 pub(super) fn is_type_func_name_keyword(kind: &TokenKind) -> bool {
     matches!(name_token(kind), NameToken::Keyword(entry) if entry.kind == KeywordKind::TypeFuncNameKeyword)
+}
+
+/// Whether a token is a `reserved_keyword` from `kwlist.h` (excluding `_LA`
+/// lookahead tokens, which have no `kwlist.h` entry and are never names).
+pub(super) fn is_reserved_keyword(kind: &TokenKind) -> bool {
+    matches!(name_token(kind), NameToken::Keyword(entry) if entry.kind == KeywordKind::ReservedKeyword)
 }
 
 #[cfg(test)]
