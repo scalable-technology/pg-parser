@@ -125,7 +125,15 @@ fn formerly_unbuilt_routine_forms_match_the_oracle() {
         "DROP CAST (int AS text)",
         "DROP TRANSFORM FOR int LANGUAGE l",
     ] {
-        assert_equal(sql);
+        let d = diff_parse(sql);
+        assert!(
+            d.oracle_ok && d.pure_ok && d.matched,
+            "{sql:?}: oracle_ok={} pure_ok={} matched={}: {:?}",
+            d.oracle_ok,
+            d.pure_ok,
+            d.matched,
+            d.detail
+        );
     }
 }
 
