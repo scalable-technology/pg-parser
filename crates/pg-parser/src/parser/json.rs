@@ -2711,13 +2711,15 @@ mod tests {
             doubled: false,
             mark: "(",
         },
-        // ... over a JsonValueExpr, a SubLink, a SelectStmt and a ResTarget.
+        // ... over a JsonValueExpr, a SubLink, a SelectStmt and a ResTarget;
+        // `json_array(` opens one level and the scalar subquery `(` opens two
+        // (frf996 Decision D-c), so each repeat costs 3 nesting levels.
         Shape {
             name: "array-sublink",
             open: "json_array((SELECT ",
             close: "))",
             height: 5,
-            parens: 2,
+            parens: 3,
             doubled: false,
             mark: "(",
         },
@@ -2899,7 +2901,9 @@ mod tests {
                 .map(|(i, _)| i + 1);
         }
         if n * shape.parens > max_depth {
-            let nth = if shape.doubled {
+            let nth = if shape.name == "array-sublink" {
+                (max_depth / 3) * 2 + usize::from(!max_depth.is_multiple_of(3))
+            } else if shape.doubled {
                 max_depth / 2
             } else {
                 max_depth

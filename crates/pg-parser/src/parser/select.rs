@@ -116,16 +116,18 @@
 //! [`Parser::next_clause`], [`Parser::clause_keyword_error`],
 //! [`Parser::clause_expr_start_error`] and [`Parser::after_clause_expr`].
 
+use super::cte::is_with;
 use super::expr::{self, ends_expression, Class};
 use super::from::{FromList, Step};
 use super::indirection::is_star;
 use super::names::{is_bare_col_label, is_col_id, is_col_label};
+use super::sublink::AFTER_INNER_SELECT;
 use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, AStar, ColumnRef, GroupingSet, GroupingSetKind, IntoClause, LimitOption, List, Node,
-    OnCommitAction, RangeVar, ResTarget, SelectStmt, SetOperation, Token as PgToken,
+    OnCommitAction, RangeVar, ResTarget, SelectStmt, SetOperation, Token as PgToken, WithClause,
 };
 
 /// Where [`Parser::read_simple_select`] is in its `simple_select`.
@@ -238,6 +240,9 @@ pub(super) struct SimpleSelect {
     /// ended ([`Parser::after_clause_expr`] names the error after it).
     after_expr: bool,
     distinct: Option<Vec<Node>>,
+    with_clause: Option<WithClause>,
+    parenthesized: Option<Box<Node>>,
+    insert_source_outer: Option<usize>,
     list: Vec<Node>,
     /// The byte offset of the target whose expression is being read: its
     /// `ResTarget`'s location.
@@ -284,7 +289,11 @@ impl SimpleSelect {
 /// [`Parser::read_simple_select`], which it empties.
 #[inline(never)]
 pub(super) fn select_stmt(s: &mut SimpleSelect) -> Node {
+    if let Some(parenthesized) = s.parenthesized.take() {
+        return *parenthesized;
+    }
     let select = SelectStmt {
+        with_clause: s.with_clause.take(),
         distinct_clause: s.distinct.take().unwrap_or_default(),
         into_clause: s.into.take(),
         target_list: std::mem::take(&mut s.list),
@@ -322,11 +331,7 @@ impl<'a> Parser<'a> {
         if !starts_simple_select(token) {
             return self.parse_other_select_stmt(token);
         }
-        let mut s = self.read_simple_select();
-        if let Some(e) = s.error.take() {
-            return Err(e);
-        }
-        Ok(select_stmt(&mut s))
+        self.read_query_node().map(|stmt| *stmt)
     }
 
     /// A [`Parser::parse_select_stmt`] start that starts no
@@ -337,10 +342,72 @@ impl<'a> Parser<'a> {
     ///   `select_with_parens` (M3c-1).
     #[inline(never)]
     fn parse_other_select_stmt(&mut self, token: &'a Token) -> Result<Node> {
-        if is_keyword(token, PgToken::With) || is_keyword(token, PgToken::WithLa) {
-            return self.parse_with_stmt(token);
+        if is_with(token) {
+            return self.parse_with_stmt(token).map(|stmt| *stmt);
+        }
+        // An outer select_with_parens around WITH is part of M3b.
+        if token.kind == TokenKind::LParen
+            && self
+                .tokens
+                .iter()
+                .skip(self.pos)
+                .find(|t| t.kind != TokenKind::LParen)
+                .is_some_and(is_with)
+        {
+            return self.read_parenthesized_query().map(|stmt| *stmt);
         }
         Err(self.unsupported(token, "statement"))
+    }
+
+    #[inline(never)]
+    pub(super) fn read_query_node(&mut self) -> Result<Box<Node>> {
+        let mut s = self.read_simple_select();
+        if let Some(error) = s.error.take() {
+            return Err(error);
+        }
+        self.height = s.height();
+        Ok(Box::new(select_stmt(&mut s)))
+    }
+
+    #[inline(never)]
+    pub(super) fn read_parenthesized_query(&mut self) -> Result<Box<Node>> {
+        let open = self.peek().ok_or_else(|| self.syntax(None))?;
+        // WITH followed by a parenthesized query can nest through this
+        // reader without opening CTE bodies on the recursive path.
+        self.enter_levels(open, 3)?;
+        let stmt = self.parse_subquery_operand()?;
+        self.depth -= 3;
+        if self.ends_target_list(self.peek()) {
+            return Ok(stmt);
+        }
+        match self.peek() {
+            Some(t)
+                if matches!(t.kind, TokenKind::Keyword { token: id, .. }
+                if AFTER_INNER_SELECT.contains(&id)) =>
+            {
+                Err(self.clause_keyword_error(t, Stage::Whole))
+            }
+            other => Err(self.syntax(other)),
+        }
+    }
+
+    #[inline(never)]
+    fn start_with_query(&mut self, s: &mut SimpleSelect, with: &'a Token) -> Result<()> {
+        let (clause, height) = self.read_with_clause()?;
+        let next = self.peek().ok_or_else(|| self.syntax(None))?;
+        if next.kind == TokenKind::LParen {
+            let mut stmt = self.read_parenthesized_query()?;
+            self.attach_with(&mut stmt, clause, height, with)?;
+            s.tallest = self.height.checked_sub(1);
+            s.parenthesized = Some(stmt);
+            s.finished = true;
+        } else if starts_simple_select(next) {
+            s.child(height);
+            s.with_clause = Some(clause);
+        } else {
+            return Err(self.syntax(Some(next)));
+        }
+        Ok(())
     }
 
     /// The `simple_select` at its first keyword (the cursor,
@@ -365,7 +432,7 @@ impl<'a> Parser<'a> {
     /// and [`Parser::push_select_expr`], which are never on the recursion.
     #[inline(never)]
     pub(super) fn read_simple_select(&mut self) -> Box<SimpleSelect> {
-        let mut s = start_simple_select();
+        let mut s = self.open_simple_select();
         while let Some(read) = self.select_step(&mut s) {
             match read {
                 Read::Expr => {
@@ -378,6 +445,35 @@ impl<'a> Parser<'a> {
         s
     }
 
+    #[inline(never)]
+    fn open_simple_select(&mut self) -> Box<SimpleSelect> {
+        let mut s = start_simple_select();
+        if let Some(with) = self.peek().filter(|t| is_with(t)) {
+            s.error = self.start_with_query(&mut s, with).err();
+        }
+        s
+    }
+
+    /// RETURNING takes the same nonempty target_list as SELECT DISTINCT.
+    #[inline(never)]
+    pub(super) fn read_returning_targets(&mut self) -> Result<Vec<Node>> {
+        let mut s = start_simple_select();
+        s.target_needed = true;
+        while !s.done {
+            if self.target_start(&mut s)? {
+                let value = self.parse_expr()?;
+                self.finish_target(&mut s, value)?;
+            }
+        }
+        self.height = s.tallest.unwrap_or(0);
+        Ok(std::mem::take(&mut s.list))
+    }
+
+    fn ends_insert_source(&self, token: &Token) -> bool {
+        self.insert_source == Some(self.depth)
+            && (is_keyword(token, PgToken::On) || is_keyword(token, PgToken::Returning))
+    }
+
     /// Read on to the next part the caller reads ([`Read`]: an expression
     /// for [`SimpleSelect::part`], or a FROM item's subquery); `None` once
     /// the `simple_select` ended or an error waits.
@@ -385,7 +481,14 @@ impl<'a> Parser<'a> {
     fn select_step(&mut self, s: &mut SimpleSelect) -> Option<Read> {
         while !s.finished && s.error.is_none() {
             match self.select_next(s) {
-                Ok(Some(read)) => return Some(read),
+                Ok(Some(read)) => {
+                    if read == Read::Expr && self.insert_source == Some(self.depth) {
+                        // The expression reader uses the active query depth
+                        // to recognize a label before the query's boundary.
+                        s.insert_source_outer = self.subquery.replace(self.depth);
+                    }
+                    return Some(read);
+                }
                 Ok(None) => {}
                 Err(e) => s.error = Some(e),
             }
@@ -493,6 +596,9 @@ impl<'a> Parser<'a> {
     /// [`Parser::height`]) where [`SimpleSelect::part`] says, or its error.
     #[inline(never)]
     fn push_select_expr(&mut self, s: &mut SimpleSelect, val: Result<Box<Node>>) {
+        if self.insert_source == Some(self.depth) {
+            self.subquery = s.insert_source_outer;
+        }
         let result = match val {
             Ok(val) => self.place_select_expr(s, val),
             Err(e) => Err(e),
@@ -848,7 +954,10 @@ impl<'a> Parser<'a> {
     /// Whether `token` ends the `simple_select` (its target list, its
     /// last clause, or its VALUES list or TABLE relation): in a top-level statement the end of input or `;`, in
     /// a subquery its `)` (M2e-8).
-    fn ends_target_list(&self, token: Option<&Token>) -> bool {
+    pub(super) fn ends_target_list(&self, token: Option<&Token>) -> bool {
+        if token.is_some_and(|t| self.ends_insert_source(t)) {
+            return true;
+        }
         match self.subquery {
             None => token.is_none_or(|t| t.kind == TokenKind::Semicolon),
             Some(_) => token.is_some_and(|t| self.closes_subquery(t)),
@@ -866,12 +975,13 @@ impl<'a> Parser<'a> {
     /// `json_array(select a group by b returning text)`). `false` outside a
     /// subquery.
     pub(super) fn closes_subquery(&self, token: &Token) -> bool {
-        self.subquery.is_some()
-            && (token.kind == TokenKind::RParen
-                || (self.json_query.is_some()
-                    && self.json_query == self.subquery
-                    && (is_keyword(token, PgToken::FormatLa)
-                        || is_keyword(token, PgToken::Returning))))
+        self.ends_insert_source(token)
+            || (self.subquery.is_some()
+                && (token.kind == TokenKind::RParen
+                    || (self.json_query.is_some()
+                        && self.json_query == self.subquery
+                        && (is_keyword(token, PgToken::FormatLa)
+                            || is_keyword(token, PgToken::Returning)))))
     }
 
     /// The error for a keyword at the start of a target that no target
@@ -943,6 +1053,7 @@ impl<'a> Parser<'a> {
         let bad = match next {
             None => needs_more,
             Some(t) if t.kind == TokenKind::Semicolon => needs_more,
+            Some(t) if id == PgToken::Distinct && is_keyword(t, PgToken::On) => false,
             Some(t) if self.closes_subquery(t) => needs_more,
             Some(t) if t.kind == TokenKind::Dot => needs_more || id == PgToken::All,
             Some(t) => {
@@ -1193,7 +1304,7 @@ impl<'a> Parser<'a> {
     fn clause_keyword_error(&self, token: &Token, stage: Stage) -> Error {
         let out_of_order = match token.kind {
             TokenKind::Keyword { token: id, .. } => match id {
-                PgToken::Into => true,
+                PgToken::Into | PgToken::On | PgToken::Returning => true,
                 PgToken::From => stage >= Stage::From,
                 PgToken::Where => stage >= Stage::Where,
                 PgToken::GroupP => stage >= Stage::Group,
@@ -1598,6 +1709,9 @@ fn start_simple_select() -> Box<SimpleSelect> {
         target_needed: false,
         after_expr: false,
         distinct: None,
+        with_clause: None,
+        parenthesized: None,
+        insert_source_outer: None,
         list: Vec::new(),
         location: 0,
         into: None,
@@ -1675,9 +1789,11 @@ fn grouping_set(kind: GroupingSetKind, content: Vec<Node>, location: i32) -> Nod
     }
 }
 
-/// Whether `token` is a clause keyword ([`SELECT_CLAUSES`]).
+/// Clause tokens at the end of a FROM list. Its caller checks whether
+/// ON or RETURNING belongs to the enclosing statement.
 pub(super) fn is_select_clause(token: &Token) -> bool {
-    matches!(token.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
+    matches!(token.kind, TokenKind::Keyword { token: id, .. }
+        if SELECT_CLAUSES.contains(&id) || matches!(id, PgToken::On | PgToken::Returning))
 }
 
 /// Whether `token` starts a clause that [`Parser::next_clause`] reads:
@@ -2356,7 +2472,7 @@ mod tests {
         assert_eq!(limit("SELECT DISTINCT ON ((a)) a", 2), None);
         assert_eq!(limit("SELECT (SELECT a WHERE b + 1)", 2), Some(7));
         assert_eq!(limit("SELECT (SELECT a WHERE b + 1)", 3), None);
-        assert_eq!(limit("SELECT (SELECT GROUP BY ROLLUP (a))", 2), Some(7));
+        assert_eq!(limit("SELECT (SELECT GROUP BY ROLLUP (a))", 2), Some(31));
         assert_eq!(limit("SELECT (SELECT GROUP BY ROLLUP (a))", 3), None);
         // Siblings do not add up.
         let wide = "SELECT a GROUP BY ROLLUP (a), CUBE (b), GROUPING SETS (c)";
@@ -2374,7 +2490,7 @@ mod tests {
         assert_eq!(limit("VALUES ((1))", 2), None);
         assert_eq!(limit("VALUES (1), ((1)), (2)", 1), Some(13));
         assert_eq!(limit("VALUES (1), ((1)), (2)", 2), None);
-        assert_eq!(limit("SELECT (VALUES (1))", 2), Some(7));
+        assert_eq!(limit("SELECT (VALUES (1))", 2), Some(15));
         assert_eq!(limit("SELECT (VALUES (1))", 3), None);
         assert_eq!(limit("SELECT (VALUES (1 + 1))", 3), Some(7));
         assert_eq!(limit("SELECT (VALUES (1 + 1))", 4), None);

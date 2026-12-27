@@ -12,10 +12,9 @@
 //! [`Parser::subquery`] set, so its `)` ends it), its FROM list read by
 //! parser/from.rs (M3a-2), or (M3a-5) a `values_clause` or `TABLE
 //! relation_expr`, which the same reader takes at its first keyword.
-//! Everything else a subquery may hold is M3 and Unsupported, never Ok:
-//! `WITH` at its start, and a join, a function table, `WINDOW`, a set
-//! operation, `ORDER BY`, `LIMIT`, ... (parser/select.rs's after-clause
-//! rules, parser/from.rs's after-item rules).
+//! The query may start with a WITH clause (parser/cte.rs). The SELECT
+//! reader handles its FROM list and reports unbuilt clauses such as WINDOW,
+//! set operations, ORDER BY and LIMIT.
 //!
 //! **Routes.** parser/expr.rs sends `(` before `SELECT`, `TABLE`, `WITH`
 //! or `VALUES (`, `EXISTS (`, `ARRAY (` and `UNIQUE` here
@@ -43,7 +42,8 @@
 //! it first, and the action's error whatever follows it).
 //!
 //! **Depth and height.** Each `(` of a `select_with_parens` opens a
-//! nesting level ([`Parser::enter`]), closed at its `)`. A SubLink is one
+//! nesting level ([`Parser::enter`]), closed at its `)`. A scalar subquery
+//! charges an extra level for its expression and statement frames. A SubLink is one
 //! node higher than its `SelectStmt` (and its `testexpr`), a `SelectStmt`
 //! one higher than its tallest `ResTarget` (a leaf with no target), and a
 //! `ResTarget` one higher than its value: so `(SELECT 1)` is three high,
@@ -120,8 +120,9 @@ struct Sub {
     kind: Kind,
     /// The byte offset of its first token: the SubLink's location.
     at: usize,
-    /// How many `(` it opened (each a nesting level).
+    /// How many `(` it opened, apart from the extra scalar depth charge.
     open: usize,
+    scalar_level: bool,
     /// [`Parser::subquery`] outside it, restored after its target list.
     outer: Option<usize>,
     /// Its `SelectStmt`, once read, and that one's height.
@@ -247,6 +248,7 @@ impl Parser<'_> {
             kind: Kind::Operand,
             at: self.sql.len(),
             open: 0,
+            scalar_level: false,
             outer: self.subquery,
             select: None,
             error: None,
@@ -266,9 +268,7 @@ impl Parser<'_> {
     /// `VALUES (`, `TABLE` or `WITH` (`EXISTS (1)`, `EXISTS ((1))`,
     /// `ARRAY()`, `exists(1)`: `EXISTS` is a col_name keyword, no
     /// `func_name`; `EXISTS (values)` at the `)`; `UNIQUE 'x'`, `UNIQUE
-    /// NULLS (` and `UNIQUE NULLS DISTINCT` at the end). `WITH` (and
-    /// `WITH_LA`) is M3b-1, Unsupported; M3a-5 built `VALUES` and
-    /// `TABLE`.
+    /// NULLS (` and `UNIQUE NULLS DISTINCT` at the end).
     fn read_open(&mut self, sub: &mut Sub, kind: Option<Kind>) -> Result<()> {
         let Some(first) = self.peek() else {
             return Err(internal(self.sql.len(), "no subquery at the cursor"));
@@ -295,6 +295,11 @@ impl Parser<'_> {
         if !token.is_some_and(|t| t.kind == TokenKind::LParen) {
             return Err(self.syntax(token));
         }
+        if let Some(open) = token.filter(|_| sub.kind == Kind::Expr) {
+            // D-c: a scalar query retains its statement and expression readers.
+            self.enter(open)?;
+            sub.scalar_level = true;
+        }
         while let Some(open) = token.filter(|t| t.kind == TokenKind::LParen) {
             self.enter(open)?;
             self.bump();
@@ -303,9 +308,6 @@ impl Parser<'_> {
         }
         let next = self.tokens.get(self.pos + 1);
         match token {
-            Some(t) if is_keyword(t, PgToken::With) || is_keyword(t, PgToken::WithLa) => {
-                return Err(self.unsupported(t, "subquery"));
-            }
             Some(_) if starts_select(token, next) => {}
             Some(t) if is_keyword(t, PgToken::Values) => return Err(self.syntax(next)),
             other => return Err(self.syntax(other)),
@@ -369,6 +371,9 @@ impl Parser<'_> {
                     return;
                 }
             }
+        }
+        if sub.scalar_level {
+            self.leave();
         }
     }
 
@@ -989,7 +994,6 @@ mod tests {
             ("SELECT (SELECT ALL 1 LIMIT 1)", 21),
             ("SELECT (VALUES (1) UNION VALUES (2))", 19),
             ("SELECT (TABLE t ORDER BY 1)", 16),
-            ("SELECT (WITH a AS (SELECT 1) SELECT 1)", 8),
             ("SELECT EXISTS (TABLE t LIMIT 1)", 23),
             ("SELECT EXISTS ((SELECT 1) UNION (SELECT 2))", 26),
             ("SELECT EXISTS ((SELECT 1) ORDER BY 1)", 26),
@@ -1024,7 +1028,8 @@ mod tests {
         assert_eq!(limit("SELECT (SELECT 1)", 0), Some(7));
         assert_eq!(limit("SELECT (SELECT 1)", 2), Some(7));
         assert_eq!(limit("SELECT (SELECT 1)", 3), None);
-        assert_eq!(limit("SELECT (SELECT)", 1), None);
+        assert_eq!(limit("SELECT (SELECT)", 1), Some(7));
+        assert_eq!(limit("SELECT (SELECT)", 2), None);
         assert_eq!(limit("SELECT (SELECT *)", 3), None);
         assert_eq!(limit("SELECT ((SELECT 1))", 1), Some(8));
         assert_eq!(limit("SELECT ((SELECT 1))", 3), None);

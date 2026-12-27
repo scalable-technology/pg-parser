@@ -27,7 +27,7 @@ pub const ROWS: &[Statement] = &[
     stmt(
         "cte-recursive-materialized",
         Cte,
-        "WITH RECURSIVE {} ({}) AS MATERIALIZED (SELECT 1 UNION ALL SELECT {} FROM x), d AS NOT MATERIALIZED (SELECT 1) SELECT * FROM x",
+        "WITH RECURSIVE {} ({}) AS MATERIALIZED (SELECT {}), d AS NOT MATERIALIZED (SELECT 1) SELECT * FROM x",
         &[Name, Name, Expr],
         NOT_SET_RIGHT,
     ),
@@ -110,3 +110,11 @@ pub const ROWS: &[Statement] = &[
         1,
     )),
 ];
+
+#[test]
+fn m3b_cte_trees_match_at_original_byte_locations() {
+    let sql = include_str!("../../../../corpus/sql/m3b/cte.sql");
+    let oracle = pg_query::parse(sql).expect("PG17 CTE fixture");
+    let pure = pg_parser::parse(sql).expect("CTE fixture");
+    pg_parser_oracle::compare_trees(&pure.protobuf, &oracle.protobuf).expect("exact CTE trees");
+}

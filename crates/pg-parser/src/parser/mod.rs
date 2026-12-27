@@ -154,16 +154,18 @@ pub struct ParserOptions {
     ///   it (M2e-6);
     /// - each `[` of an `ARRAY[...]` (an inner `[` too) and the `(` of a
     ///   row, `ROW(...)` or `(a, b)` (M2e-7);
-    /// - the `(` of a subquery (M2e-8);
+    /// - the `(` of a subquery (M2e-8) or CTE body (M3b);
     /// - the `(` of `DISTINCT ON`, `ROLLUP`, `CUBE` and `GROUPING SETS`
     ///   (M3a-1);
     /// - the `(` of an XML function (M2e-9) and of a SQL/JSON function,
     ///   and of a `RETURNING` type's modifiers (M2e-10, M2e-11).
     ///
-    /// Three forms open two levels, because one level of them costs more
+    /// Some forms open extra levels, because one level of them costs more
     /// stack than `max_depth` levels allow on 256 KiB (decision D-c): `IN`
     /// and `ANY`/`SOME`/`ALL` over a subquery (`a IN (SELECT ...)`, its `(`
-    /// opens one more level), and `json_array(SELECT ...)` (its `(`). And
+    /// opens one more level), `json_array(SELECT ...)`, and scalar
+    /// subqueries. CTE bodies and nested DML statements charge extra levels
+    /// for their statement frames. And
     /// `((SELECT ...))` is two levels because it is two `(`. An expression
     /// not inside parentheses is at level 0, so `SELECT` with exactly
     /// `max_depth` nested parentheses parses, and one more is
@@ -249,6 +251,8 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         subquery: None,
         c_expr_at: None,
         json_query: None,
+        insert_source: None,
+        assignment_copies: 0,
         last_operand: (usize::MAX, usize::MAX),
         last_cast: usize::MAX,
         windowless: None,
@@ -389,6 +393,10 @@ struct Parser<'a> {
     /// `json_returning_clause_opt`, so `FORMAT_LA` and `RETURNING` end its
     /// target list as its `)` does ([`Parser::closes_subquery`]).
     json_query: Option<usize>,
+    /// Depth of the INSERT source whose SELECT may end at ON or RETURNING.
+    insert_source: Option<usize>,
+    /// Estimated bytes added by copying multi-column assignment sources.
+    assignment_copies: usize,
     /// The token indexes where the operand that parser/operators.rs's loop
     /// pushed last starts and ends: with [`Parser::last_cast`], how
     /// parser/json.rs tells in O(1) whether the `a_expr` just parsed is one
@@ -416,6 +424,43 @@ impl<'a> Parser<'a> {
         self.pos += 1;
     }
 
+    fn eat_keyword(&mut self, id: PgToken) -> bool {
+        let present = self.peek().is_some_and(|t| is_keyword(t, id));
+        if present {
+            self.bump();
+        }
+        present
+    }
+
+    fn require_keyword(&mut self, id: PgToken) -> Result<&'a Token> {
+        let token = self.peek();
+        token
+            .filter(|_| self.eat_keyword(id))
+            .ok_or_else(|| self.syntax(token))
+    }
+
+    fn eat_kind(&mut self, kind: TokenKind) -> bool {
+        let present = self.peek().is_some_and(|t| t.kind == kind);
+        if present {
+            self.bump();
+        }
+        present
+    }
+
+    fn require_kind(&mut self, kind: TokenKind) -> Result<&'a Token> {
+        let token = self.peek();
+        token
+            .filter(|_| self.eat_kind(kind))
+            .ok_or_else(|| self.syntax(token))
+    }
+
+    fn checked_height(&self, at: &Token, height: usize) -> Result<usize> {
+        if height > self.max_depth {
+            return Err(self.recursion_limit(at));
+        }
+        Ok(height)
+    }
+
     /// Open one nesting level at `token`, or fail with
     /// [`Error::RecursionLimit`] if `max_depth` levels are open already.
     /// Every recursive call is made between `enter` and [`Parser::leave`].
@@ -425,6 +470,16 @@ impl<'a> Parser<'a> {
             return Err(self.recursion_limit(token));
         }
         self.depth += 1;
+        Ok(())
+    }
+
+    /// Charge extra levels where a recursive statement retains more than
+    /// one bracket's worth of reader frames.
+    fn enter_levels(&mut self, token: &Token, levels: usize) -> Result<()> {
+        if levels > self.max_depth.saturating_sub(self.depth) {
+            return Err(self.recursion_limit(token));
+        }
+        self.depth += levels;
         Ok(())
     }
 
@@ -484,7 +539,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self, token: &'a Token) -> Result<Node> {
         match stmt_start(token) {
             Some(Start::Select) => self.parse_select_stmt(token),
-            Some(Start::Dml) => self.parse_dml_stmt(token),
+            Some(Start::Dml) => self.parse_dml_stmt(token).map(|stmt| *stmt),
             Some(Start::Merge) => self.parse_merge_stmt(token),
             None => Err(self.unsupported(token, "statement")),
         }
@@ -1020,8 +1075,6 @@ mod tests {
             ("SELECT (1, 2) FROM t WINDOW w AS ()", 21),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
-            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
-            ("SELECT (1 + 2) FROM t WINDOW w AS ()", 22),
             // A call (M2e-2) and then a FROM clause (it was an XML call in
             // the arguments until M2e-9), and OVER after a call (M3).
             // (`a(b) + 1` is below: two nodes high.)
@@ -1056,6 +1109,8 @@ mod tests {
         // FROM. Until M2e-9 an XML call in them was Unsupported at its `(`
         // first, and M2e-8 built IN over a subquery (two nesting levels).
         for (sql, offset) in [
+            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
+            ("SELECT (1 + 2) FROM t WINDOW w AS ()", 22),
             ("SELECT 1 in (2), 3 FROM t WINDOW w AS ()", 26),
             ("SELECT a::int in (1) FROM t WINDOW w AS ()", 28),
             ("SELECT (a).b in (1) FROM t WINDOW w AS ()", 27),
@@ -1272,15 +1327,6 @@ mod tests {
             // parser/func.rs's.
             ("SELECT a WINDOW w AS ()", after("WINDOW", 9)),
             ("SELECT f(a) OVER w", unsupported("call clause", "OVER", 12)),
-            // cte.rs (M3b-1): WITH, and WITH_LA before TIME or ORDINALITY.
-            ("WITH a AS (SELECT 1) SELECT 1", statement("WITH")),
-            ("WITH time AS (SELECT 1) SELECT 1", statement("WITH")),
-            ("with", statement("with")),
-            // dml.rs (M3b-2, M3b-4).
-            ("INSERT INTO t VALUES (1)", statement("INSERT")),
-            ("insert", statement("insert")),
-            ("UPDATE t SET a = 1", statement("UPDATE")),
-            ("DELETE FROM t", statement("DELETE")),
             // merge.rs (M3d-1).
             (
                 "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",

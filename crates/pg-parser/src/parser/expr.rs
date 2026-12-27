@@ -212,8 +212,7 @@ enum CExpr {
 ///   (`ROW`, `EXISTS`, `GROUPING`, `COALESCE`, `EXTRACT`, `XMLELEMENT`,
 ///   `JSON_OBJECT`, ...) only before `(`: without it each is a column
 ///   reference (`SELECT row`, `SELECT coalesce`);
-/// - `(` before `SELECT`, `TABLE`, `WITH` (not `WITH_LA`, which only
-///   `WITH TIME ZONE` and `WITH ORDINALITY` make), or `VALUES (`: a
+/// - `(` before `SELECT`, `TABLE`, `WITH` (including `WITH_LA`), or `VALUES (`: a
 ///   `select_with_parens`. `VALUES` with no `(` after it is a column
 ///   reference (the oracle: `SELECT (values.a)`).
 ///
@@ -226,13 +225,7 @@ fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
     let next = rest.next();
     let paren = next.is_some_and(|t| t.kind == TokenKind::LParen);
     if token.kind == TokenKind::LParen {
-        let TokenKind::Keyword { token: id, .. } = next?.kind else {
-            return None;
-        };
-        let after = rest.next();
-        let subquery = matches!(id, PgToken::Select | PgToken::Table | PgToken::With)
-            || (id == PgToken::Values && after.is_some_and(|t| t.kind == TokenKind::LParen));
-        return subquery.then_some(CExpr::Sublink);
+        return super::sublink::starts_select(next, rest.next()).then_some(CExpr::Sublink);
     }
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
@@ -304,6 +297,32 @@ pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
 }
 
 impl Parser<'_> {
+    /// A func_expr_windowless start in an index element. Its grammar
+    /// includes function-like c_expr forms, but not rows, arrays, CASE,
+    /// GROUPING or subqueries.
+    pub(super) fn at_index_function(&self) -> bool {
+        let Some(first) = self.peek() else {
+            return false;
+        };
+        match c_expr_start(self.tokens.get(self.pos..).unwrap_or(&[])) {
+            Some(CExpr::SqlFunc | CExpr::Xml | CExpr::Json) => return true,
+            Some(CExpr::Special) => {
+                return !is_keyword(first, PgToken::Case) && !is_keyword(first, PgToken::Grouping);
+            }
+            Some(CExpr::ArrayRow | CExpr::Sublink) => return false,
+            _ => {}
+        }
+        if is_keyword(first, PgToken::Cast) {
+            return self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen);
+        }
+        self.func_name_end()
+            .and_then(|end| self.tokens.get(end))
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
     /// An operand of [`Parser::parse_expr`] (parser/operators.rs): what
     /// binds tighter than every operator built so far.
     ///
@@ -698,10 +717,6 @@ mod tests {
             (
                 "SELECT (table t union select 1)",
                 unsupported("token after a target", "union", 16),
-            ),
-            (
-                "SELECT (with a as (select 1) select 1)",
-                unsupported("subquery", "with", 8),
             ),
             (
                 "SELECT (values (1) union select 1)",

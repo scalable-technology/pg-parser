@@ -5986,8 +5986,6 @@ mod tests {
             ("SELECT a IN (VALUES (1) LIMIT 1)", 24),
             ("SELECT a IN (values (1), (2) UNION SELECT 1)", 29),
             ("SELECT a IN ((values (1)) UNION SELECT 1)", 26),
-            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 13),
             ("SELECT a IN (TABLE t FOR UPDATE)", 21),
             ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
             ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),

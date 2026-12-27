@@ -89,3 +89,51 @@ pub const ROWS: &[Statement] = &[
     // which the oracle rejects (the fail-open demo of M3a-0b).
     stmt("delete-plain", Dml, "DELETE FROM t", &[], CTE_ONLY),
 ];
+
+#[test]
+fn m3b_dml_trees_match_at_original_byte_locations() {
+    let sql = include_str!("../../../../corpus/sql/m3b/dml.sql");
+    let oracle = pg_query::parse(sql).expect("PG17 DML fixture");
+    let pure = pg_parser::parse(sql).expect("DML fixture");
+    pg_parser_oracle::compare_trees(&pure.protobuf, &oracle.protobuf).expect("exact DML trees");
+}
+
+#[test]
+fn unbuilt_clauses_inside_m3b_remain_unsupported() {
+    for sql in [
+        "WITH a AS (SELECT 1 UNION SELECT 2) TABLE a",
+        "WITH a AS (SELECT 1 ORDER BY 1) TABLE a",
+        "INSERT INTO t SELECT 1 LIMIT 1 RETURNING *",
+        "INSERT INTO t (SELECT 1) ORDER BY 1",
+        "INSERT INTO t SELECT 1 WINDOW w AS ()",
+        "WITH a AS (MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE) TABLE a",
+        "WITH a AS (SELECT 1) MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",
+        "CREATE TABLE t (x int)",
+    ] {
+        pg_query::parse(sql).expect("PG17 fixture");
+        assert!(
+            matches!(
+                pg_parser::parse(sql),
+                Err(pg_parser::Error::Unsupported { .. })
+            ),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn m3b_negative_fixtures_are_rejected_by_both_parsers() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/negative/m3b");
+    for entry in std::fs::read_dir(root).expect("M3b negative fixtures") {
+        let path = entry.expect("fixture entry").path();
+        let sql = std::fs::read_to_string(&path).expect("fixture SQL");
+        assert!(
+            matches!(pg_query::parse(&sql), Err(pg_query::Error::Parse(_))),
+            "{path:?}"
+        );
+        assert!(
+            matches!(pg_parser::parse(&sql), Err(pg_parser::Error::Syntax { .. })),
+            "{path:?}"
+        );
+    }
+}

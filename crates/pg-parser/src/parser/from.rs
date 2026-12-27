@@ -2458,7 +2458,6 @@ mod tests {
             ("SELECT * FROM t.*", "*"),
             ("SELECT * FROM t[1]", "["),
             ("SELECT * FROM (VALUES (1) UNION SELECT 1) v", "UNION"),
-            ("SELECT * FROM (WITH q AS (SELECT 1) SELECT 1) v", "WITH"),
         ] {
             let offset = sql
                 .rfind(token)

@@ -427,6 +427,7 @@ const REASONS: &[Reason] = &[
     reason(Context, STATEMENT, &["("], Slice("M3c-1"), "a parenthesized statement: `(SELECT a FROM t WHERE b)`"),
     reason(Context, STATEMENT, &["WITH"], Slice("M3b-1"), "the CTE-body context: `WITH w AS (SELECT a FROM t WHERE b) SELECT 1`"),
     reason(Context, STATEMENT, &["INSERT"], Slice("M3b-2"), "the INSERT-source context: `INSERT INTO v SELECT a FROM t WHERE b`"),
+    reason(Context, STATEMENT, &["MERGE"], Slice("M3d-1"), "MERGE in a CTE: `SELECT (WITH m AS (MERGE ... RETURNING *) SELECT 1)`"),
     reason(Context, AFTER_TARGET, &["UNION", "ORDER", "OFFSET", "FOR"], FailClosed, "a context the row may not be in: `SELECT a FROM t ORDER BY b ... UNION SELECT 1`, `SELECT 1 UNION WITH ...`"),
     reason(Context, SUBQUERY, &["WITH"], FailClosed, "a WITH before DML in a subquery: `SELECT (WITH u AS (...) INSERT INTO v ...)`"),
     reason(Context, STATEMENT, STATEMENT_STARTS, FailClosed, "DML outside a CTE body: `DELETE FROM t ... RETURNING * UNION SELECT 1`, `(WITH u AS (...) INSERT ...)`"),

@@ -1,0 +1,1 @@
+WITH x(a,) AS (SELECT 1) TABLE x
