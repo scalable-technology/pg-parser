@@ -18,7 +18,7 @@ statements in PL/pgSQL mode.
 | Tag | `REL_17_4` (lightweight tag) |
 | Commit | `f8554dee417ffc4540c94cf357f7bf7d4b6e5d80` |
 | Tarball | `https://github.com/postgres/postgres/archive/refs/tags/REL_17_4.tar.gz` |
-| Files | 223 `src/test/regress/sql/*.sql` (106,369 lines) |
+| Files | 223 `src/test/regress/sql/*.sql`: 106,784 lines (106,369 in the 222 UTF-8 files, 415 in `collate.windows.win1252.sql`) |
 | Manifest | `ba8c449ca94df9dbd6f55a576e8b31caea1ab8f0ec13c8be0157898c87275944` |
 
 GitHub builds tarballs on demand, so the script does not pin the tarball's
@@ -126,8 +126,10 @@ Units from the parser split plus the scanner split of unsplittable files.
   (D1). No deparse output was rejected by the oracle or reparsed to a
   different tree.
 - Of the 337 units the oracle rejects (stripped), pg-parser rejects all of
-  them: 122 with a syntax error, 215 with Unsupported. Accept/reject parity
-  holds on every regress unit.
+  them: 122 with a syntax error, 215 with Unsupported. So across all 44,546
+  statements there are zero fail-opens and zero mismatches. Of the 44,209
+  the oracle accepts, the 42,415 that pg-parser supports match exactly, and
+  the other 1,794 fail closed with `Error::Unsupported`.
 
 ## Every mismatch and fail-open
 

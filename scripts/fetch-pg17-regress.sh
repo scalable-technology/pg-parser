@@ -7,11 +7,15 @@
 #       Download the REL_17_4 tarball, check it, and extract
 #       src/test/regress/sql/*.sql into <dest-dir>
 #       (default .cache/pg17-regress/REL_17_4/src/test/regress/sql).
+#       The SQL is verified before <dest-dir> is replaced (guard_dest
+#       below says which folders may be replaced).
 #   scripts/fetch-pg17-regress.sh strip <src-dir> <dest-dir>
 #       Write a psql-stripped copy of every .sql file under <src-dir>,
-#       same relative paths (the filter is strip_psql below).
+#       same relative paths (the filter is strip_psql below), then swap
+#       it in for <dest-dir>. The two folders must not overlap.
 #   scripts/fetch-pg17-regress.sh sweep [<raw-dir>]
-#       fetch, strip, build the oracle in release mode, and run
+#       fetch (or verify an existing <raw-dir>), strip, build the oracle
+#       in release mode, and run
 #       `pg-parser-oracle check` in every mode on the raw and stripped files.
 #       Logs go to .cache/pg17-regress/logs/<pass>-<mode>.log.
 #   scripts/fetch-pg17-regress.sh inventory <dir> [--private]
@@ -45,10 +49,90 @@ die() { echo "fetch-pg17-regress: $*" >&2; exit 1; }
 
 [ -f Cargo.toml ] && [ -d crates/pg-parser-oracle ] || die "run from the repository root"
 
+# Temp dirs made by fetch and strip, removed on any exit.
+TMPS=()
+cleanup() { [ ${#TMPS[@]} -eq 0 ] || rm -rf "${TMPS[@]}"; }
+trap cleanup EXIT
+
 manifest() { (export LC_ALL=C; cd "$1" && shasum -a 256 -- *.sql) | shasum -a 256 | cut -d' ' -f1; }
+
+# check_sql <dir>: succeed only if <dir> holds exactly the REL_17_4 regress
+# SQL (nothing but the right number of .sql files, with the right manifest).
+# Otherwise say why on stderr and fail.
+check_sql() {
+    local entries count sum
+    entries=$(find "$1" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+    count=$(find "$1" -mindepth 1 -maxdepth 1 -type f -name '*.sql' | wc -l | tr -d ' ')
+    if [ "$entries" != "$SQL_FILES" ] || [ "$count" != "$SQL_FILES" ]; then
+        echo "$1: $count .sql files in $entries entries, want $SQL_FILES of $SQL_FILES" >&2
+        return 1
+    fi
+    sum=$(manifest "$1") || true
+    if [ "$sum" != "$SQL_MANIFEST" ]; then
+        echo "$1: manifest $sum, want $SQL_MANIFEST" >&2
+        return 1
+    fi
+}
+
+# abspath <path>: the absolute path with symlinks resolved. Only its
+# existing part is resolved, so a `.` or `..` after that part is refused.
+abspath() {
+    local p=$1 tail=
+    case $p in /*) ;; *) p="$PWD/$p" ;; esac
+    while [ ! -d "$p" ]; do
+        case $(basename "$p") in .|..) die "$1: no . or .. after the existing part of the path" ;; esac
+        tail="/$(basename "$p")$tail"
+        p=$(dirname "$p")
+    done
+    p=$(cd "$p" && pwd -P)
+    case $p in /) echo "${tail:-/}" ;; *) echo "$p$tail" ;; esac
+}
+
+# within <a> <b>: true if <a> is <b> or lies under it (both absolute).
+within() { [ "$1" = "$2" ] || case $1 in "${2%/}"/*) true ;; *) false ;; esac; }
+
+# guard_dest <abs-dest> <kind>: die unless <abs-dest> is safe to replace.
+# Never /, $HOME, the repository, a folder that holds the repository or
+# the cache, or a non-directory. Under .cache/ anything else is fine.
+# Outside it, the folder must be missing or empty, or hold only what
+# this script wrote there: the verified regress SQL (kind fetch), or
+# only .sql files and folders (kind strip).
+guard_dest() {
+    local dst=$1 kind=$2 root home cache
+    root=$(pwd -P)
+    home=$(cd "$HOME" && pwd -P)
+    cache=$(abspath "$CACHE")
+    [ -n "$dst" ] || die "empty destination"
+    [ "$dst" != / ] && [ "$dst" != "$home" ] || die "$dst: refusing to replace / or \$HOME"
+    ! within "$root" "$dst" || die "$dst: refusing to replace the repository or a folder that holds it"
+    ! within "$cache" "$dst" || die "$dst: refusing to replace the cache or a folder that holds it"
+    [ ! -e "$dst" ] || [ -d "$dst" ] || die "$dst: exists and is not a directory"
+    within "$dst" "$root/.cache" && return 0
+    [ -e "$dst" ] || return 0
+    [ -n "$(find "$dst" -mindepth 1 -maxdepth 1 -print -quit)" ] || return 0
+    case $kind in
+        fetch) check_sql "$dst" 2>/dev/null && return 0 ;;
+        strip) [ -z "$(find "$dst" -mindepth 1 ! -type d ! \( -type f -name '*.sql' \) -print -quit)" ] && return 0 ;;
+    esac
+    die "$dst: outside .cache and holds files this script did not write; pick an empty or new folder"
+}
+
+# replace_dir <new> <abs-dest> <tmp>: put the finished folder <new> at
+# <abs-dest>. The old folder moves into <tmp> (removed on exit), so <dest>
+# is never left half-written.
+replace_dir() {
+    local new=$1 dst=$2 tmp=$3
+    mkdir -p "$(dirname "$dst")"
+    if [ -e "$dst" ]; then mv "$dst" "$tmp/old"; fi
+    mv "$new" "$dst"
+}
 
 fetch() {
     local dest=${1:-$DEFAULT_DEST}
+    [ -n "$dest" ] || die "fetch: empty destination"
+    local dst
+    dst=$(abspath "$dest")
+    guard_dest "$dst" fetch
     local tarball="$CACHE/$TAG.tar.gz"
     mkdir -p "$CACHE"
     if [ ! -f "$tarball" ]; then
@@ -62,17 +146,13 @@ fetch() {
     [ "$embedded" = "$COMMIT" ] || die "$tarball embeds commit $embedded, want $COMMIT"
     local tmp
     tmp=$(mktemp -d "$CACHE/extract.XXXXXX")
+    TMPS+=("$tmp")
     tar -xzf "$tarball" -C "$tmp" "postgres-$TAG/src/test/regress/sql"
-    rm -rf "$dest"
-    mkdir -p "$(dirname "$dest")"
-    mv "$tmp/postgres-$TAG/src/test/regress/sql" "$dest"
-    rm -rf "$tmp"
-    local count sum
-    count=$(find "$dest" -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')
-    [ "$count" = "$SQL_FILES" ] || die "$dest: $count .sql files, want $SQL_FILES"
-    sum=$(manifest "$dest")
-    [ "$sum" = "$SQL_MANIFEST" ] || die "$dest: manifest $sum, want $SQL_MANIFEST"
-    echo "fetched $TAG ($COMMIT): $count files into $dest (manifest $sum)"
+    # Verify before the destination is touched.
+    check_sql "$tmp/postgres-$TAG/src/test/regress/sql" || die "$tarball: extracted SQL failed verification"
+    replace_dir "$tmp/postgres-$TAG/src/test/regress/sql" "$dst" "$tmp"
+    check_sql "$dst" || die "$dst: failed verification after the move"
+    echo "fetched $TAG ($COMMIT): $SQL_FILES files into $dest (manifest $SQL_MANIFEST)"
 }
 
 # strip_psql: the deterministic psql filter, one file on stdin to stdout.
@@ -143,29 +223,45 @@ strip_psql() {
 strip_dir() {
     local src=$1 dst=$2
     [ -d "$src" ] || die "$src: not a directory"
-    rm -rf "$dst"
-    mkdir -p "$dst"
+    src=$(cd "$src" && pwd -P)
+    dst=$(abspath "$dst")
+    if within "$dst" "$src" || within "$src" "$dst"; then
+        die "strip: $src and $dst are the same folder or one holds the other"
+    fi
+    guard_dest "$dst" strip
+    mkdir -p "$CACHE"
+    local tmp
+    tmp=$(mktemp -d "$CACHE/strip.XXXXXX")
+    TMPS+=("$tmp")
+    tmp=$(cd "$tmp" && pwd -P)
+    ! within "$tmp" "$src" || die "strip: $src holds the work folder $tmp"
     local f rel
+    mkdir "$tmp/new"
     while IFS= read -r f; do
         rel=${f#"$src"/}
-        mkdir -p "$dst/$(dirname "$rel")"
-        strip_psql < "$f" > "$dst/$rel"
+        mkdir -p "$tmp/new/$(dirname "$rel")"
+        strip_psql < "$f" > "$tmp/new/$rel"
     done < <(find "$src" -name '*.sql' | LC_ALL=C sort)
+    replace_dir "$tmp/new" "$dst" "$tmp"
     echo "stripped $(find "$dst" -name '*.sql' | wc -l | tr -d ' ') files into $dst"
 }
 
-oracle_bin() {
-    (unset CARGO_TARGET_DIR; cargo build --release -q -p pg-parser-oracle) >&2
-    echo target.noindex/release/pg-parser-oracle
-}
+ORACLE=target.noindex/release/pg-parser-oracle
 
 sweep() {
     local raw=${1:-$DEFAULT_DEST}
     local stripped="$CACHE/$TAG/stripped"
-    [ -d "$raw" ] || fetch "$raw"
+    # A cached folder is checked every time: a changed or partial copy fails here.
+    if [ -d "$raw" ]; then
+        check_sql "$raw" || die "$raw: not the $TAG regress SQL; delete it or run fetch"
+    else
+        fetch "$raw"
+    fi
     strip_dir "$raw" "$stripped"
-    local bin
-    bin=$(oracle_bin)
+    (unset CARGO_TARGET_DIR; cargo build --release -q -p pg-parser-oracle) >&2 ||
+        die "cargo build of pg-parser-oracle failed"
+    [ -x "$ORACLE" ] || die "$ORACLE: not built"
+    local bin=$ORACLE
     mkdir -p "$CACHE/logs"
     local pass dir mode log
     for pass in raw stripped; do
@@ -399,9 +495,15 @@ fn run() {
     let mut all = Vec::new();
     files(&dir, &mut all);
     let mut counts: BTreeMap<(String, String, String, String, String), usize> = BTreeMap::new();
+    let mut skipped = 0usize;
     for file in &all {
         let Ok(text) = fs::read_to_string(file) else {
-            eprintln!("skip (not UTF-8): {}", file.display());
+            // A path may name private work, so --private prints a count only.
+            if private {
+                skipped += 1;
+            } else {
+                eprintln!("skip (unreadable or not UTF-8): {}", file.display());
+            }
             continue;
         };
         // As check_parse_block: the parser's statements, else the whole
@@ -440,6 +542,9 @@ fn run() {
             }
         }
     }
+    if skipped > 0 {
+        eprintln!("skip (unreadable or not UTF-8): {skipped} file(s)");
+    }
     for ((mode, bucket, verdict, h, ctx), n) in counts {
         println!("{n}\t{mode}\t{bucket}\t{verdict}\t{h}\t{ctx}");
     }
@@ -465,6 +570,6 @@ case ${1:-fetch} in
     strip) strip_dir "${2:?strip <src-dir> <dest-dir>}" "${3:?strip <src-dir> <dest-dir>}" ;;
     sweep) sweep "${2:-}" ;;
     inventory) inventory "${2:-}" "${3:-}" ;;
-    -h|--help) sed -n '2,27p' "$0" ;;
+    -h|--help) sed -n '2,31p' "$0" ;;
     *) fetch "$1" ;;
 esac
