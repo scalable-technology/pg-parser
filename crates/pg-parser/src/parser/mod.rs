@@ -2,12 +2,15 @@
 //!
 //! [`parse`] returns [`ParseResult`], whose `protobuf` field is the
 //! `pg_query.proto` tree, as `pg_query::parse` returns it. The grammar is being rebuilt on these types one
-//! slice at a time. Today (the seed grammar: M2a-8, M2a-9, M2b-13) it parses:
+//! slice at a time. The supported statement grammar includes:
 //!
 //! - `SELECT [target [, target]*]`, where a target is `*` (a `ColumnRef`
 //!   with one `A_Star`, M2c-9) or an expression with an optional
 //!   `AS alias` (`ColLabel`: a name or any keyword) or bare `alias`
-//!   (`BareColLabel`: a name or a `BARE_LABEL` keyword);
+//!   (`BareColLabel`: a name or a `BARE_LABEL` keyword). SELECT also takes
+//!   set operations, ORDER BY, LIMIT, OFFSET, FETCH and row locks;
+//! - named windows and OVER specifications, including frames;
+//! - WITH, INSERT, UPDATE, DELETE and MERGE, including RETURNING;
 //! - an expression is one of:
 //!   - a constant (an `AConst`): a number (`ival` if it fits `i32`, else
 //!     `fval` with the source text), a string (`sval`: `'...'`, `E'...'`,
@@ -47,8 +50,8 @@
 //!     decorations (`parser/func.rs`, `parser/sort.rs`), `CASE`, the
 //!     COALESCE family and the SQL value functions (`parser/special.rs`),
 //!     the SQL-syntax functions (`parser/sqlfunc.rs`), `ARRAY[...]`, rows
-//!     and `OVERLAPS` (`parser/array_row.rs`), subqueries of a seed
-//!     `SELECT` (`parser/sublink.rs`), the XML functions (`parser/xml.rs`)
+//!     and `OVERLAPS` (`parser/array_row.rs`), SELECT subqueries
+//!     (`parser/sublink.rs`), the XML functions (`parser/xml.rs`)
 //!     and the SQL/JSON functions and `IS JSON` (`parser/json.rs`);
 //!   - any of these joined by every operator form of gram.y's `a_expr`
 //!     (M2d: the binary, prefix and postfix operators, `OPERATOR(...)`,
@@ -102,7 +105,7 @@ mod window;
 mod xml;
 mod xmltable;
 
-use self::select::{select_stmt, SimpleSelect, SELECT_CLAUSES};
+use self::select::SELECT_CLAUSES;
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize_with_comments, Token, TokenKind};
 use crate::lookahead;
@@ -224,9 +227,9 @@ impl Default for ParserOptions {
 /// assert_eq!(parse("SELECT 'x'::varchar(3)[]").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert_eq!(parse("SELECT text 'x', INTERVAL '1' DAY, a $1").map(|r| r.protobuf.stmts.len()), Ok(1));
 /// assert_eq!(parse("SELECT f(1), CASE WHEN a THEN 1 END").map(|r| r.protobuf.stmts.len()), Ok(1));
-/// assert!(matches!(parse("SELECT f(1) OVER ()"), Err(Error::Unsupported { offset: 12, .. })));
+/// assert!(parse("SELECT f(1) OVER ()").is_ok());
 /// assert_eq!(parse("SELECT a FROM s.t AS x, (SELECT 1) y").map(|r| r.protobuf.stmts.len()), Ok(1));
-/// assert!(matches!(parse("SELECT a FROM t WINDOW w AS ()"), Err(Error::Unsupported { offset: 16, .. })));
+/// assert!(parse("SELECT a FROM t WINDOW w AS ()").is_ok());
 /// assert!(matches!(parse("SELECT 'x"), Err(Error::Unterminated { .. })));
 /// let deep = format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300));
 /// assert!(matches!(parse(&deep), Err(Error::RecursionLimit { limit: 256, .. })));
@@ -399,8 +402,8 @@ struct Parser<'a> {
     assignment_copies: usize,
     /// The token indexes where the operand that parser/operators.rs's loop
     /// pushed last starts and ends: with [`Parser::last_cast`], how
-    /// parser/json.rs tells in O(1) whether the `a_expr` just parsed is one
-    /// `c_expr` (a `k VALUE v` key, M2e-10, [`Parser::key_is_c_expr`]).
+    /// the parser tells in O(1) whether an expression is one `c_expr`
+    /// (for instance a JSON key or an OFFSET before ROWS).
     last_operand: (usize, usize),
     /// The token index right after the `:: Typename` cast that ended last
     /// (parser/typename.rs, [`Parser::finish_cast`]; not a `CAST(...)`).
@@ -540,7 +543,7 @@ impl<'a> Parser<'a> {
         match stmt_start(token) {
             Some(Start::Select) => self.parse_select_stmt(token),
             Some(Start::Dml) => self.parse_dml_stmt(token).map(|stmt| *stmt),
-            Some(Start::Merge) => self.parse_merge_stmt(token),
+            Some(Start::Merge) => self.parse_merge_stmt(token).map(|stmt| *stmt),
             None => Err(self.unsupported(token, "statement")),
         }
     }
@@ -1063,32 +1066,9 @@ mod tests {
         for (sql, offset) in [
             ("SELEC 2", 0),
             ("1", 0),
-            ("( ;", 0),
             ("\"N\"'x'", 0),
-            ("(VALUES (1))", 0),
-            ("SELECT * FROM t WINDOW w AS ()", 16),
-            ("SELECT a.b(c) OVER ()", 14),
-            ("SELECT 'x'::text FROM t WINDOW w AS ()", 24),
-            ("SELECT a FROM t WINDOW w AS ()", 16),
-            // M2e-7 built `(1, 2)` (an XML call in it was Unsupported until
-            // M2e-9).
-            ("SELECT (1, 2) FROM t WINDOW w AS ()", 21),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
-            // A call (M2e-2) and then a FROM clause (it was an XML call in
-            // the arguments until M2e-9), and OVER after a call (M3).
-            // (`a(b) + 1` is below: two nodes high.)
-            ("SELECT a(b) FROM t WINDOW w AS ()", 19),
-            ("SELECT a(b, c) FROM t WINDOW w AS ()", 22),
-            ("SELECT a() OVER ()", 11),
-            ("SELECT a(b) OVER w", 12),
-            // Keywords that start another construct, or may continue the
-            // expression, are not built yet.
-            // (M2e-5 built `current_date`, which was here, and M2e-9
-            // `xmlconcat(a)`, now Unsupported at the FROM after it.)
-            ("SELECT xmlconcat(a) FROM t WINDOW w AS ()", 27),
-            ("SELECT 1 collate \"C\" + f(a) OVER ()", 28),
-            ("SELECT 1 abort from t WINDOW w AS ()", 22),
         ] {
             for (name, result) in [
                 ("parse", parse(sql)),
@@ -1102,33 +1082,6 @@ mod tests {
                     "{name}({sql:?}) must be Unsupported at byte {offset}: {result:?}"
                 );
             }
-        }
-        // Trees two nodes high (an A_Expr over an IN list, a cast or a
-        // call), Unsupported at the FROM after them, so at the default
-        // max_depth only: at max_depth 1 each is RecursionLimit before the
-        // FROM. Until M2e-9 an XML call in them was Unsupported at its `(`
-        // first, and M2e-8 built IN over a subquery (two nesting levels).
-        for (sql, offset) in [
-            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
-            ("SELECT (1 + 2) FROM t WINDOW w AS ()", 22),
-            ("SELECT 1 in (2), 3 FROM t WINDOW w AS ()", 26),
-            ("SELECT a::int in (1) FROM t WINDOW w AS ()", 28),
-            ("SELECT (a).b in (1) FROM t WINDOW w AS ()", 27),
-            ("SELECT -1 in (2) FROM t WINDOW w AS ()", 24),
-            ("SELECT a(b) + 1 FROM t WINDOW w AS ()", 23),
-            ("SELECT 1 not in (b) FROM t WINDOW w AS ()", 27),
-            ("SELECT 1 in (1) FROM t WINDOW w AS ()", 23),
-            ("SELECT 1 not in (b, c) FROM t WINDOW w AS ()", 30),
-            (
-                "SELECT 1; SELECT 'x'::int in (1) FROM t WINDOW w AS (); SELECT 1 1",
-                40,
-            ),
-        ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
         }
     }
 
@@ -1295,26 +1248,7 @@ mod tests {
             feature: format!("{context} starting with '{text}' (not in the seed grammar yet)"),
             offset,
         };
-        let statement = |text: &str| unsupported("statement", text, 0);
-        let after = |text: &str, offset: usize| unsupported("token after a target", text, offset);
         for (sql, error) in [
-            // select.rs: `(` (M3c-1); the clauses after a target list, a
-            // VALUES list or TABLE (M3a-5 built those two) that M3a-1 did
-            // not build (M3c-1, M3c-2).
-            ("VALUES (1) UNION SELECT 2", after("UNION", 11)),
-            ("TABLE t ORDER BY 1", after("ORDER", 8)),
-            ("(SELECT 1)", statement("(")),
-            ("(", statement("(")),
-            ("SELECT a ORDER BY a", after("ORDER", 9)),
-            ("SELECT a LIMIT 1", after("LIMIT", 9)),
-            ("SELECT 1 UNION SELECT 2", after("UNION", 9)),
-            // WINDOW (M3c-3) after a FROM list, and JSON_TABLE (M3c-5), in
-            // a statement and in a subquery (M3a-4 built the function
-            // table `SELECT (SELECT 1 FROM f())` that was here).
-            (
-                "SELECT a FROM t WINDOW w AS ()",
-                unsupported("token after a target", "WINDOW", 16),
-            ),
             (
                 "SELECT (SELECT 1 FROM json_table(j, '$' COLUMNS (a int)))",
                 unsupported("table function in FROM", "json_table", 22),
@@ -1322,15 +1256,6 @@ mod tests {
             (
                 "SELECT (SELECT 1 FROM xmltable('/' PASSING x COLUMNS a int))",
                 unsupported("table function in FROM", "xmltable", 22),
-            ),
-            // window.rs (M3c-3): the WINDOW clause; OVER after a call is
-            // parser/func.rs's.
-            ("SELECT a WINDOW w AS ()", after("WINDOW", 9)),
-            ("SELECT f(a) OVER w", unsupported("call clause", "OVER", 12)),
-            // merge.rs (M3d-1).
-            (
-                "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",
-                statement("MERGE"),
             ),
             // xmltable.rs (M3c-4) and json_table.rs (M3c-5), FROM items.
             (

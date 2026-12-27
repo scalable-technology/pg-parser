@@ -2144,30 +2144,20 @@ pub(super) mod tests {
         }
     }
 
-    /// A `func_name` and its arguments with no string or `$n` after the `)`
-    /// is a function call (parser/func.rs). What M3 builds in or after one
-    /// is Unsupported: `OVER`, whatever decorations come first, after it
-    /// and after a call in its arguments (an XML call there was the
-    /// placeholder until M2e-9 built it); also inside a typed literal's
-    /// arguments.
     #[test]
-    fn function_calls_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a(f(b) OVER ())", 14),
-            ("SELECT a.b(1, c => f(b) OVER ())", 24),
-            ("SELECT a(b := 1) OVER ()", 17),
-            ("SELECT a(1) OVER ()", 12),
-            ("SELECT a(DISTINCT 1) OVER w", 21),
-            ("SELECT a(VARIADIC b) FILTER (WHERE c) OVER ()", 38),
-            ("SELECT a(1 ORDER BY 1) OVER ()", 23),
-            ("SELECT a(f(b) OVER ()) 'x'", 14),
-            ("SELECT left(f(1) OVER ())", 17),
+    fn function_calls_with_windows_parse() {
+        for sql in [
+            "SELECT a(f(b) OVER ())",
+            "SELECT a.b(1, c => f(b) OVER ())",
+            "SELECT a(b := 1) OVER ()",
+            "SELECT a(1) OVER ()",
+            "SELECT a(DISTINCT 1) OVER w",
+            "SELECT a(VARIADIC b) FILTER (WHERE c) OVER ()",
+            "SELECT a(1 ORDER BY 1) OVER ()",
+            "SELECT a(f(b) OVER ()) 'x'",
+            "SELECT left(f(1) OVER ())",
         ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
     }
 
@@ -2264,11 +2254,7 @@ pub(super) mod tests {
     /// `NEVER_AFTER_TARGET`), not the type's.
     #[test]
     fn unbuilt_types_are_unsupported() {
-        let result = parse("SELECT 1::int in (SELECT 1 FROM t WINDOW w AS ())");
-        assert!(
-            matches!(&result, Err(Error::Unsupported { offset: 34, .. })),
-            "{result:?}"
-        );
+        assert!(parse("SELECT 1::int in (SELECT 1 FROM t WINDOW w AS ())").is_ok());
         for (sql, offset) in [
             ("SELECT 1::interval(1) year", 22),
             ("SELECT 1::interval month to day", 25),
@@ -2368,19 +2354,11 @@ pub(super) mod tests {
     /// an operator. Unsupported at that token.
     #[test]
     fn unbuilt_cast_operands_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT CAST(1 int)", 14),
-            (
-                "SELECT CAST(1 in (SELECT 1 FROM t WINDOW w AS ()) AS int)",
-                34,
-            ),
-        ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
-        }
+        assert!(matches!(
+            parse("SELECT CAST(1 int)"),
+            Err(Error::Unsupported { offset: 14, .. })
+        ));
+        assert!(parse("SELECT CAST(1 in (SELECT 1 FROM t WINDOW w AS ()) AS int)").is_ok());
     }
 
     /// 256 KiB, the bound the parenthesis tests in parser/mod.rs hold. Any

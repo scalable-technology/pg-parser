@@ -947,21 +947,15 @@ mod tests {
         }
     }
 
-    /// A statement the oracle accepts but the seed grammar does not cover is
-    /// rejected as Unsupported at the first token it cannot handle (here
-    /// the `OVER` of a window call, M3's; it was `LIKE` until M2d-6 built
-    /// it, then `IN` until M2d-8, then `COLLATE` until M2d-9, then `ARRAY`
-    /// until M2e-7, then the `(` of `xmlconcat(` until M2e-9), and
-    /// diff_parse reports that as a mismatch.
-    /// deparse is Unsupported until M6, so diff_deparse fails on every input.
+    /// A grammar gap is Unsupported, and diff_parse reports it as a mismatch.
     #[test]
-    fn oracle_parse_and_deparse_of_seed_select_are_unsupported() {
-        let sql = "SELECT 1 AS one, f('hi') OVER (), true, NULL, $1";
-        let oracle = pg_query::parse(sql).expect("oracle accepts the seed SELECT");
+    fn oracle_parse_and_deparse_of_ddl_are_unsupported() {
+        let sql = "CREATE VIEW v AS SELECT f('hi') OVER ()";
+        let oracle = pg_query::parse(sql).expect("oracle accepts the view");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 25, .. })),
+            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 0, .. })),
             "{pure:?}"
         );
         let d = diff_parse(sql);
@@ -1508,10 +1502,8 @@ mod tests {
     #[test]
     fn check_parse_block_units() {
         assert_eq!(
-            // A window call is not built yet (M3; M2e-3 built the named
-            // argument this case had, M2e-9 the XML call after it).
             check_parse_block("SELECT f('a') OVER (); -- c\nSELECT f('b') OVER ();"),
-            vec![Outcome::Unsupported, Outcome::Unsupported]
+            vec![Outcome::Equal, Outcome::Equal]
         );
         assert_eq!(
             check_parse_block("SELECT 'a'; -- c\nSELECT $1 b;"),
@@ -1536,15 +1528,9 @@ mod tests {
             check_parse_block("SELECT 1; SELECT 'unterminated"),
             vec![Outcome::Equal]
         );
-        // Rejected by both, but pg_parser only for a missing grammar (a
-        // window call, not built yet; `SELECT array[1 2];` was this case until
-        // M2e-7 built ARRAY, `SELECT xmlconcat(1 2);` until M2e-9; `SELECT FROM;` is a proven
-        // syntax error since M2c-12, `SELECT 1 + ;` since M2d-1,
-        // `SELECT 1 < ;` since M2d-2, `SELECT 1 and );` since M2d-4,
-        // `SELECT 1 like );` since M2d-6, `SELECT 1 between );` since M2d-7,
-        // `SELECT 1 in );` since M2d-8, `SELECT 1 collate );` since M2d-9).
+        // A rejected block with an unbuilt statement still counts once.
         assert_eq!(
-            check_parse_block("SELECT 1; SELECT f(1) OVER (1 2);"),
+            check_parse_block("SELECT 1; CREATE TABLE t ("),
             vec![Outcome::Unsupported]
         );
     }

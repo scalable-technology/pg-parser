@@ -106,27 +106,11 @@ impl<'a> Parser<'a> {
             if !next.is_some_and(|t| t.kind == TokenKind::LParen)
                 && !starts_select(next, self.tokens.get(self.pos + 2))
             {
-                self.bump();
-                loop {
-                    stmt.cols.push(wrap_target(self.read_dml_target()?));
-                    tallest = tallest.max(self.height);
-                    if !self.eat_kind(TokenKind::Comma) {
-                        break;
-                    }
-                }
-                self.require_kind(TokenKind::RParen)?;
+                stmt.cols = self.read_insert_columns()?;
+                tallest = self.height;
             }
         }
-        if self.eat_keyword(PgToken::Overriding) {
-            stmt.r#override = if self.eat_keyword(PgToken::SystemP) {
-                OverridingKind::OverridingSystemValue
-            } else {
-                self.require_keyword(PgToken::User)?;
-                OverridingKind::OverridingUserValue
-            }
-            .into();
-            self.require_keyword(PgToken::ValueP)?;
-        }
+        stmt.r#override = self.read_overriding()?.into();
         let outer = self.insert_source.replace(self.depth);
         let query = self.read_query();
         self.insert_source = outer;
@@ -141,7 +125,8 @@ impl<'a> Parser<'a> {
         stmt.target_list = self.read_set_list()?;
         let mut tallest = self.height;
         if self.peek().is_some_and(|t| is_keyword(t, PgToken::From)) {
-            stmt.from_clause = self.read_dml_from_list()?;
+            self.bump();
+            stmt.from_clause = self.read_dml_from_list(false)?;
             tallest = tallest.max(self.height);
         }
         stmt.where_clause = self.read_dml_where(true)?;
@@ -161,7 +146,8 @@ impl<'a> Parser<'a> {
         });
         let mut tallest = 0;
         if self.peek().is_some_and(|t| is_keyword(t, PgToken::Using)) {
-            stmt.using_clause = self.read_dml_from_list()?;
+            self.bump();
+            stmt.using_clause = self.read_dml_from_list(false)?;
             tallest = self.height;
         }
         stmt.where_clause = self.read_dml_where(true)?;
@@ -171,7 +157,37 @@ impl<'a> Parser<'a> {
         Ok(stmt)
     }
 
-    fn read_dml_relation(&mut self, insert: bool) -> Result<RangeVar> {
+    pub(super) fn read_insert_columns(&mut self) -> Result<Vec<Node>> {
+        self.require_kind(TokenKind::LParen)?;
+        let mut cols = Vec::new();
+        let mut height = 0;
+        loop {
+            cols.push(wrap_target(self.read_dml_target()?));
+            height = height.max(self.height);
+            if !self.eat_kind(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.require_kind(TokenKind::RParen)?;
+        self.height = height;
+        Ok(cols)
+    }
+
+    pub(super) fn read_overriding(&mut self) -> Result<OverridingKind> {
+        if !self.eat_keyword(PgToken::Overriding) {
+            return Ok(OverridingKind::OverridingNotSet);
+        }
+        let kind = if self.eat_keyword(PgToken::SystemP) {
+            OverridingKind::OverridingSystemValue
+        } else {
+            self.require_keyword(PgToken::User)?;
+            OverridingKind::OverridingUserValue
+        };
+        self.require_keyword(PgToken::ValueP)?;
+        Ok(kind)
+    }
+
+    pub(super) fn read_dml_relation(&mut self, insert: bool) -> Result<RangeVar> {
         let only = !insert && self.eat_keyword(PgToken::Only);
         let parens = only && self.eat_kind(TokenKind::LParen);
         let mut relation = self.qualified_name(false)?;
@@ -196,8 +212,8 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn read_dml_from_list(&mut self) -> Result<Vec<Node>> {
-        let mut from = self.new_from_list();
+    pub(super) fn read_dml_from_list(&mut self, single: bool) -> Result<Vec<Node>> {
+        let mut from = self.new_from_list(single);
         while !from.is_done() {
             match self.next_from_part(&mut from)? {
                 Some(Step::Subquery) => {
@@ -294,7 +310,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn read_set_list(&mut self) -> Result<Vec<Node>> {
+    pub(super) fn read_set_list(&mut self) -> Result<Vec<Node>> {
         let mut targets = Vec::new();
         let mut tallest = 0;
         loop {
@@ -798,6 +814,22 @@ mod tests {
             "insert" => format!("INSERT INTO t SELECT {}", layers("(SELECT ", "1", ")")),
             "update" => format!("UPDATE t SET a = {}", layers("(SELECT ", "1", ")")),
             "delete" => format!("DELETE FROM t WHERE {}", layers("(SELECT ", "1", ")")),
+            "set-chain" => format!("SELECT 1{}", " UNION SELECT 1".repeat(levels)),
+            "set-parens" => layers("(SELECT 0 UNION (SELECT ", "1", "))"),
+            "over" => format!("SELECT {}", layers("f() OVER (PARTITION BY ", "1", ")")),
+            "window" => format!(
+                "SELECT {}",
+                layers("(SELECT 1 WINDOW w AS (ORDER BY ", "1", "))")
+            ),
+            "limit" => format!("SELECT {}", layers("(SELECT 1 LIMIT ", "1", ")")),
+            "merge-source" => format!(
+                "SELECT {}",
+                layers(
+                    "(WITH m AS (MERGE INTO t USING (SELECT ",
+                    "1",
+                    ") s ON true WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m)",
+                ),
+            ),
             "copy" => format!("UPDATE t SET (a,b) = x{}", "::int".repeat(levels)),
             _ => panic!("unknown shape {shape}"),
         }
@@ -869,6 +901,36 @@ mod tests {
         for shape in SHAPES {
             let levels = deepest(shape);
             assert!(levels >= 16, "{shape} parsed only {levels} levels");
+            assert_eq!(
+                probe(shape, levels, STACK).as_deref(),
+                Some("ok"),
+                "{shape}"
+            );
+            assert_eq!(
+                probe(shape, levels + 1, STACK).as_deref(),
+                Some("depth"),
+                "{shape}"
+            );
+            assert_eq!(
+                probe(shape, 10_000, STACK).as_deref(),
+                Some("depth"),
+                "{shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn m3cd_queries_parse_and_drop_on_256_kib_stack() {
+        for shape in [
+            "set-chain",
+            "set-parens",
+            "over",
+            "window",
+            "limit",
+            "merge-source",
+        ] {
+            let levels = deepest(shape);
+            assert!(levels >= 8, "{shape} parsed only {levels} levels");
             assert_eq!(
                 probe(shape, levels, STACK).as_deref(),
                 Some("ok"),

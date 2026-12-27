@@ -99,15 +99,9 @@
 //! the name's). No action of these rules raises an error: every
 //! rejection is the grammar's (`tests::invalid_function_tables_are_syntax_errors`).
 //!
-//! **Not built (Unsupported, never Ok).** `XMLTABLE (` and `JSON_TABLE (`
-//! route to their stubs
-//! ([`Parser::unbuilt_xmltable`], [`Parser::unbuilt_json_table`]). `t.*`
-//! and `t[1]` (gram.y's `check_qualified_name` rejects them once the name
-//! is reduced, at a later token). A set operation or a clause of
-//! `select_no_parens` after a SELECT in a `(` it does not close (M3c:
-//! `((SELECT 1) UNION SELECT 2) s`). The clauses after the list that M3c
-//! builds (`WINDOW`, a set operation, `ORDER BY`, `LIMIT`, `OFFSET`,
-//! `FETCH`, `FOR`) are parser/select.rs's `clause_keyword_error`'s.
+//! XMLTABLE and JSON_TABLE remain unsupported. A SELECT tail after a
+//! subquery inside an open FROM parenthesis continues the query, so
+//! `((SELECT 1) UNION SELECT 2) s` makes one RangeSubselect.
 //!
 //! **What may follow a `table_ref`** (the oracle, every kwlist.h keyword
 //! after `FROM r`, `FROM r x`, `FROM (SELECT 1)` and `FROM (SELECT 1) x`):
@@ -362,6 +356,7 @@ struct Coldef {
 /// The FROM list parser/select.rs's loop is reading (its `SimpleSelect`
 /// holds it). On the heap: in a subquery that state is on the recursion.
 pub(super) struct FromList {
+    single: bool,
     items: Vec<Node>,
     /// The height of the tallest item so far, if it has one.
     tallest: Option<usize>,
@@ -516,12 +511,12 @@ fn is_keyword_in(token: &Token, list: &[PgToken]) -> bool {
 }
 
 impl Parser<'_> {
-    /// The state of a FROM list, its `FROM` at the cursor
-    /// (parser/select.rs's `next_clause`, which ends a target list at it).
+    /// A FROM list or the single table_ref after MERGE USING. The clause
+    /// keyword has already been consumed.
     #[inline(never)]
-    pub(super) fn new_from_list(&mut self) -> Box<FromList> {
-        self.bump();
+    pub(super) fn new_from_list(&self, single: bool) -> Box<FromList> {
         Box::new(FromList {
+            single,
             items: Vec::new(),
             tallest: None,
             levels: Vec::new(),
@@ -692,20 +687,20 @@ impl Parser<'_> {
     /// with nothing else in it: that `(` was the `select_with_parens`' own
     /// ([`Parser::paren_start`]). After such a `(`'s SELECT, a set
     /// operation or a clause of `select_no_parens` ([`AFTER_INNER_SELECT`])
-    /// goes on with a select (M3c, Unsupported: `((SELECT 1) UNION SELECT
-    /// 2) s`).
+    /// continues the query before its alias.
+    #[inline(never)]
     fn finish_subselect(
         &mut self,
         from: &mut FromList,
         sub: SubItem,
-        select: Box<Node>,
+        mut select: Box<Node>,
     ) -> Result<()> {
-        let height = self.height + 1;
         let at = if sub.lateral {
             sub.at
         } else {
-            self.close_select_parens(from, sub.at)?
+            self.close_select_parens(from, sub.at, &mut select)?
         };
+        let height = self.height + 1;
         let alias = self.opt_alias()?;
         let item = Box::new(Node {
             node: Some(node::Node::RangeSubselect(Box::new(RangeSubselect {
@@ -727,8 +722,14 @@ impl Parser<'_> {
     /// that closes a `(` on top with nothing in it, which was the SELECT's
     /// own (a `select_with_parens` around it); the byte offset of the
     /// outermost `(` it has then. A set operation or a clause of
-    /// `select_no_parens` there is M3c's (Unsupported).
-    fn close_select_parens(&mut self, from: &mut FromList, mut at: usize) -> Result<usize> {
+    /// `select_no_parens` completes before the closing parenthesis.
+    #[inline(never)]
+    fn close_select_parens(
+        &mut self,
+        from: &mut FromList,
+        mut at: usize,
+        select: &mut Node,
+    ) -> Result<usize> {
         while let Some(t) = self.peek() {
             let Some(open_at) = from
                 .levels
@@ -744,7 +745,15 @@ impl Parser<'_> {
                 self.bump();
                 self.leave();
             } else if is_keyword_in(t, &AFTER_INNER_SELECT) {
-                return Err(self.unsupported(t, "a set operation or clause after a subquery"));
+                self.enter_levels(t, 4)?;
+                let outer = self.subquery.replace(self.depth);
+                self.read_select_tail(select)?;
+                self.depth -= 4;
+                self.subquery = outer;
+                self.require_kind(TokenKind::RParen)?;
+                from.levels.pop();
+                at = open_at;
+                self.leave();
             } else {
                 break;
             }
@@ -800,7 +809,7 @@ impl Parser<'_> {
             {
                 return self.close_right(from)
             }
-            Some(t) if kind == Kind::Top && t.kind == TokenKind::Comma => {
+            Some(t) if kind == Kind::Top && !from.single && t.kind == TokenKind::Comma => {
                 self.finish_item(from)?;
                 self.bump();
                 from.want = Want::TableRef;
@@ -2411,23 +2420,12 @@ mod tests {
         }
     }
 
-    /// What is not built is Unsupported at the token named, never Ok and
-    /// never a syntax error: XMLTABLE and JSON_TABLE (M3c-4, M3c-5, also
-    /// where M3a-3 and M3a-4 had a function table: on a join's right side,
-    /// after `LATERAL`), a clause M3c builds after the FROM list or after
-    /// WHERE and GROUP BY, and `t.*` / `t[1]`.
     #[test]
     fn unbuilt_from_items_are_unsupported() {
         for (sql, token) in [
             (
                 "SELECT * FROM t JOIN json_table(a, '$' COLUMNS (c int)) j ON true",
                 "json_table",
-            ),
-            ("SELECT * FROM ((SELECT 1) UNION SELECT 2) s", "UNION"),
-            ("SELECT * FROM (((SELECT 1)) ORDER BY 1) s", "ORDER"),
-            (
-                "SELECT * FROM t JOIN ((SELECT 1) LIMIT 1) s ON true",
-                "LIMIT",
             ),
             (
                 "SELECT * FROM LATERAL json_table(a, '$' COLUMNS (c int))",
@@ -2437,7 +2435,6 @@ mod tests {
                 "SELECT * FROM f() x, xmltable('/r' PASSING a COLUMNS c int)",
                 "xmltable",
             ),
-            ("SELECT * FROM f() WINDOW w AS ()", "WINDOW"),
             (
                 "SELECT * FROM xmltable('/r' PASSING a COLUMNS c int)",
                 "xmltable",
@@ -2450,14 +2447,8 @@ mod tests {
                 "SELECT * FROM LATERAL xmltable('/r' PASSING a COLUMNS c int)",
                 "xmltable",
             ),
-            ("SELECT a FROM t WHERE b WINDOW w AS ()", "WINDOW"),
-            ("SELECT a FROM t, u x GROUP BY a ORDER BY a", "ORDER"),
-            ("SELECT a FROM t UNION SELECT 1", "UNION"),
-            ("SELECT a FROM t ORDER BY a", "ORDER"),
-            ("SELECT (SELECT a FROM t WHERE b LIMIT 1)", "LIMIT"),
             ("SELECT * FROM t.*", "*"),
             ("SELECT * FROM t[1]", "["),
-            ("SELECT * FROM (VALUES (1) UNION SELECT 1) v", "UNION"),
         ] {
             let offset = sql
                 .rfind(token)

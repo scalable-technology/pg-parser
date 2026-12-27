@@ -74,14 +74,15 @@
 //! bytes), 157 of `((SELECT ...))`, 258 of `1 = ANY ((SELECT ...))`, 297
 //! of the cast, 155 of the IN chain (1691 bytes, two levels each).
 
-use super::{internal, is_keyword, offset_i32, select_stmt, Parser, SimpleSelect};
+use super::select::{starts_select_tail, SimpleSelect};
+use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{node, Node, SubLink, SubLinkType, Token as PgToken};
 
 /// The keywords that may follow a `select_with_parens` inside the
 /// parentheses of another (`select_clause` in a set operation,
-/// `sort_clause`, `select_limit`, `for_locking_clause`): M3, Unsupported.
+/// `sort_clause`, `select_limit`, `for_locking_clause`).
 /// The oracle rejects every other token there at it
 /// (`EXISTS ((SELECT 1) + 1)`, `((SELECT 1) a)`, `((SELECT 1) where)`,
 /// `((SELECT 1), 1)`).
@@ -335,46 +336,36 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// After the target list `targets` (its `)` at the cursor): the
-    /// `SelectStmt` and the `)` of each `(` [`Parser::read_open`] opened.
-    /// After the innermost one, only another `)` closes the
-    /// `select_with_parens` around it; a keyword of [`AFTER_INNER_SELECT`]
-    /// goes on with a select (M3, Unsupported), and any other token is the
-    /// oracle's syntax error at it.
+    /// Finish the innermost query, then unwind its leading parentheses.
+    /// A set operation or query option can follow each inner closing paren.
     #[inline(never)]
-    fn close_sublink(&mut self, sub: &mut Sub, targets: &mut SimpleSelect) {
-        if let Some(e) = targets.error.take() {
+    fn close_sublink(&mut self, sub: &mut Sub, targets: &mut SimpleSelect<'_>) {
+        if let Err(e) = self.close_subquery_levels(sub, targets) {
             sub.error = Some(e);
-            return;
+        }
+    }
+
+    #[inline(never)]
+    fn close_subquery_levels(
+        &mut self,
+        sub: &mut Sub,
+        targets: &mut SimpleSelect<'_>,
+    ) -> Result<()> {
+        let mut select = self.finish_query(targets)?;
+        for closed in 0..sub.open {
+            if closed > 0 && self.peek().is_some_and(starts_select_tail) {
+                self.read_select_tail(&mut select)?;
+            }
+            self.require_kind(TokenKind::RParen)?;
+            self.leave();
+            self.subquery = Some(self.depth);
         }
         self.subquery = sub.outer;
-        let height = targets.height();
-        let select = Box::new(select_stmt(targets));
-        sub.select = Some((select, height));
-        for closed in 0..sub.open {
-            match self.peek() {
-                Some(t) if t.kind == TokenKind::RParen => {
-                    self.bump();
-                    self.leave();
-                }
-                Some(t)
-                    if closed > 0
-                        && matches!(t.kind, TokenKind::Keyword { token: id, .. }
-                            if AFTER_INNER_SELECT.contains(&id)) =>
-                {
-                    sub.error =
-                        Some(self.unsupported(t, "a set operation or clause after a subquery"));
-                    return;
-                }
-                other => {
-                    sub.error = Some(self.syntax(other));
-                    return;
-                }
-            }
-        }
         if sub.scalar_level {
             self.leave();
         }
+        sub.select = Some((select, self.height));
+        Ok(())
     }
 
     /// The subquery's node once its last `)` was read, or the error that
@@ -417,6 +408,34 @@ impl Parser<'_> {
         }
         self.height = height;
         Ok(sublink(kind, None, Vec::new(), select, offset_i32(sub.at)?))
+    }
+
+    /// A whole subquery in the first position of an outer parenthesis
+    /// becomes the left operand when a SELECT tail follows it.
+    #[inline(never)]
+    pub(super) fn extend_subquery_expr(&mut self, expr: &mut Node, first: i32) -> Result<bool> {
+        let Some(tail) = self.peek().filter(|t| starts_select_tail(t)) else {
+            return Ok(false);
+        };
+        let Some((Some(select), location)) = bare_select(expr) else {
+            return Ok(false);
+        };
+        if *location != first {
+            return Ok(false);
+        }
+        const TAIL_LEVELS: usize = 6;
+        self.enter_levels(tail, TAIL_LEVELS)?;
+        let outer = self.subquery.replace(self.depth);
+        self.height = self.height.saturating_sub(1);
+        self.read_select_tail(select)?;
+        let next = self.peek();
+        if !next.is_some_and(|t| t.kind == TokenKind::RParen) {
+            return Err(self.syntax(next));
+        }
+        self.subquery = outer;
+        self.depth -= TAIL_LEVELS;
+        self.height = self.checked_height(tail, self.height + 1)?;
+        Ok(true)
     }
 
     /// The parenthesis whose `)` [`Parser::close_paren`] just read
@@ -979,35 +998,12 @@ mod tests {
         assert_eq!(spans, vec![(0, 17), (18, 0)]);
     }
 
-    /// A subquery that needs more than the seed SELECT is M3: Unsupported
-    /// at its first token not built, never Ok, never another tree.
     #[test]
-    fn a_subquery_beyond_the_seed_is_unsupported() {
-        for (sql, offset) in [
-            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
-            ("SELECT (SELECT 1 OFFSET 1)", 17),
-            ("SELECT (SELECT 1 UNION SELECT 2)", 17),
-            ("SELECT (SELECT 1 ORDER BY 1)", 17),
-            ("SELECT (SELECT 1 LIMIT 1)", 17),
-            ("SELECT (SELECT 1 WINDOW w AS ())", 17),
-            ("SELECT (SELECT DISTINCT 1 ORDER BY 1)", 26),
-            ("SELECT (SELECT ALL 1 LIMIT 1)", 21),
-            ("SELECT (VALUES (1) UNION VALUES (2))", 19),
-            ("SELECT (TABLE t ORDER BY 1)", 16),
-            ("SELECT EXISTS (TABLE t LIMIT 1)", 23),
-            ("SELECT EXISTS ((SELECT 1) UNION (SELECT 2))", 26),
-            ("SELECT EXISTS ((SELECT 1) ORDER BY 1)", 26),
-            ("SELECT ARRAY((SELECT 1) LIMIT 1)", 24),
-            ("SELECT ((SELECT 1) UNION (SELECT 2))", 19),
-            ("SELECT UNIQUE (SELECT 1 FROM t WINDOW w AS ())", 31),
-            ("SELECT (SELECT 1)(2)", 17),
-        ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "parse({sql:?}) must be Unsupported at byte {offset}: {result:?}"
-            );
-        }
+    fn a_subquery_cannot_take_call_arguments() {
+        assert!(matches!(
+            parse("SELECT (SELECT 1)(2)"),
+            Err(Error::Unsupported { offset: 17, .. })
+        ));
     }
 
     fn limit(sql: &str, max_depth: usize) -> Option<usize> {

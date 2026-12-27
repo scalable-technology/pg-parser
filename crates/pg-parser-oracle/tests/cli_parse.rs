@@ -16,16 +16,14 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 /// A corpus of two files: two statements outside the seed grammar
-/// (unsupported: WINDOW is M3c-3; M2d-2 built the `||` they used before,
-/// M3a-2 the FROM clause, M3a-3 the join) and a lexer error that both
-/// parsers reject (equal).
+/// (CREATE TABLE and DROP TABLE) and a lexer error both parsers reject.
 fn corpus(name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let sql = dir.join("sql");
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "SELECT 'a' FROM t WINDOW w AS ();\n-- c\nSELECT 'b' FROM t WINDOW w AS ();\n",
+        "CREATE TABLE t (a int);\n-- c\nDROP TABLE t;\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");

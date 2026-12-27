@@ -653,13 +653,6 @@ mod tests {
     use crate::error::Error;
     use crate::parser::{parse, parse_with_options, ParserOptions};
 
-    fn unsupported(context: &str, text: &str, offset: usize) -> Error {
-        Error::Unsupported {
-            feature: format!("{context} starting with '{text}' (not in the seed grammar yet)"),
-            offset,
-        }
-    }
-
     fn syntax(text: &str, offset: usize) -> Error {
         Error::Syntax {
             message: format!("syntax error at or near \"{text}\""),
@@ -678,77 +671,30 @@ mod tests {
             message: "syntax error at end of input".into(),
             offset: sql.len(),
         };
-        let cases: Vec<(&str, Error)> = vec![
-            // special.rs (CASE is built, M2e-4, and the other forms, M2e-5:
-            // their rows are in parser/special.rs's tests)
+        for (sql, error) in [
             ("SELECT case", end("SELECT case")),
             ("SELECT (case a)", syntax(")", 14)),
             ("SELECT current_date.a", syntax(".", 19)),
-            // sqlfunc.rs: built (M2e-6), its rows are in parser/sqlfunc.rs's
-            // tests; a join after one is M3's (M3a-3).
-            (
-                "SELECT extract(year from a) FROM t WINDOW w AS ()",
-                unsupported("token after a target", "WINDOW", 35),
-            ),
-            (
-                "SELECT 1 + trim(a) FROM t WINDOW w AS ()",
-                unsupported("token after a target", "WINDOW", 26),
-            ),
-            // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
-            // sublink.rs (M2e-8 built subqueries over the seed SELECT: their
-            // rows are in parser/sublink.rs's tests; a join is M3's, M3a-3)
-            (
-                "SELECT exists (select 1 from t window w as ())",
-                unsupported("token after a target", "window", 31),
-            ),
-            (
-                "SELECT array(select 1 from t window w as ())",
-                unsupported("token after a target", "window", 29),
-            ),
-            (
-                "SELECT (select 1 from t window w as ())",
-                unsupported("token after a target", "window", 24),
-            ),
-            (
-                "SELECT ((select 1 from t window w as ()))",
-                unsupported("token after a target", "window", 25),
-            ),
-            (
-                "SELECT (table t union select 1)",
-                unsupported("token after a target", "union", 16),
-            ),
-            (
-                "SELECT (values (1) union select 1)",
-                unsupported("token after a target", "union", 19),
-            ),
-            // xml.rs: built (M2e-9); its rows are in parser/xml.rs's tests.
-            // json.rs: M2e-10 built the constructors and aggregates, which
-            // were here (their rows are in parser/json.rs's tests); OVER after
-            // an aggregate is M3's.
-            (
-                "SELECT json_arrayagg(a) OVER ()",
-                unsupported("call clause", "OVER", 24),
-            ),
-            // func.rs
-            // M2e-2 built plain calls and M2e-3 their decorations (named
-            // arguments, VARIADIC, DISTINCT, ORDER BY, WITHIN GROUP,
-            // FILTER); OVER is M3's.
-            (
-                "SELECT f(a) OVER ()",
-                unsupported("call clause", "OVER", 12),
-            ),
-            ("SELECT f(b) OVER w", unsupported("call clause", "OVER", 12)),
-            (
-                "SELECT a.f(b) OVER ()",
-                unsupported("call clause", "OVER", 14),
-            ),
-            // sort.rs: built (M2e-3). A cast's modifiers take no ORDER BY:
-            // the oracle's syntax error at it, no longer Unsupported.
             ("SELECT 1::t(a ORDER BY b)", syntax("ORDER", 14)),
-        ];
-        for (sql, error) in cases {
+        ] {
             assert_eq!(parse(sql), Err(error), "{sql}");
+        }
+        for sql in [
+            "SELECT extract(year from a) FROM t WINDOW w AS ()",
+            "SELECT 1 + trim(a) FROM t WINDOW w AS ()",
+            "SELECT exists (select 1 from t window w as ())",
+            "SELECT array(select 1 from t window w as ())",
+            "SELECT (select 1 from t window w as ())",
+            "SELECT ((select 1 from t window w as ()))",
+            "SELECT (table t union select 1)",
+            "SELECT (values (1) union select 1)",
+            "SELECT json_arrayagg(a) OVER ()",
+            "SELECT f(a) OVER ()",
+            "SELECT f(b) OVER w",
+            "SELECT a.f(b) OVER ()",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
         // A level opened for a subquery's `(` is still bounded.
         assert_eq!(

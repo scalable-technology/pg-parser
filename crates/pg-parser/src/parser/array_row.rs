@@ -275,15 +275,33 @@ impl Parser<'_> {
         list
     }
 
+    #[inline(never)]
+    fn extend_parenthesized_query(&mut self, open: &Token, first: &mut Node) -> Result<()> {
+        // A bare sublink starts at its opening token. A location after the
+        // outer '(' is sufficient here because no a_expr prefix preserves
+        // the bare sublink shape (a prefix operator wraps it).
+        if let Some((_, location)) = super::sublink::bare_select(first) {
+            let location = *location;
+            if usize::try_from(location).is_ok_and(|at| at > open.span.start) {
+                self.extend_subquery_expr(first, location)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The state of [`Parser::close_paren_or_row`]: with no `,` at the
     /// cursor, what [`Parser::close_paren`] gives, done (a parenthesis
     /// makes no node, so its height is `first`'s); else the implicit row.
     /// The level of its `(`, which [`Parser::parse_paren_expr`] closed
     /// after the first element, is open again for the others.
     #[inline(never)]
-    fn continue_implicit_row(&mut self, open: &Token, first: Box<Node>) -> Box<List> {
+    fn continue_implicit_row(&mut self, open: &Token, mut first: Box<Node>) -> Box<List> {
         let mut list = List::new(Shape::Implicit, Expect::Element);
         if !self.at_comma() {
+            if let Err(e) = self.extend_parenthesized_query(open, &mut first) {
+                list.error = Some(e);
+                return list;
+            }
             let height = self.height;
             match self.close_paren(first) {
                 Ok(node) => list.done = Some((node, height)),
