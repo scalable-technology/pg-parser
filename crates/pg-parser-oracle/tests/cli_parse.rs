@@ -22,7 +22,7 @@ fn corpus(name: &str) -> PathBuf {
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "CREATE RULE r AS ON INSERT TO t DO NOTHING;\n-- c\nCOPY t FROM STDIN;\n",
+        "CREATE RULE r AS ON INSERT TO t DO NOTHING;\n-- c\nIMPORT FOREIGN SCHEMA s FROM SERVER v INTO t;\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");
