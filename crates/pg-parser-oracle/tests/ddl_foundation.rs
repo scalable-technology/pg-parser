@@ -151,7 +151,6 @@ fn unbuilt_statements_are_unsupported_at_the_first_token() {
         "CREATE USER MAPPING FOR a SERVER s",
         "CREATE FOREIGN DATA WRAPPER w",
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
-        "CREATE CAST (int AS text) WITH INOUT",
     ] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
