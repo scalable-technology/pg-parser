@@ -299,7 +299,9 @@ impl<'a> Parser<'a> {
     /// `aggregate_with_argtypes` (gram.y 8588): `func_name aggr_args`, an
     /// `ObjectWithArgs`. Unlike `function_with_argtypes`, the arguments
     /// are never left out (the oracle: `DROP AGGREGATE a` at the end).
-    fn parse_aggregate_with_argtypes(&mut self) -> Result<ObjectWithArgs> {
+    pub(in crate::parser::ddl) fn parse_aggregate_with_argtypes(
+        &mut self,
+    ) -> Result<ObjectWithArgs> {
         let objname = self.parse_func_name()?;
         Ok(self.parse_aggr_args()?.into_object(objname))
     }

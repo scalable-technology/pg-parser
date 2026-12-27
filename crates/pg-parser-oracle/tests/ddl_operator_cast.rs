@@ -333,26 +333,39 @@ fn negative_forms_are_syntax_errors_in_both() {
 /// An ordered-set aggregate whose `VARIADIC` direct and aggregated
 /// arguments carry type modifiers: `makeOrderedSetArgs` compares the two
 /// `TypeName`s with `equal()`, which ignores locations but not the
-/// modifier expressions. pg-parser does not compare expressions, so it is
-/// Unsupported there, never a guess.
+/// modifier expressions. Constant/column/param modifiers are compared
+/// exactly; non-constant modifier expressions stay Unsupported rather
+/// than guess.
 #[test]
 fn variadic_ordered_set_with_typmods_is_unsupported() {
-    for sql in [
-        "COMMENT ON AGGREGATE a (VARIADIC numeric(3) ORDER BY VARIADIC numeric(3)) IS 'x'",
+    let equal_sql =
+        "COMMENT ON AGGREGATE a (VARIADIC numeric(3) ORDER BY VARIADIC numeric(3)) IS 'x'";
+    let oracle = pg_query::parse(equal_sql).map(|r| r.protobuf);
+    let pure = pg_parser::parse(equal_sql).map(|r| r.protobuf);
+    assert_eq!(classify(equal_sql, &oracle, &pure), Outcome::Equal);
+
+    for reject_sql in [
         "COMMENT ON AGGREGATE a (VARIADIC numeric(3) ORDER BY VARIADIC numeric(4)) IS 'x'",
+        "COMMENT ON AGGREGATE a (VARIADIC numeric(3) ORDER BY VARIADIC numeric) IS 'x'",
     ] {
-        let pure = pg_parser::parse(sql);
+        assert!(pg_query::parse(reject_sql).is_err(), "{reject_sql:?}");
         assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
-            "{sql:?}: {pure:?}"
+            matches!(
+                pg_parser::parse(reject_sql),
+                Err(pg_parser::Error::Syntax { .. })
+            ),
+            "{reject_sql:?}"
         );
     }
-    // A modifier on one side only is no match: the oracle's error.
-    let sql = "COMMENT ON AGGREGATE a (VARIADIC numeric(3) ORDER BY VARIADIC numeric) IS 'x'";
-    assert!(pg_query::parse(sql).is_err(), "{sql:?}");
+
+    let expr_sql =
+        "COMMENT ON AGGREGATE a (VARIADIC numeric(1 + 1) ORDER BY VARIADIC numeric(1 + 1)) IS 'x'";
     assert!(
-        matches!(pg_parser::parse(sql), Err(pg_parser::Error::Syntax { .. })),
-        "{sql:?}"
+        matches!(
+            pg_parser::parse(expr_sql),
+            Err(pg_parser::Error::Unsupported { .. })
+        ),
+        "{expr_sql:?}"
     );
 }
 
