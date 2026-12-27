@@ -291,98 +291,6 @@ pub(super) fn is_reserved_keyword(kind: &TokenKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
-
-    /// The vendored `gram.y` (REL_17_4). Read at test time, never embedded,
-    /// so the published crate holds no file from outside it.
-    fn gram_y() -> String {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../third_party/postgresql/gram.y"
-        );
-        std::fs::read_to_string(path)
-            .unwrap_or_else(|err| panic!("the vendored gram.y must be readable at {path}: {err}"))
-    }
-
-    /// The alternatives of the `gram.y` production `name`, each one symbol:
-    /// comments and `{ ... }` actions removed, split on `|`.
-    fn alternatives(gram: &str, name: &str) -> Vec<String> {
-        let head = format!("{name}:");
-        let starts: Vec<usize> = gram
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.starts_with(&head))
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(starts.len(), 1, "one `{head}` production in gram.y");
-        let mut body = String::new();
-        for (index, line) in gram.lines().enumerate().skip(starts[0]) {
-            if line.trim() == ";" {
-                break;
-            }
-            let line = if index == starts[0] {
-                &line[head.len()..]
-            } else {
-                line
-            };
-            body.push_str(line);
-            body.push('\n');
-        }
-        let mut symbols = String::new();
-        let (mut depth, mut chars) = (0usize, body.chars().peekable());
-        while let Some(c) = chars.next() {
-            match c {
-                '/' if chars.peek() == Some(&'*') => {
-                    chars.next();
-                    let mut prev = ' ';
-                    for c in chars.by_ref() {
-                        if prev == '*' && c == '/' {
-                            break;
-                        }
-                        prev = c;
-                    }
-                }
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ if depth == 0 => symbols.push(c),
-                _ => {}
-            }
-        }
-        symbols
-            .split('|')
-            .map(|alt| {
-                let words: Vec<&str> = alt.split_whitespace().collect();
-                assert_eq!(words.len(), 1, "`{name}` alternative {alt:?} is one symbol");
-                words[0].to_owned()
-            })
-            .collect()
-    }
-
-    /// The `kwlist.h` entry a `gram.y` keyword token name (`ABORT_P`) names.
-    fn entry_named(token: &str) -> &'static KeywordInfo {
-        let id = PgToken::from_str_name(token)
-            .unwrap_or_else(|| panic!("gram.y token {token} is a pg_query.proto token"));
-        KEYWORDS
-            .iter()
-            .find(|entry| entry.token == id)
-            .unwrap_or_else(|| panic!("gram.y token {token} is a kwlist.h keyword"))
-    }
-
-    /// The keyword ids of a `gram.y` keyword list.
-    fn keyword_list(gram: &str, list: &str) -> Vec<PgToken> {
-        alternatives(gram, list)
-            .iter()
-            .map(|token| entry_named(token).token)
-            .collect()
-    }
-
-    const LISTS: [&str; 5] = [
-        "unreserved_keyword",
-        "col_name_keyword",
-        "type_func_name_keyword",
-        "reserved_keyword",
-        "bare_label_keyword",
-    ];
 
     type Predicate = fn(&TokenKind) -> bool;
 
@@ -418,71 +326,26 @@ mod tests {
         }
     }
 
+    /// The oracle's name_grammar tests check these category combinations
+    /// against gram.y; this half checks the private predicates for every keyword.
     #[test]
-    fn category_lists_match_kwlist() {
-        let gram = gram_y();
-        let categories = [
-            ("unreserved_keyword", KeywordKind::UnreservedKeyword),
-            ("col_name_keyword", KeywordKind::ColNameKeyword),
-            ("type_func_name_keyword", KeywordKind::TypeFuncNameKeyword),
-            ("reserved_keyword", KeywordKind::ReservedKeyword),
-        ];
-        let mut seen = BTreeSet::new();
-        for (list, kind) in categories {
-            for id in keyword_list(&gram, list) {
-                assert!(
-                    seen.insert(i32::from(id)),
-                    "{id:?} is in two category lists"
-                );
-                let entry = keyword_entry(id).expect("listed keyword");
-                assert_eq!(entry.kind, kind, "{} is in gram.y's {list}", entry.name);
-            }
-        }
-        assert_eq!(
-            seen.len(),
-            KEYWORDS.len(),
-            "the four lists cover every keyword"
-        );
-
-        let bare: BTreeSet<i32> = keyword_list(&gram, "bare_label_keyword")
-            .into_iter()
-            .map(i32::from)
-            .collect();
-        let kwlist_bare: BTreeSet<i32> = KEYWORDS
-            .iter()
-            .filter(|entry| entry.bare_label)
-            .map(|entry| i32::from(entry.token))
-            .collect();
-        assert_eq!(
-            bare, kwlist_bare,
-            "bare_label_keyword is kwlist.h's BARE_LABEL set"
-        );
-    }
-
-    /// Each predicate accepts exactly the keywords of the lists its `gram.y`
-    /// production names, read from `gram.y` itself.
-    #[test]
-    fn predicates_match_gram_y() {
-        let gram = gram_y();
-        for (nonterminal, predicate) in NONTERMINALS {
-            let mut accepted = BTreeSet::new();
-            let mut has_ident = false;
-            for symbol in alternatives(&gram, nonterminal) {
-                if symbol == "IDENT" {
-                    has_ident = true;
-                } else {
-                    assert!(
-                        LISTS.contains(&symbol.as_str()),
-                        "{nonterminal} names {symbol}, not a keyword list"
-                    );
-                    accepted.extend(keyword_list(&gram, &symbol).into_iter().map(i32::from));
-                }
-            }
-            assert!(has_ident, "{nonterminal} accepts IDENT");
-            for entry in KEYWORDS {
+    fn predicates_match_keyword_categories() {
+        for entry in KEYWORDS {
+            let unreserved = entry.kind == KeywordKind::UnreservedKeyword;
+            let col_name = entry.kind == KeywordKind::ColNameKeyword;
+            let type_func_name = entry.kind == KeywordKind::TypeFuncNameKeyword;
+            let reserved = entry.kind == KeywordKind::ReservedKeyword;
+            let expected = [
+                unreserved || col_name,
+                unreserved || type_func_name,
+                unreserved || col_name || type_func_name,
+                unreserved || col_name || type_func_name || reserved,
+                entry.bare_label,
+            ];
+            for ((nonterminal, predicate), expected) in NONTERMINALS.into_iter().zip(expected) {
                 assert_eq!(
                     predicate(&keyword_token(entry)),
-                    accepted.contains(&i32::from(entry.token)),
+                    expected,
                     "{nonterminal} and keyword {}",
                     entry.name
                 );
@@ -504,20 +367,14 @@ mod tests {
         assert_eq!(counts, [390, 350, 413, 491, 452]);
     }
 
-    /// `is_type_func_name_keyword` is gram.y's `type_func_name_keyword`
-    /// list, and no IDENT or other token.
+    /// The oracle checks this category against gram.y's keyword list.
+    /// This predicate accepts its keywords, and no IDENT or other token.
     #[test]
-    fn type_func_name_keywords_match_gram_y() {
-        let gram = gram_y();
-        let listed: BTreeSet<i32> = keyword_list(&gram, "type_func_name_keyword")
-            .into_iter()
-            .map(i32::from)
-            .collect();
-        assert_eq!(listed.len(), 23);
+    fn type_func_name_keywords_match_category() {
         for entry in KEYWORDS {
             assert_eq!(
                 is_type_func_name_keyword(&keyword_token(entry)),
-                listed.contains(&i32::from(entry.token)),
+                entry.kind == KeywordKind::TypeFuncNameKeyword,
                 "{}",
                 entry.name
             );
@@ -585,7 +442,6 @@ mod tests {
     /// name only the base token, so no name nonterminal accepts it.
     #[test]
     fn la_tokens_are_no_name() {
-        let gram = gram_y();
         let rewrites = [
             (PgToken::Format, PgToken::FormatLa),
             (PgToken::Not, PgToken::NotLa),
@@ -606,15 +462,6 @@ mod tests {
             );
             for (nonterminal, predicate) in NONTERMINALS {
                 assert!(!predicate(&rewritten), "{nonterminal} rejects {la:?}");
-            }
-            for list in LISTS {
-                assert!(
-                    !alternatives(&gram, list)
-                        .iter()
-                        .any(|t| t == la.as_str_name()),
-                    "{} is not in {list}",
-                    la.as_str_name()
-                );
             }
         }
     }

@@ -98,7 +98,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Create) => self.read_explain_create(),
             Some(PgToken::Refresh) => self.parse_refresh_mat_view().map(Box::new),
             Some(PgToken::Execute) => self.read_execute(),
-            Some(PgToken::Declare) => Err(self.unsupported_here("DECLARE CURSOR")),
+            Some(PgToken::Declare) => self.parse_declare_cursor_inner().map(Box::new),
             _ => self.read_prepared_query(),
         }
     }

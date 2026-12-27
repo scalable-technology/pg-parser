@@ -9,7 +9,7 @@
 //! **Built (M4a-3).** Each tree is the oracle's (`pg-parser-oracle
 //! dump-ast`), field for field:
 //!
-//! - `CREATE SCHEMA` with no schema elements, `ALTER SCHEMA ... RENAME TO
+//! - `CREATE SCHEMA` with inline schema elements, `ALTER SCHEMA ... RENAME TO
 //!   | OWNER TO`;
 //! - `CREATE [TEMP|UNLOGGED] SEQUENCE`, `ALTER SEQUENCE ... SeqOptList |
 //!   RENAME TO | SET SCHEMA` (parser/ddl/seqopt.rs) and `ALTER SEQUENCE
@@ -24,14 +24,15 @@
 //! - types, enums and domains: schema_obj_type.rs; `CREATE INDEX`:
 //!   schema_obj_index.rs; `DROP`: schema_obj_drop.rs.
 //!
-//! **Not built (Unsupported, never Ok).** Schema elements (`CREATE SCHEMA
-//! a CREATE TABLE ...`) and every other statement of the family:
+//! **Not built (Unsupported, never Ok).** Every other statement of the family:
 //! Unsupported at the token where it leaves what is built.
 
 #[path = "schema_obj_drop.rs"]
 mod drop;
 #[path = "schema_obj_index.rs"]
 mod index;
+#[path = "schema_obj_schema.rs"]
+mod schema;
 #[path = "schema_obj_type.rs"]
 mod types;
 
@@ -45,8 +46,8 @@ use crate::error::{Error, Result};
 use crate::lexer::Token;
 use crate::protobuf::{
     node, AlterExtensionStmt, AlterObjectSchemaStmt, AlterSeqStmt, CreateExtensionStmt,
-    CreateSchemaStmt, CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RangeVar,
-    RefreshMatViewStmt, RenameStmt, Token as PgToken,
+    CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RangeVar, RefreshMatViewStmt,
+    RenameStmt, Token as PgToken,
 };
 
 impl Parser<'_> {
@@ -237,44 +238,6 @@ impl Parser<'_> {
     }
 
     // ---- schemas -------------------------------------------------------
-
-    /// `CreateSchemaStmt` (gram.y 1526) after `CREATE` (the cursor is at
-    /// `SCHEMA`): `CREATE SCHEMA [IF NOT EXISTS] ColId`, or `CREATE SCHEMA
-    /// [IF NOT EXISTS] [ColId] AUTHORIZATION RoleSpec`. `AUTHORIZATION` is
-    /// a type_func_name keyword, so no `ColId`: right after `SCHEMA` (or
-    /// `IF NOT EXISTS`) it starts the second form with no name.
-    ///
-    /// `OptSchemaEltList` (a `CREATE TABLE`, `INDEX`, `SEQUENCE`,
-    /// `TRIGGER`, `VIEW` or a `GRANT` after the head) is other slices'
-    /// statements: Unsupported at its first token (the oracle builds the
-    /// elements, or rejects them after `IF NOT EXISTS`). Only `CREATE` and
-    /// `GRANT` start one; any other token there is a syntax error.
-    fn parse_create_schema(&mut self) -> Result<Node> {
-        self.bump();
-        let if_not_exists = self.parse_opt_if_not_exists()?;
-        let mut schemaname = String::new();
-        if !self.at_keyword(PgToken::Authorization) {
-            schemaname = self.parse_col_id()?;
-        }
-        let authrole = if self.eat_keyword(PgToken::Authorization) {
-            Some(self.parse_role_spec()?)
-        } else {
-            None
-        };
-        if matches!(
-            keyword_id(self.peek()),
-            Some(PgToken::Create | PgToken::Grant)
-        ) {
-            return Err(self.unsupported_here("schema element"));
-        }
-        self.finish_stmt()?;
-        Ok(node_of(node::Node::CreateSchemaStmt(CreateSchemaStmt {
-            schemaname,
-            authrole,
-            schema_elts: Vec::new(),
-            if_not_exists,
-        })))
-    }
 
     // ---- sequences -----------------------------------------------------
 

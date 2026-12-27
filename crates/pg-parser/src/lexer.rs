@@ -1112,17 +1112,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_negative_literal_corpus_without_panicking() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/negative/lexer");
-        let mut checked = 0;
-        for entry in std::fs::read_dir(root).expect("negative corpus exists") {
-            let path = entry.expect("corpus entry").path();
-            let sql = std::fs::read_to_string(&path).expect("UTF8 SQL");
-            assert!(scan(&sql).is_err(), "accepted {}: {sql:?}", path.display());
-            checked += 1;
+    fn rejects_negative_literals_without_panicking() {
+        // The oracle crate sweeps the full repository corpus. Keep representative
+        // cases here so this smoke test also runs in a standalone copy or package.
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT E'unterminated\\",
+            "SELECT $tag$unterminated",
+            "SELECT \"\"",
+            "SELECT U&\"\"",
+            "SELECT 0x",
+            "SELECT 1e+",
+            r"SELECT E'\u123'",
+            r"SELECT E'\uD800'",
+            r"SELECT E'\000'",
+        ] {
+            assert!(scan(sql).is_err(), "accepted {sql:?}");
         }
-        assert!(checked >= 40);
     }
 
     #[test]

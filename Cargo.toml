@@ -12,12 +12,7 @@ exclude = ["fuzz"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/tyrauber/pg-parser"
-authors = ["Ty Rauber <ty@scalable.technology>"]
-keywords = ["postgresql", "postgres", "sql", "parser", "plpgsql"]
-categories = ["parsing", "database"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "2.0"
