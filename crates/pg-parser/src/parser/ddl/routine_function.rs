@@ -337,7 +337,11 @@ impl<'a> Parser<'a> {
     /// - `ReturnStmt: RETURN a_expr` (gram.y 8721): a `ReturnStmt`. Only
     ///   the end of the statement may follow the expression
     ///   ([`Parser::expr_follow_error`] for anything else: the oracle,
-    ///   `RETURN 1 LANGUAGE sql`, `RETURN a AND`);
+    ///   `RETURN a AND`). A keyword that starts a `createfunc_opt_item`
+    ///   (or `RETURN`, `BEGIN`) is a syntax error there: the body is last,
+    ///   and the oracle reports each at the keyword after every operand
+    ///   ending (`RETURN 1 LANGUAGE sql`, `RETURN NULL::char SET x`). `NOT`
+    ///   is not one: `RETURN 1 NOT LIKE 'a'` continues the expression;
     /// - `BEGIN_P ATOMIC routine_body_stmt_list END_P`: it holds
     ///   statements (Wave 2), so Unsupported at `BEGIN`. `BEGIN` with no
     ///   `ATOMIC` after it is a syntax error at the token after it;
@@ -348,7 +352,33 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let returnval = self.parse_expr()?;
                 if !self.at_stmt_end() {
-                    return Err(self.expr_follow_error(self.peek()));
+                    let next = self.peek();
+                    return Err(match keyword_id(next) {
+                        Some(
+                            PgToken::As
+                            | PgToken::BeginP
+                            | PgToken::Called
+                            | PgToken::Cost
+                            | PgToken::External
+                            | PgToken::Immutable
+                            | PgToken::Language
+                            | PgToken::Leakproof
+                            | PgToken::Parallel
+                            | PgToken::Reset
+                            | PgToken::Return
+                            | PgToken::Returns
+                            | PgToken::Rows
+                            | PgToken::Security
+                            | PgToken::Set
+                            | PgToken::Stable
+                            | PgToken::StrictP
+                            | PgToken::Support
+                            | PgToken::Transform
+                            | PgToken::Volatile
+                            | PgToken::Window,
+                        ) => self.syntax(next),
+                        _ => self.expr_follow_error(next),
+                    });
                 }
                 Ok(Some(Box::new(Node {
                     node: Some(node::Node::ReturnStmt(Box::new(ReturnStmt {

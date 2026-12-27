@@ -118,6 +118,30 @@ fn action_code_errors_are_syntax_errors() {
 /// The thread stack of the depth tests, as parser/mod.rs's tests use.
 const SMALL_STACK: usize = 256 * 1024;
 
+/// After a `RETURN` body, a keyword that starts a function option is a
+/// syntax error at the keyword (the oracle, for every operand ending);
+/// `NOT` still continues the expression.
+#[test]
+fn options_after_a_return_body_are_syntax_errors() {
+    for (sql, offset) in [
+        ("CREATE FUNCTION f() RETURNS int RETURN 1 LANGUAGE sql", 41),
+        ("CREATE FUNCTION f() RETURNS int RETURN a STRICT", 41),
+        (
+            "CREATE FUNCTION f() RETURNS int RETURN NULL::char SET x = 1",
+            50,
+        ),
+        ("CREATE FUNCTION f() RETURNS int RETURN f() AS 'x'", 43),
+        ("CREATE FUNCTION f() RETURNS int RETURN 1 RETURN 2", 41),
+    ] {
+        assert!(
+            matches!(parse(sql), Err(Error::Syntax { offset: o, .. }) if o == offset),
+            "{sql}: {:?}",
+            parse(sql)
+        );
+    }
+    assert!(parse("CREATE FUNCTION f() RETURNS bool RETURN 'a' NOT LIKE 'b'").is_ok());
+}
+
 fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(SMALL_STACK)

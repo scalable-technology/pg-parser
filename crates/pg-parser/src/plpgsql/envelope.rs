@@ -549,10 +549,7 @@ impl Cursor<'_> {
             } else if self.eat("return") {
                 // opt_routine_body follows all options, including AS. Let
                 // the SQL grammar check its a_expr and end-of-statement.
-                crate::parse(self.source(0, self.t.len())?).map_err(|error| match error {
-                    Error::Unsupported { offset, .. } => syntax(offset),
-                    error => error,
-                })?;
+                crate::parse(self.source(0, self.t.len())?)?;
                 self.pos = self.t.len();
             } else if self.eat("window")
                 || self.eat("strict")
@@ -743,9 +740,18 @@ fn option(a: &Atom) -> bool {
     .any(|word| keyword(Some(a), word))
 }
 
+// A wrapped fragment never ends a statement: `SELECT int;` would still parse.
+fn reject_semicolon(tokens: &[Atom]) -> Result<()> {
+    match tokens.iter().find(|a| a.token.kind == K::Semicolon) {
+        Some(a) => Err(syntax(a.token.span.start)),
+        None => Ok(()),
+    }
+}
+
 // Reuse the SQL grammar, checking the exact node shape so aliases, extra casts
 // and statement injection cannot turn a malformed type/default into success.
 fn expression(sql: &str) -> Result<crate::protobuf::Node> {
+    reject_semicolon(&atoms(sql)?)?;
     let parsed = crate::parse(&format!("SELECT {sql}"))?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(syntax(0));
@@ -786,6 +792,7 @@ fn expression(sql: &str) -> Result<crate::protobuf::Node> {
 }
 fn read_type(sql: &str) -> Result<TypeName> {
     let tokens = atoms(sql)?;
+    reject_semicolon(&tokens)?;
     if keyword(tokens.last(), "type")
         && tokens
             .len()
@@ -870,7 +877,9 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
     crate::input::reject_oversized(sql)?;
     let t = atoms(sql)?;
     let mut stack = Vec::new();
+    // Each statement keeps the offset of its first ';' inside brackets.
     let mut statements = Vec::new();
+    let mut nested = None;
     let mut start = 0;
     for (index, a) in t.iter().enumerate() {
         match a.token.kind {
@@ -894,8 +903,11 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
                 }
             }
             K::Semicolon if stack.is_empty() => {
-                statements.push(&t[start..index]);
+                statements.push((&t[start..index], nested.take()));
                 start = index + 1;
+            }
+            K::Semicolon => {
+                nested.get_or_insert(a.token.span.start);
             }
             _ => {}
         }
@@ -903,9 +915,9 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
     if !stack.is_empty() {
         return Err(syntax(sql.len()));
     }
-    statements.push(&t[start..]);
+    statements.push((&t[start..], nested));
     let mut routines = Vec::new();
-    for stmt in statements {
+    for (stmt, nested) in statements {
         if stmt.is_empty() {
             continue;
         }
@@ -921,12 +933,17 @@ pub(super) fn extract(sql: &str) -> Result<Vec<Routine>> {
         } else {
             1
         };
+        let rule = create && keyword(stmt.get(kind), "rule");
+        // Only RuleActionMulti puts ';' inside parentheses.
+        if let Some(offset) = nested.filter(|_| !rule) {
+            return Err(syntax(offset));
+        }
         if is_do
             || create
                 && (keyword(stmt.get(kind), "function") || keyword(stmt.get(kind), "procedure"))
         {
             routines.push(c.routine(is_do)?);
-        } else if create && keyword(stmt.get(kind), "rule") {
+        } else if rule {
             c.rule()?;
         } else {
             crate::parse(c.source(0, stmt.len())?)?;
@@ -1086,5 +1103,40 @@ mod edge_tests {
         let r = extract(&format!("CREATE FUNCTION f({params}) AS 'BEGIN END'"))
             .expect("long parameter list");
         assert_eq!(r[0].params.len(), 1000);
+    }
+
+    #[test]
+    fn wrapped_fragments_reject_semicolons() {
+        // `SELECT 1;` and `SELECT NULL::int;` parse, so the guard must fire.
+        for sql in ["1;", "1 /* c */ ;", "(1;)"] {
+            assert!(
+                matches!(expression(sql), Err(Error::Syntax { .. })),
+                "{sql}"
+            );
+        }
+        for sql in ["int;", "int /* c */ ;", "t.c%TYPE;"] {
+            assert!(matches!(read_type(sql), Err(Error::Syntax { .. })), "{sql}");
+        }
+        assert!(expression("1").is_ok() && read_type("int").is_ok());
+    }
+
+    #[test]
+    fn nested_semicolons_only_in_rules() {
+        // The statement split rejects at the ';' itself, before any fragment.
+        for (sql, offset) in [
+            ("CREATE FUNCTION f(a int;) AS 'BEGIN END'", 23),
+            (
+                "CREATE OR REPLACE PROCEDURE p(a int DEFAULT 1;) AS 'BEGIN END'",
+                45,
+            ),
+            ("DO $$BEGIN END$$; SELECT (1;)", 27),
+        ] {
+            assert!(
+                matches!(extract(sql), Err(Error::Syntax { offset: o, .. }) if o == offset),
+                "{sql}: {:?}",
+                extract(sql)
+            );
+        }
+        assert!(extract("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a; NOTIFY b)").is_ok());
     }
 }

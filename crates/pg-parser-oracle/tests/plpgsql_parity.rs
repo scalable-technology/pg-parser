@@ -302,6 +302,25 @@ fn regression_lrhpny_sql_envelopes() {
 }
 
 #[test]
+fn regression_lrhpny_nested_semicolon_outside_rule() {
+    regression_parity(&[
+        ("CREATE FUNCTION f(a int;) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", false),
+        ("CREATE FUNCTION f(a int DEFAULT 1;) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", false),
+        ("CREATE FUNCTION f() RETURNS TABLE(a int;) LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;", false),
+        ("CREATE FUNCTION f(a int;, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", false),
+        ("CREATE FUNCTION f(a int /* c */ ;) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", false),
+        ("CREATE FUNCTION f(a int;) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;", false),
+        ("CREATE PROCEDURE p(a int;) LANGUAGE plpgsql AS $$ BEGIN END $$;", false),
+        ("CREATE FUNCTION f(a numeric(6;)) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", false),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$ RETURN (1;);", false),
+        ("CREATE RULE r AS ON INSERT TO t WHERE (true;) DO NOTHING;", false),
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (SELECT (1;));", false),
+        ("SELECT (1;); DO $$ BEGIN END $$;", false),
+        ("CREATE FUNCTION f(a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;", true),
+    ]);
+}
+
+#[test]
 fn regression_phgksm_pinned_compiler_acceptance() {
     regression_parity(&[
         ("DO $$ DECLARE x int; BEGIN x :=; END $$", true),
