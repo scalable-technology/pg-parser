@@ -49,22 +49,45 @@ fn assert_clean(cases: usize, failed: &[String]) {
     );
 }
 
+/// The campaign's coverage ratchet, per check: at least this many inputs both
+/// accept and compare `Equal`, and at most this many are `Unsupported` or
+/// `KnownGap`. Losing an accepted comparison to a gap, the known gap or a
+/// mutual rejection fails the run. When pg-parser gains coverage, tighten the
+/// numbers to the new table. A corpus or generator change re-baselines them,
+/// with the old and new table in the commit message.
+const RATCHET: [(Check, u64, u64, u64); 6] = [
+    (Check::Scan, 688, 0, 0),
+    (Check::SplitScanner, 680, 0, 0),
+    (Check::SplitParser, 271, 63, 0),
+    (Check::Parse, 260, 49, 6),
+    (Check::Plpgsql, 219, 11, 0),
+    (Check::Deparse, 266, 0, 0),
+];
+
 #[test]
 fn five_thousand_differential_mutations() {
     let mut generator = Generator::from_repo_corpus(DEFAULT_SEED).expect("all four seed families");
     assert!(generator.seed_count() > 100, "{}", generator.seed_count());
     let start = Instant::now();
     let (stats, findings) = campaign(&mut generator, Mode::All, |s| s.inputs >= 5_004);
-    println!("{}", stats.table(start.elapsed()));
+    let table = stats.table(start.elapsed());
+    println!("{table}");
     assert!(findings.is_empty(), "{}", findings.report(DEFAULT_SEED));
-    for check in Check::ALL {
+    for (check, equal, unsupported, known_gap) in RATCHET {
         let row = &stats.buckets[check as usize];
-        assert_eq!(row.iter().sum::<u64>(), 834, "{}", check.name());
-        // A real comparison happened, not only skips.
+        let name = check.name();
+        assert_eq!(row.iter().sum::<u64>(), 834, "{name}\n{table}");
         assert!(
-            row[Bucket::Equal as usize] > 100,
-            "{}: {row:?}",
-            check.name()
+            row[Bucket::Equal as usize] >= equal,
+            "{name}: accepted-both equal fell below {equal}\n{table}"
+        );
+        assert!(
+            row[Bucket::Unsupported as usize] <= unsupported,
+            "{name}: unsupported rose above {unsupported}\n{table}"
+        );
+        assert!(
+            row[Bucket::KnownGap as usize] <= known_gap,
+            "{name}: known-gap rose above {known_gap}\n{table}"
         );
     }
 }
@@ -81,6 +104,27 @@ fn every_check_compares_real_input() {
         check(Check::Plpgsql, "DO $$ BEGIN NULL; END $$;").ok(),
         Some(Bucket::Equal)
     );
+    // A mutual rejection is counted apart from an accepted comparison.
+    for which in TEXT_CHECKS {
+        assert_eq!(
+            check(which, "SELECT 'x").ok(),
+            Some(Bucket::Rejected),
+            "{}",
+            which.name()
+        );
+    }
+    for which in [Check::SplitParser, Check::Parse, Check::Plpgsql] {
+        assert_eq!(
+            check(which, "SELECT FROM;").ok(),
+            Some(Bucket::Rejected),
+            "{}",
+            which.name()
+        );
+    }
+    assert_eq!(
+        check(Check::SplitParser, "SELECT 1; SELECT 2").ok(),
+        Some(Bucket::Equal)
+    );
     assert_eq!(
         check(Check::Deparse, "SELECT FROM;").ok(),
         Some(Bucket::NotCandidate)
@@ -95,7 +139,9 @@ fn every_check_compares_real_input() {
 /// parse check must read it as the rejection it is and still compare.
 #[test]
 fn nul_rejection_is_a_compared_verdict() {
-    assert_eq!(check(Check::Parse, "SELECT 1\0").ok(), Some(Bucket::Equal));
+    for which in [Check::Parse, Check::SplitParser] {
+        assert_eq!(check(which, "SELECT 1\0").ok(), Some(Bucket::Rejected));
+    }
     assert!(pg_parser::parse("SELECT 1\0").is_err());
     assert_eq!(
         check(Check::Deparse, "SELECT 1\0").ok(),
@@ -482,6 +528,51 @@ fn known_gap_unary_minus_fold_still_reproduces() {
     // The same signature with a deep tree is proven depth, not the gap.
     let not = format!("SELECT {}true", "NOT ".repeat(max + 1));
     assert_eq!(check(Check::Parse, &not).ok(), Some(Bucket::Depth));
+    // A binary minus heads the run: `max + 1` signs are `max` unary ones.
+    let binary = |n: usize| format!("SELECT 1 {}1", "- ".repeat(n));
+    assert_eq!(
+        check(Check::Parse, &binary(max + 1)).ok(),
+        Some(Bucket::Equal)
+    );
+    assert_eq!(
+        check(Check::Parse, &binary(max + 2)).ok(),
+        Some(Bucket::KnownGap)
+    );
+}
+
+/// Only the known shape may enter [`Bucket::KnownGap`]. Here the oracle's tree
+/// is shallow, the brackets are within `max_depth`, and unbounded pg-parser
+/// returns the oracle's exact tree, yet pg-parser stops at `max_depth`. That is
+/// every condition of the known gap but its shape: the sign run is 150, not
+/// past `max_depth`. It is a premature depth limit, a `Mismatch` on every
+/// check that reaches parse.
+#[test]
+fn premature_depth_limit_outside_the_known_shape_is_a_mismatch() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    let sql = format!(
+        "SELECT {}{}1{}",
+        "(".repeat(150),
+        "- ".repeat(150),
+        ")".repeat(150)
+    );
+    assert!(pg_parser_oracle::bracket_depth(&sql).unwrap() <= max);
+    assert!(pg_query::parse(&sql).is_ok());
+    assert!(matches!(
+        pg_parser::parse(&sql),
+        Err(pg_parser::Error::RecursionLimit { .. })
+    ));
+    let unbounded = pg_parser::ParserOptions { max_depth: 1 << 16 };
+    let unbounded = pg_parser::parser::parse_with_options(&sql, unbounded).expect("unbounded");
+    let oracle = pg_query::parse(&sql).expect("oracle").protobuf;
+    pg_parser_oracle::compare_trees(&unbounded.protobuf, &oracle).expect("same tree");
+    for which in [Check::Parse, Check::SplitParser, Check::Plpgsql] {
+        let found = check(which, &sql).expect_err(which.name());
+        assert_eq!(found.bucket, Bucket::Mismatch, "{found}");
+        // PL/pgSQL gets no depth pass from parse, so it reports its own diff.
+        if which != Check::Plpgsql {
+            assert!(found.detail.contains("premature depth limit"), "{found}");
+        }
+    }
 }
 
 /// A depth limit on invalid input, which brackets alone cannot prove deep

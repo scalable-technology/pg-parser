@@ -96,8 +96,11 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Bucket {
-    /// Same tokens, statements or tree, or both reject.
+    /// Both accept, with the same tokens, statements, tree or JSON.
     Equal,
+    /// Both reject. Kept apart from `Equal`, so a run whose accepted
+    /// comparisons turn into mutual rejections shows it.
+    Rejected,
     /// Parse, split-parser and PL/pgSQL: pg-parser returned `Unsupported`, a grammar
     /// gap (rule 2 of [`crate::classify`]).
     Unsupported,
@@ -105,9 +108,11 @@ pub enum Bucket {
     /// [`depth_evidence`]) both reject and pg-parser, unbounded, rejects too.
     Depth,
     /// Parse, split-parser and PL/pgSQL: the one known parity gap, report jtlkpl. The oracle accepts
-    /// a shallow tree, pg-parser hits `max_depth`, and pg-parser unbounded
-    /// returns exactly the oracle's tree. `- - ... - 1` past `max_depth` is
-    /// the known shape: gram.y folds each minus into the constant.
+    /// a shallow tree, pg-parser hits `max_depth`, pg-parser unbounded
+    /// returns exactly the oracle's tree, and the input has the known shape:
+    /// a run of more than `max_depth` prefix signs on a numeric constant
+    /// ([`sign_run`]), `- - ... - 1`. gram.y folds each minus into the
+    /// constant. Any other premature depth limit is a `Mismatch`.
     KnownGap,
     /// Deparse only: the oracle rejects the input or it holds a statement
     /// other than SELECT, so there is no tree in the deparser's scope.
@@ -124,9 +129,10 @@ pub enum Bucket {
 }
 
 impl Bucket {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     pub const NAMES: [&'static str; Self::COUNT] = [
         "equal",
+        "rejected",
         "unsupported",
         "depth",
         "known-gap",
@@ -203,44 +209,27 @@ pub fn check(which: Check, sql: &str) -> Result<Bucket, Failure> {
     })
 }
 
+/// `Equal` when both accepted, `Rejected` when both rejected. Only called
+/// once the two verdicts are known to agree.
+fn agreed(accepted: bool) -> Bucket {
+    if accepted {
+        Bucket::Equal
+    } else {
+        Bucket::Rejected
+    }
+}
+
 fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
     let detail = match which {
-        Check::Scan => crate::diff_scan(sql).err(),
-        Check::SplitScanner => crate::diff_split(sql).detail,
-        Check::SplitParser => {
-            match (
-                pg_query::split_with_parser(sql),
-                pg_parser::split_with_parser(sql),
-            ) {
-                (Ok(oracle), Ok(pure)) if oracle == pure => None,
-                (Err(_), Err(_)) => None,
-                (Err(e), Ok(pure)) => {
-                    let detail = format!("FAIL-OPEN: oracle rejected ({e}), pure split {pure:?}");
-                    return Err(failure(which, sql, Bucket::FailOpen, detail));
-                }
-                // pg-parser rejects what the oracle splits: parse's buckets
-                // decide, statement by statement, whether that is allowed
-                // (`Unsupported`, proven `Depth`) or a failure.
-                (Ok(statements), Err(pe)) => {
-                    let mut allowed = None;
-                    for statement in statements {
-                        match check_inner(Check::Parse, statement) {
-                            Ok(Bucket::Equal) => {}
-                            Ok(bucket) => allowed = Some(bucket),
-                            Err(found) => {
-                                let detail = format!("statement {statement:?}: {}", found.detail);
-                                return Err(failure(which, sql, found.bucket, detail));
-                            }
-                        }
-                    }
-                    match allowed {
-                        Some(bucket) => return Ok(bucket),
-                        None => Some(format!("oracle split, pg_parser rejected: {pe}")),
-                    }
-                }
-                (oracle, pure) => Some(format!("parser slices: oracle={oracle:?}, pure={pure:?}")),
-            }
-        }
+        Check::Scan => match crate::diff_scan(sql) {
+            Ok(()) => return Ok(agreed(pg_parser::scan(sql).is_ok())),
+            Err(detail) => Some(detail),
+        },
+        Check::SplitScanner => match crate::diff_split(sql).detail {
+            None => return Ok(agreed(pg_parser::split_with_scanner(sql).is_ok())),
+            detail => detail,
+        },
+        Check::SplitParser => return check_split_parser(sql),
         Check::Parse => {
             let oracle = oracle_parse(sql).map(|tree| tree.protobuf);
             let pure = pg_parser::parse(sql).map(|tree| tree.protobuf);
@@ -250,7 +239,7 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
                 {
                     depth_evidence(sql, &oracle, detail)
                 }
-                Outcome::Equal => Ok(Bucket::Equal),
+                Outcome::Equal => Ok(agreed(pure.is_ok())),
                 Outcome::Unsupported => Ok(Bucket::Unsupported),
                 Outcome::Depth => Ok(Bucket::Depth),
                 Outcome::Mismatch(detail) => Err(failure(which, sql, Bucket::Mismatch, detail)),
@@ -288,7 +277,7 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
                 }
             }
             match crate::diff_plpgsql(sql) {
-                Ok(()) => None,
+                Ok(()) => return Ok(agreed(pure.is_ok())),
                 Err(detail) if detail.starts_with("FAIL-OPEN") => {
                     return Err(failure(which, sql, Bucket::FailOpen, detail));
                 }
@@ -324,6 +313,83 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
     }
 }
 
+/// `split_with_parser`. The reference's verdict is `Error::Split` (the error
+/// of its raw parse) or its refusal of a NUL byte; any other oracle error has
+/// no verdict and is an `OracleError`. A mutual rejection is `Rejected` only
+/// when pg-parser gives a verdict too (`Syntax`, lexer `Unterminated`).
+fn check_split_parser(sql: &str) -> Result<Bucket, Failure> {
+    use pg_parser::Error as E;
+    let which = Check::SplitParser;
+    let fail = |bucket, detail| Err(failure(which, sql, bucket, detail));
+    let oracle = match pg_query::split_with_parser(sql) {
+        Err(pg_query::Error::Conversion(e)) if sql.contains('\0') => {
+            Err(pg_query::Error::Split(format!("NUL byte rejected: {e}")))
+        }
+        Ok(statements) => Ok(statements),
+        Err(e @ pg_query::Error::Split(_)) => Err(e),
+        Err(e) => {
+            return fail(
+                Bucket::OracleError,
+                format!("oracle failed without a verdict: {e}"),
+            );
+        }
+    };
+    match (oracle, pg_parser::split_with_parser(sql)) {
+        (Ok(oracle), Ok(pure)) if oracle == pure => Ok(Bucket::Equal),
+        (Ok(oracle), Ok(pure)) => fail(
+            Bucket::Mismatch,
+            format!("parser slices: oracle={oracle:?}, pure={pure:?}"),
+        ),
+        (Err(e), Ok(pure)) => fail(
+            Bucket::FailOpen,
+            format!("FAIL-OPEN: oracle rejected ({e}), pure split {pure:?}"),
+        ),
+        (Err(_), Err(E::Syntax { .. } | E::Unterminated { .. })) => Ok(Bucket::Rejected),
+        // Parse's rule 2: a grammar gap is counted, never a matched rejection.
+        (Err(_), Err(E::Unsupported { .. })) => Ok(Bucket::Unsupported),
+        // A depth limit is no verdict of its own: parse of the whole input
+        // must prove it deep (`Depth`) or find a counted gap (`Unsupported`).
+        (Err(oe), Err(pe @ E::RecursionLimit { .. })) => match check_inner(Check::Parse, sql) {
+            Ok(bucket @ (Bucket::Depth | Bucket::Unsupported)) => Ok(bucket),
+            Ok(bucket) => fail(
+                Bucket::Mismatch,
+                format!(
+                    "oracle rejected ({oe}), pg_parser hit {pe}, parse says {}",
+                    bucket.name()
+                ),
+            ),
+            Err(found) => fail(found.bucket, format!("parse: {}", found.detail)),
+        },
+        (Err(oe), Err(pe)) => fail(
+            Bucket::Mismatch,
+            format!("oracle rejected ({oe}), pg_parser rejected without a SQL verdict: {pe}"),
+        ),
+        // pg-parser rejects what the oracle splits: parse's buckets decide,
+        // statement by statement, whether that is allowed (`Unsupported`,
+        // proven `Depth`, the known gap) or a failure.
+        (Ok(statements), Err(pe)) => {
+            let mut allowed = None;
+            for statement in statements {
+                match check_inner(Check::Parse, statement) {
+                    Ok(Bucket::Equal | Bucket::Rejected) => {}
+                    Ok(bucket) => allowed = Some(bucket),
+                    Err(found) => {
+                        let detail = format!("statement {statement:?}: {}", found.detail);
+                        return fail(found.bucket, detail);
+                    }
+                }
+            }
+            match allowed {
+                Some(bucket) => Ok(bucket),
+                None => fail(
+                    Bucket::Mismatch,
+                    format!("oracle split, pg_parser rejected: {pe}"),
+                ),
+            }
+        }
+    }
+}
+
 /// A `RecursionLimit` that [`crate::classify`] calls a mismatch: neither the
 /// oracle's tree nor the brackets prove the input deeper than `max_depth`.
 /// Brackets undercount (each `(SELECT` or binary `+` also costs a level), so
@@ -335,7 +401,9 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
 /// - the oracle rejects and unbounded pg-parser accepts: a fail-open that the
 ///   bound was hiding.
 /// - the oracle accepts and unbounded pg-parser returns its exact tree:
-///   [`Bucket::KnownGap`]. Any other result stays a mismatch.
+///   [`Bucket::KnownGap`] only when [`sign_run`] finds the known shape.
+///   Without it, the bound fired too early: a mismatch. Any other result
+///   stays a mismatch.
 fn depth_evidence(
     sql: &str,
     oracle: &Result<pg_query::protobuf::ParseResult, pg_query::Error>,
@@ -365,11 +433,95 @@ fn depth_evidence(
             "FAIL-OPEN: unbounded, pg_parser accepts".to_owned(),
         ),
         (Ok(tree), Ok(pure)) => match crate::compare_trees(&pure, tree) {
-            Ok(()) => Ok(Bucket::KnownGap),
+            Ok(()) => {
+                let max = pg_parser::ParserOptions::default().max_depth;
+                let run = sign_run(sql);
+                if run > max {
+                    Ok(Bucket::KnownGap)
+                } else {
+                    fail(
+                        Bucket::Mismatch,
+                        format!(
+                            "premature depth limit: unbounded, pg_parser returns the oracle's tree, and the longest prefix sign run on a constant is {run} (not past {max}, so not jtlkpl)"
+                        ),
+                    )
+                }
+            }
             Err(e) => fail(Bucket::Mismatch, format!("unbounded tree differs: {e}")),
         },
         (Ok(_), Err(e)) => fail(Bucket::Mismatch, format!("unbounded: {e}")),
     }
+}
+
+/// The longest run of prefix `-`/`+` tokens that ends on a numeric constant,
+/// in the oracle's tokens: the shape of the known gap (jtlkpl), `- - - 1`.
+/// When the token before a run can end an operand (`1 - - 1`), the run's
+/// first sign is binary and is not counted. Unscannable input has no run.
+fn sign_run(sql: &str) -> usize {
+    use pg_query::protobuf::{KeywordKind, ScanToken, Token};
+    let Ok(scanned) = pg_query::scan(sql) else {
+        return 0;
+    };
+    let is = |token: &ScanToken, kinds: &[Token]| kinds.iter().any(|k| token.token == *k as i32);
+    let sign = |token: &ScanToken| is(token, &[Token::Ascii45, Token::Ascii43]);
+    // Constants, names, `)`, `]`, any keyword that can be a name, and the
+    // reserved keywords that are values.
+    let ends_operand = |token: &ScanToken| {
+        is(
+            token,
+            &[
+                Token::Iconst,
+                Token::Fconst,
+                Token::Sconst,
+                Token::Usconst,
+                Token::Bconst,
+                Token::Xconst,
+                Token::Ident,
+                Token::Uident,
+                Token::Param,
+                Token::Ascii41,
+                Token::Ascii93,
+                Token::NullP,
+                Token::TrueP,
+                Token::FalseP,
+                Token::EndP,
+                Token::CurrentCatalog,
+                Token::CurrentDate,
+                Token::CurrentRole,
+                Token::CurrentTime,
+                Token::CurrentTimestamp,
+                Token::CurrentUser,
+                Token::Localtime,
+                Token::Localtimestamp,
+                Token::SessionUser,
+                Token::User,
+            ],
+        ) || !matches!(
+            token.keyword_kind(),
+            KeywordKind::NoKeyword | KeywordKind::ReservedKeyword
+        )
+    };
+    let tokens = &scanned.tokens;
+    let mut longest = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        if !sign(&tokens[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while tokens.get(i).is_some_and(sign) {
+            i += 1;
+        }
+        let binary = start > 0 && ends_operand(&tokens[start - 1]);
+        if tokens
+            .get(i)
+            .is_some_and(|token| is(token, &[Token::Iconst, Token::Fconst]))
+        {
+            longest = longest.max(i - start - usize::from(binary));
+        }
+    }
+    longest
 }
 
 /// Whether `pg_query::parse_plpgsql(sql)` would abort the process. The
