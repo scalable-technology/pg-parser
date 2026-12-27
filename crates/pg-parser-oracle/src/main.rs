@@ -5,10 +5,14 @@
 //!   pg-parser-oracle dump-ast <sql>
 //!   pg-parser-oracle dump-plpgsql <sql>
 //!   pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]
+//!   pg-parser-oracle fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse]
 //!
 //! `--mode parse` sorts every unit into a bucket (see
 //! `pg_parser_oracle::classify`) and, with `--baseline`, requires the
 //! unsupported count to equal the one integer in that file.
+//!
+//! `fuzz` runs the differential fuzzer (`pg_parser_oracle::fuzz`) for N
+//! seconds and exits 1 on the first panic, mismatch or fail-open.
 
 use std::env;
 use std::fs;
@@ -95,7 +99,8 @@ impl ParseBuckets {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]"
+        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]\n  pg-parser-oracle {}",
+        pg_parser_oracle::fuzz::USAGE
     );
     process::exit(2);
 }
@@ -294,6 +299,19 @@ fn main() {
                 eprintln!("ERR check: 0 blocks collected, nothing was compared");
             }
             if path_failed || read_failed || baseline_failed || total == 0 || passed != total {
+                process::exit(1);
+            }
+        }
+        "fuzz" => {
+            let options = match pg_parser_oracle::fuzz::parse_args(&args[1..]) {
+                Ok(options) => options,
+                Err(e) => {
+                    eprintln!("ERR fuzz: {e}");
+                    usage();
+                }
+            };
+            if let Err(e) = pg_parser_oracle::fuzz::run(&options) {
+                eprintln!("{e}");
                 process::exit(1);
             }
         }
