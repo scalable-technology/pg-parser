@@ -23,7 +23,7 @@
 //! here before it can overflow 256 KiB. [`measure_ddl_shape_stacks`]
 //! (ignored) prints the smallest stack each shape needs.
 //!
-//! Measured (aarch64 macOS, 16 KiB pages, rustc 1.100, at the M4a review
+//! Measured (aarch64 macOS, 16 KiB pages, rustc 1.100, 2026-12-26, at the M4a review
 //! fix), the smallest 4 KiB step that every shape fits at 256 and 257
 //! levels: debug 196 KiB (the `SELECT` baseline 164 KiB; before the fix
 //! the `ALTER TABLE ... ADD` shapes needed 244 KiB, and with one reader,
