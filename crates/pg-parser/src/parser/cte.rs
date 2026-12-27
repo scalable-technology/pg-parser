@@ -41,7 +41,7 @@ impl<'a> Parser<'a> {
 
     /// The bodies of CTEs take PreparableStmt, which excludes utility and DDL.
     #[inline(never)]
-    fn read_preparable(&mut self) -> Result<Box<Node>> {
+    pub(super) fn read_preparable(&mut self) -> Result<Box<Node>> {
         let token = self.peek().ok_or_else(|| self.syntax(None))?;
         match stmt_start(token) {
             Some(Start::Select) if !is_with(token) => self.read_query(),

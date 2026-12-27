@@ -327,11 +327,7 @@ impl<'a> Parser<'a> {
         } else {
             sql
         };
-        match crate::parse(sql) {
-            Ok(_) => Ok(()),
-            Err(Error::Unsupported { .. }) => super::sql::check_unsupported(sql),
-            Err(error) => Err(error),
-        }
+        crate::parse(sql).map(|_| ())
     }
 
     fn expr(&mut self, sql: &str, mode: i64) -> Result<J> {

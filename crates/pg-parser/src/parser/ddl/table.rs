@@ -1,7 +1,6 @@
-//! Table statements (M4a-4): `CREATE [TEMP|UNLOGGED] TABLE` (not `CREATE
-//! TABLE ... AS`, which is Wave 2), `CREATE FOREIGN TABLE`, and `ALTER
-//! [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW`: columns,
-//! constraints, identity and generated columns, partitions.
+//! Table statements: `CREATE [TEMP|UNLOGGED] TABLE`, `CREATE FOREIGN TABLE`,
+//! `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, and `ALTER [MATERIALIZED] VIEW`.
+//! Views and `CREATE TABLE ... AS` use the readers in view.rs.
 //!
 //! Files: this one holds the entry the router calls, `CreateStmt`,
 //! `CreateForeignTableStmt` and the partition clauses (`PartitionSpec`,
@@ -25,10 +24,7 @@
 //!   (parser/ddl/seqopt.rs). `ALTER SEQUENCE ... alter_table_cmds`
 //!   (parser/ddl/schema_obj.rs) reads its commands here too.
 //!
-//! **Unsupported** (fail closed): `CREATE TABLE ... AS` and `... EXECUTE`
-//! (Wave 2: any `CREATE TABLE` whose name is followed by neither `(`, `OF`
-//! nor `PARTITION`, or by a `(` list of bare column names); `EXCLUDE`
-//! constraints; a `PARTITION BY` element that is a function call
+//! **Unsupported** (fail closed): `EXCLUDE` constraints; a `PARTITION BY` element that is a function call
 //! (`func_expr_windowless`); `ALTER ... ALL IN TABLESPACE`.
 
 #[path = "table_alter.rs"]
@@ -47,7 +43,7 @@ use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
     node, CreateForeignTableStmt, CreateStmt, Node, OnCommitAction, PartitionBoundSpec,
-    PartitionElem, PartitionSpec, PartitionStrategy, Token as PgToken, TypeName,
+    PartitionElem, PartitionSpec, PartitionStrategy, RangeVar, Token as PgToken, TypeName,
 };
 
 impl Parser<'_> {
@@ -70,11 +66,21 @@ impl Parser<'_> {
     /// the oracle's syntax error at the object keyword (`CREATE OR REPLACE
     /// TABLE t (a int)` at `TABLE`, `CREATE TEMP FOREIGN TABLE` at
     /// `FOREIGN`).
+    #[inline(never)]
     fn table_create_table(&mut self) -> Result<Node> {
         let head = self.read_create_head();
         let Some(object) = self.peek() else {
             return Err(self.syntax(None));
         };
+        match head.object {
+            Some(PgToken::View | PgToken::Recursive) => {
+                return self.parse_create_view(head.persistence.unwrap_or("p"), head.or_replace);
+            }
+            Some(PgToken::Materialized) if !head.or_replace && head.persistence != Some("t") => {
+                return self.parse_create_matview(head.persistence.unwrap_or("p"));
+            }
+            _ => {}
+        }
         let foreign = is_keyword(object, PgToken::Foreign);
         if head.or_replace || (foreign && head.persistence.is_some()) {
             return Err(self.syntax(Some(object)));
@@ -85,8 +91,15 @@ impl Parser<'_> {
             return self.table_create_foreign_table();
         }
         self.expect_kw(PgToken::Table)?;
-        self.table_create_stmt(head.persistence.unwrap_or("p"))
-            .map(|stmt| node_of(node::Node::CreateStmt(*stmt)))
+        let (relation, if_not_exists) = self.read_table_target(head.persistence.unwrap_or("p"))?;
+        if self.at_regular_table_body() {
+            return self
+                .table_create_stmt(relation, if_not_exists)
+                .map(create_table_node);
+        }
+        let stmt = self.read_create_table_as(relation, if_not_exists)?;
+        self.finish_stmt()?;
+        Ok(*stmt)
     }
 
     /// `CreateStmt` (gram.y 3568) after `CREATE OptTemp TABLE`, with
@@ -100,31 +113,23 @@ impl Parser<'_> {
     ///   OptTypedTableElementList PartitionBoundSpec OptPartitionSpec ...`
     ///   (`inhRelations` the parent, `partbound`).
     ///
-    /// `CREATE TABLE ... AS` and `... AS EXECUTE` (`create_as_target`,
-    /// gram.y 4625: `qualified_name opt_column_list
-    /// table_access_method_clause OptWith OnCommitOption OptTableSpace
-    /// AS ...`) are Wave 2: a name followed by anything but `(`, `OF` or
-    /// `PARTITION`, or by `(` and a bare column name and `,` or `)` (its
-    /// `opt_column_list`; `CREATE TABLE t (a)` is the oracle's error at the
-    /// end, which is no `CreateStmt` either), is Unsupported there.
-    ///
     /// Built in place on the heap, the clauses after the elements in a
     /// frame of their own ([`Parser::table_create_stmt_tail`]): this frame
     /// is under every expression of the elements (parser/ddl/mod.rs,
     /// "Stack").
-    fn table_create_stmt(&mut self, persistence: &str) -> Result<Box<CreateStmt>> {
+    #[inline(never)]
+    fn table_create_stmt(
+        &mut self,
+        relation: RangeVar,
+        if_not_exists: bool,
+    ) -> Result<Box<CreateStmt>> {
         let mut stmt: Box<CreateStmt> = Box::default();
-        stmt.if_not_exists = self.parse_opt_if_not_exists()?;
-        let mut relation = self.parse_qualified_name()?;
-        relation.relpersistence = persistence.into();
+        stmt.if_not_exists = if_not_exists;
         stmt.relation = Some(relation);
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
         };
         match token.kind {
-            TokenKind::LParen if self.table_at_ctas_column_list() => {
-                return Err(self.unsupported(token, "CREATE TABLE AS"));
-            }
             TokenKind::LParen => {
                 stmt.table_elts = self.table_element_list()?;
                 stmt.inh_relations = self.table_opt_inherit()?;
@@ -145,7 +150,7 @@ impl Parser<'_> {
                 stmt.table_elts = self.table_opt_typed_table_element_list()?;
                 stmt.partbound = Some(self.table_partition_bound_spec()?);
             }
-            _ => return Err(self.unsupported(token, "CREATE TABLE AS")),
+            _ => return Err(self.syntax(Some(token))),
         }
         self.table_create_stmt_tail(&mut stmt)?;
         Ok(stmt)
@@ -166,14 +171,23 @@ impl Parser<'_> {
         self.finish_stmt()
     }
 
-    /// Whether the cursor (a `(`) starts `create_as_target`'s
-    /// `opt_column_list`: a `ColId` then `,` or `)`. No `TableElement` is
-    /// a lone name (a `columnDef` has a `Typename`).
-    fn table_at_ctas_column_list(&self) -> bool {
-        self.peek_nth(1).is_some_and(|t| is_col_id(&t.kind))
-            && self
-                .peek_nth(2)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Comma | TokenKind::RParen))
+    /// A regular table starts with `OF`, `PARTITION OF`, or a list of table
+    /// elements. In a CTAS column list, the first name is followed by a
+    /// comma or close parenthesis. A regular column needs a type there.
+    fn at_regular_table_body(&self) -> bool {
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::LParen) => {
+                !(self.peek_nth(1).is_some_and(|t| is_col_id(&t.kind))
+                    && self
+                        .peek_nth(2)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::Comma | TokenKind::RParen)))
+            }
+            _ => {
+                self.at_keyword(PgToken::Of)
+                    || (self.at_keyword(PgToken::Partition)
+                        && keyword_id(self.peek_nth(1)) == Some(PgToken::Of))
+            }
+        }
     }
 
     /// `CreateForeignTableStmt` (gram.y 5555) after `CREATE FOREIGN
@@ -228,7 +242,7 @@ impl Parser<'_> {
     }
 
     /// `table_access_method_clause: USING name | EMPTY` (gram.y 4548).
-    fn table_access_method_clause(&mut self) -> Result<String> {
+    pub(super) fn table_access_method_clause(&mut self) -> Result<String> {
         if self.eat_keyword(PgToken::Using) {
             return self.parse_col_id();
         }
@@ -238,7 +252,7 @@ impl Parser<'_> {
     /// `OptWith: WITH reloptions | WITHOUT OIDS | EMPTY` (gram.y 4554).
     /// `WITH` followed by `TIME` or `ORDINALITY` is `WITH_LA`, which
     /// nothing here takes.
-    fn table_opt_with(&mut self) -> Result<Vec<Node>> {
+    pub(super) fn table_opt_with(&mut self) -> Result<Vec<Node>> {
         if self.eat_keyword(PgToken::With) {
             return self.parse_reloptions();
         }
@@ -250,7 +264,7 @@ impl Parser<'_> {
 
     /// `OnCommitOption` (gram.y 4560): `ON COMMIT DROP`, `ON COMMIT
     /// DELETE_P ROWS`, `ON COMMIT PRESERVE ROWS`, or `ONCOMMIT_NOOP`.
-    fn table_on_commit_option(&mut self) -> Result<OnCommitAction> {
+    pub(super) fn table_on_commit_option(&mut self) -> Result<OnCommitAction> {
         if !self.eat_keyword(PgToken::On) {
             return Ok(OnCommitAction::OncommitNoop);
         }
@@ -399,14 +413,14 @@ impl Parser<'_> {
             Some(PgToken::InP) => {
                 self.bump();
                 bound.strategy = "l".into();
-                bound.listdatums = self.table_paren_expr_list()?;
+                bound.listdatums = self.parse_paren_expr_list()?;
             }
             Some(PgToken::From) => {
                 self.bump();
                 bound.strategy = "r".into();
-                bound.lowerdatums = self.table_paren_expr_list()?;
+                bound.lowerdatums = self.parse_paren_expr_list()?;
                 self.expect_kw(PgToken::To)?;
-                bound.upperdatums = self.table_paren_expr_list()?;
+                bound.upperdatums = self.parse_paren_expr_list()?;
             }
             _ => return Err(self.syntax(Some(kind))),
         }
@@ -473,25 +487,11 @@ impl Parser<'_> {
             None => Ok(()),
         }
     }
+}
 
-    /// `'(' expr_list ')'` at the cursor: one `a_expr` per item. A token
-    /// after an item that is neither `,` nor `)` is
-    /// [`Parser::expr_follow_error`]'s.
-    fn table_paren_expr_list(&mut self) -> Result<Vec<Node>> {
-        self.expect_token(TokenKind::LParen)?;
-        let mut list = Vec::new();
-        loop {
-            list.push(*self.parse_expr()?);
-            match self.peek() {
-                Some(t) if t.kind == TokenKind::Comma => self.bump(),
-                Some(t) if t.kind == TokenKind::RParen => {
-                    self.bump();
-                    return Ok(list);
-                }
-                t => return Err(self.expr_follow_error(t)),
-            }
-        }
-    }
+#[inline(never)]
+fn create_table_node(stmt: Box<CreateStmt>) -> Node {
+    node_of(node::Node::CreateStmt(*stmt))
 }
 
 /// A tree location back to a byte offset (for an error at it).

@@ -77,7 +77,7 @@ fn constants_cannot_be_query_for_destinations() {
 }
 
 #[test]
-fn statement_fallback_rejects_invalid_starts_and_plpgsql_tokens() {
+fn statements_reject_invalid_starts_and_plpgsql_tokens() {
     rejects_bodies(&[
         ("bare identifier", "BEGIN foobar; END"),
         (
@@ -134,7 +134,7 @@ fn statement_fallback_rejects_invalid_starts_and_plpgsql_tokens() {
 }
 
 #[test]
-fn unsupported_queries_still_reject_incomplete_clauses_and_operands() {
+fn embedded_queries_reject_incomplete_clauses_and_operands() {
     rejects_bodies(&[
         ("ORDER BY", "BEGIN PERFORM 1 FROM t ORDER BY; END"),
         ("GROUP BY", "BEGIN PERFORM 1 FROM t GROUP BY; END"),
@@ -159,6 +159,45 @@ fn unsupported_queries_still_reject_incomplete_clauses_and_operands() {
     ));
     accepts(&routine(
         "BEGIN PERFORM t.limit AS using FROM t; PERFORM c FROM t WHERE c = by; END",
+    ));
+}
+
+#[test]
+fn embedded_sql_uses_the_sql_parser_verdict() {
+    rejects_bodies(&[
+        (
+            "trailing INSERT token",
+            "BEGIN INSERT INTO t VALUES (1) GARBAGE; END",
+        ),
+        (
+            "trailing CREATE TABLE token",
+            "BEGIN CREATE TABLE t (a int) GARBAGE; END",
+        ),
+        (
+            "extra FROM token",
+            "BEGIN SELECT 1 FROM t GARBAGE EXTRA; END",
+        ),
+        (
+            "extra token in IF query",
+            "BEGIN IF x FROM t GARBAGE EXTRA THEN NULL; END IF; END",
+        ),
+    ]);
+    // GARBAGE alone is a valid bare relation alias.
+    accepts(&routine("BEGIN SELECT 1 FROM t GARBAGE; END"));
+    accepts(&routine("BEGIN IF x FROM t GARBAGE THEN NULL; END IF; END"));
+    accepts(&routine(
+        "BEGIN CREATE VIEW v AS SELECT 1; CREATE TABLE t AS SELECT 1; EXPLAIN SELECT 1; END",
+    ));
+    accepts("CREATE TABLE t (a int); DO $$ BEGIN NULL; END $$");
+}
+
+#[test]
+fn unbuilt_embedded_sql_propagates_unsupported() {
+    let sql = routine("BEGIN CREATE RULE r AS ON INSERT TO t DO NOTHING; END");
+    assert!(pg_query::parse_plpgsql(&sql).is_ok());
+    assert!(matches!(
+        pg_parser::parse_plpgsql(&sql),
+        Err(pg_parser::Error::Unsupported { .. })
     ));
 }
 

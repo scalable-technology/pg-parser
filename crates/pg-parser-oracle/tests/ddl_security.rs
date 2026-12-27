@@ -176,6 +176,15 @@ fn security_trees_match_the_oracle() {
         ("ALTER ROLE a WITH rename", 0),
         ("CREATE POLICY p ON t USING (a) ; CREATE POLICY q ON t", 2),
         ("CREATE POLICY p ON t AS U&\"\\0070ermissive\"", 1),
+        ("CREATE POLICY p ON t USING (a IN (SELECT b FROM c))", 1),
+        (
+            "CREATE POLICY p ON t USING (EXISTS (SELECT 1 FROM u WHERE u.id = t.id))",
+            1,
+        ),
+        (
+            "ALTER POLICY p ON t WITH CHECK (a = (SELECT max(b) FROM c))",
+            1,
+        ),
         ("CREATE POLICY p ON t TO \"none\"", 0),
         ("ALTER POLICY p ON t RENAME TO \"Q\"", 1),
         ("DROP POLICY p ON t RESTRICT", 1),
@@ -214,9 +223,6 @@ fn unbuilt_security_forms_are_unsupported() {
         "ALTER USER MAPPING FOR a SERVER s OPTIONS (SET x 'y')",
         "DROP USER MAPPING FOR a SERVER s",
         "DROP USER MAPPING IF EXISTS FOR a SERVER s",
-        "CREATE POLICY p ON t USING (a IN (SELECT b FROM c))",
-        "CREATE POLICY p ON t USING (EXISTS (SELECT 1 FROM u WHERE u.id = t.id))",
-        "ALTER POLICY p ON t WITH CHECK (a = (SELECT max(b) FROM c))",
     ] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");

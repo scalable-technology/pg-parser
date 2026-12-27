@@ -836,7 +836,7 @@ impl Parser<'_> {
     /// of input or `;` in a statement, the subquery's `)` in one
     /// ([`Parser::closes_subquery`]).
     fn ends_from_list(&self, token: Option<&Token>) -> bool {
-        if token.is_some_and(is_select_clause) {
+        if token.is_some_and(|t| is_select_clause(t) || self.ends_query_suffix(t)) {
             return true;
         }
         match self.subquery {

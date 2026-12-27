@@ -4,7 +4,6 @@ mod envelope;
 mod json;
 mod parse;
 mod scan;
-mod sql;
 
 use crate::Result;
 use json::{Arena, J};
@@ -28,8 +27,7 @@ impl PlPgSqlFunction {
 /// Parse each function, procedure, or anonymous block in the SQL input.
 ///
 /// Compound statements may nest up to 256 levels. SQL expressions and
-/// statements are retained as source text. The available SQL grammar
-/// validates them, with unsupported grammar left as source text.
+/// statements are retained as source text and validated by [`crate::parse`].
 pub fn parse_plpgsql(sql: &str) -> Result<Vec<PlPgSqlFunction>> {
     crate::input::reject_oversized(sql)?;
     crate::input::reject_nul(sql)?;

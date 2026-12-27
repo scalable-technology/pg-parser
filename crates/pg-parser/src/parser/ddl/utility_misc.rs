@@ -1,21 +1,25 @@
 //! The small utility statements (M4a-1): `LISTEN`, `UNLISTEN`, `NOTIFY`
 //! (gram.y 10937 to 10975), `LOAD` (gram.y 11260), `CHECKPOINT` (gram.y
 //! 2017), `DO` (gram.y 9037), `CALL` (gram.y 1159), `DEALLOCATE` (gram.y
-//! 12086), `CLOSE` (gram.y 3299), and `FETCH` and `MOVE` (gram.y 7362).
+//! 12086), `CLOSE` (gram.y 3299), `FETCH` and `MOVE` (gram.y 7362), and
+//! `EXPLAIN`, `PREPARE` and `EXECUTE` (gram.y 11941 to 12076).
 //!
 //! The trees are the oracle's (`dump-ast`).
 
 use crate::error::Result;
 use crate::lexer::TokenKind;
-use crate::parser::ddl::common::{def_elem_node, keyword_id, make_def_elem, string_node};
+use crate::parser::cte::is_with;
+use crate::parser::ddl::common::{
+    def_elem_node, keyword_id, make_def_elem, node_of, string_node, type_name_node,
+};
 use crate::parser::expr::{class, Class};
 use crate::parser::indirection::is_star;
 use crate::parser::names::is_col_id;
 use crate::parser::{offset_i32, Parser};
 use crate::protobuf::{
     node, CallStmt, CheckPointStmt, ClosePortalStmt, CoercionForm, DeallocateStmt, DoStmt,
-    FetchDirection, FetchStmt, ListenStmt, LoadStmt, Node, NotifyStmt, Token as PgToken,
-    UnlistenStmt,
+    ExecuteStmt, ExplainStmt, FetchDirection, FetchStmt, ListenStmt, LoadStmt, Node, NotifyStmt,
+    PrepareStmt, Token as PgToken, UnlistenStmt,
 };
 
 /// `FETCH_ALL` (`LONG_MAX`, PostgreSQL's `parsenodes.h`): `howMany` of
@@ -34,6 +38,133 @@ enum Count {
 }
 
 impl<'a> Parser<'a> {
+    #[inline(never)]
+    pub(super) fn parse_explain_stmt(&mut self) -> Result<Node> {
+        self.expect_kw(PgToken::Explain)?;
+        let options = self.read_explain_options()?;
+        let query = self.read_explainable()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::ExplainStmt(Box::new(ExplainStmt {
+            query: Some(query),
+            options,
+        }))))
+    }
+
+    fn read_explain_options(&mut self) -> Result<Vec<Node>> {
+        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen)
+            && !self.explain_starts_parenthesized_select()
+        {
+            return self.parse_paren_utility_options();
+        }
+        let mut options = Vec::new();
+        if matches!(
+            keyword_id(self.peek()),
+            Some(PgToken::Analyze | PgToken::Analyse)
+        ) {
+            let location = self.cursor_location()?;
+            self.bump();
+            options.push(def_elem_node(make_def_elem(
+                "analyze".into(),
+                None,
+                location,
+            )));
+        }
+        if self.at_keyword(PgToken::Verbose) {
+            let location = self.expect_kw(PgToken::Verbose)?;
+            options.push(def_elem_node(make_def_elem(
+                "verbose".into(),
+                None,
+                location,
+            )));
+        }
+        Ok(options)
+    }
+
+    /// SELECT, TABLE and WITH cannot name an option. VALUES can, so
+    /// distinguish its query form by the opening parenthesis of its row.
+    fn explain_starts_parenthesized_select(&self) -> bool {
+        let next = self.peek_nth(1);
+        next.is_some_and(|t| t.kind == TokenKind::LParen || is_with(t))
+            || matches!(keyword_id(next), Some(PgToken::Select | PgToken::Table))
+            || (keyword_id(next) == Some(PgToken::Values)
+                && self
+                    .peek_nth(2)
+                    .is_some_and(|t| t.kind == TokenKind::LParen))
+    }
+
+    #[inline(never)]
+    fn read_explainable(&mut self) -> Result<Box<Node>> {
+        match keyword_id(self.peek()) {
+            Some(PgToken::Create) => self.read_explain_create(),
+            Some(PgToken::Refresh) => self.parse_refresh_mat_view().map(Box::new),
+            Some(PgToken::Execute) => self.read_execute(),
+            Some(PgToken::Declare) => Err(self.unsupported_here("DECLARE CURSOR")),
+            _ => self.read_prepared_query(),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_prepare_stmt(&mut self) -> Result<Node> {
+        self.expect_kw(PgToken::Prepare)?;
+        let name = self.parse_col_id()?;
+        let argtypes = self.read_prepare_types()?;
+        self.expect_kw(PgToken::As)?;
+        let query = self.read_prepared_query()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::PrepareStmt(Box::new(PrepareStmt {
+            name,
+            argtypes,
+            query: Some(query),
+        }))))
+    }
+
+    #[inline(never)]
+    fn read_prepare_types(&mut self) -> Result<Vec<Node>> {
+        let mut types = Vec::new();
+        if self.eat_kind(TokenKind::LParen) {
+            loop {
+                types.push(type_name_node(self.parse_typename()?));
+                if !self.eat_kind(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_token(TokenKind::RParen)?;
+        }
+        Ok(types)
+    }
+
+    /// PreparableStmt also forms the query and DML branches of ExplainableStmt.
+    #[inline(never)]
+    fn read_prepared_query(&mut self) -> Result<Box<Node>> {
+        match self.peek().filter(|t| is_with(t)) {
+            Some(with) => self.parse_with_stmt(with),
+            None => self.read_preparable(),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_execute_stmt(&mut self) -> Result<Node> {
+        let stmt = self.read_execute()?;
+        self.finish_stmt()?;
+        Ok(*stmt)
+    }
+
+    /// The EXECUTE form shared by standalone SQL, EXPLAIN and CTAS.
+    #[inline(never)]
+    pub(in crate::parser::ddl) fn read_execute(&mut self) -> Result<Box<Node>> {
+        self.expect_kw(PgToken::Execute)?;
+        let name = self.parse_col_id()?;
+        let params = if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            self.parse_paren_expr_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(Box::new(node_of(node::Node::ExecuteStmt(ExecuteStmt {
+            name,
+            params,
+        }))))
+    }
+
     /// One of this file's statements at the cursor (its first keyword),
     /// built whole.
     pub(in crate::parser) fn parse_misc_utility_stmt(&mut self) -> Result<Node> {

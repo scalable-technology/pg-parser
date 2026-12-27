@@ -406,9 +406,7 @@ fn utility_trees_match_the_oracle() {
     }
 }
 
-/// What this slice leaves Unsupported (valid PostgreSQL, so Unsupported is
-/// the only correct rejection): COMMENT ON AGGREGATE and OPERATOR, CALL of
-/// the function `operator`, and `PREPARE transaction AS ...`.
+/// These unbuilt utility forms are valid PostgreSQL and return Unsupported.
 #[test]
 fn unbuilt_utility_forms_are_unsupported() {
     for sql in [
@@ -416,8 +414,6 @@ fn unbuilt_utility_forms_are_unsupported() {
         "COMMENT ON OPERATOR + (int, int) IS 'x'",
         "COMMENT ON OPERATOR class.+ (int, int) IS 'x'",
         "CALL operator(1)",
-        "PREPARE transaction AS SELECT 1",
-        "PREPARE transaction (int) AS SELECT 1",
     ] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");

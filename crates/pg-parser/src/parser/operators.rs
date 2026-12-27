@@ -1920,6 +1920,7 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.pos + 1).is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || matches!(t.kind, TokenKind::Keyword { token: id, .. } if SELECT_CLAUSES.contains(&id))
+                || self.ends_query_suffix(t)
                 || (self.subquery == Some(self.depth) && self.closes_subquery(t))
         })
     }

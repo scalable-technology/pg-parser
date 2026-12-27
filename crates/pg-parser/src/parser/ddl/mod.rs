@@ -10,7 +10,7 @@
 //! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT` |
 //! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`; not `SECURITY LABEL` or user mappings |
 //! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, the other catalog objects, every generic `DROP` |
-//! | table | `table.rs`, `table_column.rs`, `table_alter.rs` | `CREATE [FOREIGN] TABLE` (no `AS`), columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
+//! | table | `table.rs`, `table_column.rs`, `table_alter.rs`, `view.rs` | tables, views, materialized views, `CREATE TABLE AS`, columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
 //! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs` | functions, procedures, triggers, event triggers, `ALTER`/`DROP` of routines, languages, triggers and rules; not aggregates, operators, casts, transforms, `CREATE LANGUAGE`, `CREATE RULE` |
 //!
 //! Shared helpers: `common.rs` (tokens, names, `RangeVar`, `RoleSpec`,
@@ -29,9 +29,7 @@
 //! The router only peeks. Each family's entry function starts with the
 //! cursor at the statement's first token, so it reads its own keywords
 //! (with [`Parser::read_create_head`] for `CREATE`). What no family owns is
-//! [`Error::Unsupported`] at the first token: `VIEW`, `MATERIALIZED VIEW`,
-//! `CREATE TABLE ... AS`, `EXPLAIN`, `COPY`, `PREPARE`, `EXECUTE`,
-//! `DECLARE`, DML, and every other statement that holds a `SELECT` (Wave 2).
+//! [`crate::Error::Unsupported`] at the first token, for example `COPY`.
 //!
 //! **The fail-closed contract.** A statement parser returns `Ok` only with
 //! the cursor at the `;` that ends the statement or at the end of input.
@@ -81,6 +79,7 @@ mod set;
 mod signature;
 mod table;
 mod utility;
+mod view;
 
 #[cfg(test)]
 mod tests;
@@ -117,6 +116,7 @@ impl<'a> Parser<'a> {
             Some(Family::SchemaObj) => self.parse_schema_obj_stmt(),
             Some(Family::Table) => self.parse_table_stmt(),
             Some(Family::Routine) => self.parse_routine_stmt(),
+            None if keyword_at(Some(token)).is_none() => Err(self.syntax(Some(token))),
             None => Err(self.unsupported(token, "statement")),
         };
         self.ddl_stmt_end(stmt)
@@ -181,10 +181,10 @@ impl<'a> Parser<'a> {
             | PgToken::Fetch
             | PgToken::Move
             | PgToken::Reindex
-            | PgToken::Cluster => Some(Family::Utility),
-            // `PREPARE TRANSACTION 'gid'` is a TransactionStmt; `PREPARE
-            // name AS ...` holds a statement (Wave 2).
-            PgToken::Prepare if next() == Some(PgToken::Transaction) => Some(Family::Utility),
+            | PgToken::Cluster
+            | PgToken::Explain
+            | PgToken::Prepare
+            | PgToken::Execute => Some(Family::Utility),
             _ => None,
         }
     }
@@ -203,7 +203,7 @@ fn keyword_at(token: Option<&Token>) -> Option<PgToken> {
 fn create_family(object: Option<PgToken>, next: Option<PgToken>) -> Option<Family> {
     use PgToken as T;
     Some(match object? {
-        T::Table => Family::Table,
+        T::Table | T::View | T::Recursive | T::Materialized | T::Local | T::Global => Family::Table,
         T::Foreign if next == Some(T::Table) => Family::Table,
         T::Foreign => Family::SchemaObj,
         T::Function
@@ -238,7 +238,6 @@ fn create_family(object: Option<PgToken>, next: Option<PgToken>) -> Option<Famil
         | T::Subscription
         | T::Tablespace
         | T::Database => Family::SchemaObj,
-        // VIEW, MATERIALIZED VIEW, RECURSIVE VIEW and ASSERTION: Wave 2.
         _ => return None,
     })
 }

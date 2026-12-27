@@ -192,21 +192,10 @@ fn table_negatives_are_syntax_errors_in_both() {
     }
 }
 
-/// What the slice leaves Unsupported is valid PostgreSQL: Unsupported is
-/// the only correct rejection, never Ok, never Syntax. The sequence
-/// options wait on parser/ddl/seqopt.rs (the schema_obj slice): after the
-/// merge these must become equal trees (the integrator re-checks them).
+/// These unbuilt table forms are valid PostgreSQL and return Unsupported.
 #[test]
 fn unbuilt_table_shapes_are_unsupported() {
     for sql in [
-        // CREATE TABLE ... AS / EXECUTE: Wave 2.
-        "CREATE TABLE t AS SELECT 1",
-        "CREATE TABLE t (a, b) AS SELECT 1, 2",
-        "CREATE TABLE t (a) WITH (fillfactor = 1) AS SELECT 1",
-        "CREATE TEMP TABLE t ON COMMIT DROP AS SELECT 1",
-        "CREATE TABLE IF NOT EXISTS t USING heap AS SELECT 1",
-        "CREATE TABLE t TABLESPACE x AS SELECT 1",
-        "CREATE TABLE t AS EXECUTE p",
         // EXCLUDE constraints.
         "CREATE TABLE t (a int, EXCLUDE USING gist (a WITH =))",
         "CREATE TABLE t (EXCLUDE (a WITH =))",

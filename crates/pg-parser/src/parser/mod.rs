@@ -260,6 +260,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
         c_expr_at: None,
         json_query: None,
         insert_source: None,
+        query_with_suffix: None,
         assignment_copies: 0,
         last_operand: (usize::MAX, usize::MAX),
         last_cast: usize::MAX,
@@ -403,6 +404,8 @@ struct Parser<'a> {
     json_query: Option<usize>,
     /// Depth of the INSERT source whose SELECT may end at ON or RETURNING.
     insert_source: Option<usize>,
+    /// Depth of a view or CTAS query that can end at a WITH suffix.
+    query_with_suffix: Option<usize>,
     /// Estimated bytes added by copying multi-column assignment sources.
     assignment_copies: usize,
     /// The token indexes where the operand that parser/operators.rs's loop
@@ -1064,14 +1067,23 @@ mod tests {
         }
     }
 
-    /// Outside the seed grammar, input that PostgreSQL may accept is
-    /// Unsupported (never Syntax, never Ok) at the first token not handled.
+    #[test]
+    fn non_keyword_statement_starts_are_syntax_errors() {
+        for sql in ["SELEC 2", "1", "\"N\"'x'"] {
+            let result = parse(sql);
+            assert!(
+                matches!(result, Err(Error::Syntax { offset: 0, .. })),
+                "parse({sql:?}) must be Syntax at byte 0: {result:?}"
+            );
+        }
+    }
+
+    /// Unbuilt statement starts and expression continuations report the
+    /// first token the parser did not handle.
     #[test]
     fn outside_the_seed_grammar_is_unsupported() {
         for (sql, offset) in [
-            ("SELEC 2", 0),
-            ("1", 0),
-            ("\"N\"'x'", 0),
+            ("COPY t FROM STDIN", 0),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
         ] {

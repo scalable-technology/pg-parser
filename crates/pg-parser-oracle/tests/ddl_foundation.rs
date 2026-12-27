@@ -142,39 +142,17 @@ fn set_reset_discard_negatives_are_syntax_errors() {
     }
 }
 
-/// Every family the router knows is Unsupported at its statement's first
-/// token until its slice is built, and so is everything the router does
-/// not route (Wave 2). Each input is valid PostgreSQL, so Unsupported is
-/// the only correct rejection; never Ok, never Syntax.
+/// These unbuilt statements are valid PostgreSQL and return Unsupported
+/// at the first token.
 #[test]
 fn unbuilt_statements_are_unsupported_at_the_first_token() {
     for sql in [
-        // utility
-        // (built in M4a-1: tests/ddl_utility.rs)
-        // security (the rest is built: tests/ddl_security.rs)
         "SECURITY LABEL ON TABLE a IS 'x'",
         "CREATE USER MAPPING FOR a SERVER s",
-        // schema_obj
         "CREATE FOREIGN DATA WRAPPER w",
         "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
-        // table
-        // routine
         "CREATE CAST (int AS text) WITH INOUT",
-        // Wave 2: not routed
-        "CREATE VIEW v AS SELECT 1",
-        "CREATE OR REPLACE VIEW v AS SELECT 1",
-        "CREATE MATERIALIZED VIEW v AS SELECT 1",
-        "CREATE TEMP VIEW v AS SELECT 1",
-        "EXPLAIN SELECT 1",
         "COPY t FROM STDIN",
-        "PREPARE p AS SELECT 1",
-        "EXECUTE p",
-        "VALUES (1)",
-        "WITH a AS (SELECT 1) SELECT 1",
-        "INSERT INTO t VALUES (1)",
-        "UPDATE t SET a = 1",
-        "DELETE FROM t",
-        "(SELECT 1)",
     ] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");

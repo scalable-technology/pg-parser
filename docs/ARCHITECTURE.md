@@ -96,7 +96,7 @@ crates/pg-parser/src/
 │       ├── tests.rs              # [M4a-0] unit tests of the shared helpers on the oracle's trees, depth on a small stack
 │       ├── utility.rs            # [M4a-1] entry; SET/RESET/SHOW (special SET forms), DISCARD, SET CONSTRAINTS, ALTER SYSTEM
 │       ├── utility_txn.rs        # [M4a-1] TransactionStmt (BEGIN/START/COMMIT/ROLLBACK/SAVEPOINT/PREPARE TRANSACTION...), transaction_mode_list
-│       ├── utility_misc.rs       # [M4a-1] LISTEN/UNLISTEN/NOTIFY, LOAD, CHECKPOINT, DO, CALL, DEALLOCATE, CLOSE, FETCH/MOVE
+│       ├── utility_misc.rs       # [M4a-1/Wave 2] LISTEN/UNLISTEN/NOTIFY, LOAD, CHECKPOINT, DO, CALL, DEALLOCATE, CLOSE, FETCH/MOVE, EXPLAIN, PREPARE, EXECUTE
 │       ├── utility_maint.rs      # [M4a-1] LOCK, TRUNCATE, VACUUM/ANALYZE, REINDEX, CLUSTER, utility_option_list
 │       ├── utility_comment.rs    # [M4a-1] COMMENT ON (every object but AGGREGATE and OPERATOR)
 │       ├── security.rs           # [M4a-2] entry; ROLE/USER/GROUP, POLICY (RLS), ALTER DATABASE, REASSIGN/DROP OWNED (SECURITY LABEL, user mappings: Unsupported)
@@ -106,7 +106,8 @@ crates/pg-parser/src/
 │       ├── schema_obj_type.rs    # [M4a-3] CREATE/ALTER TYPE (enum, range, composite), CREATE/ALTER DOMAIN
 │       ├── schema_obj_index.rs   # [M4a-3] CREATE INDEX (index_params, WHERE), its depth test
 │       ├── schema_obj_drop.rs    # [M4a-3] every generic DROP (DropStmt), DROP SUBSCRIPTION/TABLESPACE/DATABASE
-│       ├── table.rs              # [M4a-4] entry; CREATE [FOREIGN] TABLE, PARTITION BY, PartitionBoundSpec (CTAS is Wave 2)
+│       ├── table.rs              # [M4a-4] entry; CREATE [FOREIGN] TABLE, PARTITION BY, PartitionBoundSpec
+│       ├── view.rs               # [Wave 2] CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE TABLE AS SELECT/EXECUTE
 │       ├── table_column.rs       # [M4a-4] columnDef, ColQualList, TableConstraint (no EXCLUDE), foreign keys, LIKE, generic OPTIONS
 │       ├── table_alter.rs        # [M4a-4] ALTER [FOREIGN] TABLE/INDEX/[MATERIALIZED] VIEW: alter_table_cmds, partition cmds, RENAME/SET SCHEMA/DEPENDS
 │       ├── table_tests.rs        # [M4a-4] unit tests: depth on a small stack, wide statements

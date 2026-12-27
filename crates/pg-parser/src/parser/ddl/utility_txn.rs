@@ -12,7 +12,7 @@ use crate::lexer::TokenKind;
 use crate::parser::ddl::common::{def_elem_node, int_const, keyword_id, make_def_elem};
 use crate::parser::ddl::set::string_const;
 use crate::parser::names::is_col_id;
-use crate::parser::{is_keyword, offset_i32, Parser};
+use crate::parser::{offset_i32, Parser};
 use crate::protobuf::{node, Node, Token as PgToken, TransactionStmt, TransactionStmtKind};
 
 /// A `TransactionStmt` node of `kind` with nothing else set and location
@@ -89,15 +89,6 @@ impl<'a> Parser<'a> {
             }
             Some(PgToken::Prepare) => {
                 self.expect_kw(PgToken::Transaction)?;
-                // `PREPARE transaction AS ...` and `PREPARE transaction
-                // (int) AS ...` prepare the statement named `transaction`
-                // (`PrepareStmt`, the oracle): Wave 2.
-                if let Some(t) = self
-                    .peek()
-                    .filter(|t| is_keyword(t, PgToken::As) || t.kind == TokenKind::LParen)
-                {
-                    return Err(self.unsupported(t, "PREPARE statement"));
-                }
                 self.gid_stmt(TransactionStmtKind::TransStmtPrepare)?
             }
             Some(PgToken::Rollback) => {

@@ -194,6 +194,7 @@ mod tests {
             c_expr_at: None,
             json_query: None,
             insert_source: None,
+            query_with_suffix: None,
             assignment_copies: 0,
             last_operand: (usize::MAX, usize::MAX),
             last_cast: usize::MAX,

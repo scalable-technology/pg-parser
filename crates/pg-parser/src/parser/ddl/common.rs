@@ -1285,6 +1285,7 @@ impl<'a> Parser<'a> {
             c_expr_at: None,
             json_query: None,
             insert_source: None,
+            query_with_suffix: None,
             assignment_copies: 0,
             last_operand: (usize::MAX, usize::MAX),
             last_cast: usize::MAX,
@@ -1415,6 +1416,31 @@ impl Parser<'_> {
             return Ok(Vec::new());
         }
         self.parse_column_list()
+    }
+
+    /// `'(' expr_list ')'`: one or more `a_expr` items.
+    #[inline(never)]
+    pub(in crate::parser) fn parse_paren_expr_list(&mut self) -> Result<Vec<Node>> {
+        self.expect_token(TokenKind::LParen)?;
+        let mut list = Vec::new();
+        loop {
+            if let Some(error) = self.clause_expr_start_error() {
+                return Err(error);
+            }
+            list.push(*self.parse_expr()?);
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    return Ok(list);
+                }
+                // Named arguments belong to func_arg_expr.
+                Some(t) if matches!(t.kind, TokenKind::ColonEq | TokenKind::EqualsGt) => {
+                    return Err(self.syntax(Some(t)));
+                }
+                t => return Err(self.expr_follow_error(t)),
+            }
+        }
     }
 
     /// `opt_type_modifiers: '(' expr_list ')' | EMPTY` (gram.y 14109) into

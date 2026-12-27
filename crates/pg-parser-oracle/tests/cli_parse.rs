@@ -15,15 +15,14 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A corpus of two files: two statements outside the seed grammar
-/// (CREATE TABLE and DROP TABLE) and a lexer error both parsers reject.
+/// A corpus of two files: two unbuilt statements and a lexer error.
 fn corpus(name: &str) -> PathBuf {
     let dir = scratch_dir(name);
     let sql = dir.join("sql");
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "CREATE TABLE t (a int);\n-- c\nDROP TABLE t;\n",
+        "CREATE RULE r AS ON INSERT TO t DO NOTHING;\n-- c\nCOPY t FROM STDIN;\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");

@@ -419,7 +419,12 @@ impl<'a> Parser<'a> {
         // budget on every iteration; the tree height bounds the flat chain.
         const SET_OPERAND_LEVELS: usize = 12;
         let depth = self.depth;
-        let outer = (self.subquery, self.json_query, self.insert_source);
+        let outer = (
+            self.subquery,
+            self.json_query,
+            self.insert_source,
+            self.query_with_suffix,
+        );
         self.enter_levels(next, SET_OPERAND_LEVELS)?;
         self.move_query_boundary(depth);
         let mut right = if next.kind == TokenKind::LParen {
@@ -434,7 +439,12 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.syntax(Some(next)));
         };
-        (self.subquery, self.json_query, self.insert_source) = outer;
+        (
+            self.subquery,
+            self.json_query,
+            self.insert_source,
+            self.query_with_suffix,
+        ) = outer;
         self.depth = depth;
         match right.node.take() {
             Some(node::Node::SelectStmt(stmt)) => Ok(stmt),
@@ -479,7 +489,12 @@ impl<'a> Parser<'a> {
         // Sorting and limit expressions keep the SELECT tail reader live
         // across subqueries. A root query has no enclosing parser frame.
         let depth = self.depth;
-        let outer = (self.subquery, self.json_query, self.insert_source);
+        let outer = (
+            self.subquery,
+            self.json_query,
+            self.insert_source,
+            self.query_with_suffix,
+        );
         if depth != 0 {
             self.enter_levels(first, 12)?;
             self.move_query_boundary(depth);
@@ -506,7 +521,12 @@ impl<'a> Parser<'a> {
             tallest = tallest.max(self.attach_select_limits(stmt, *limits)?);
         }
         self.height = self.checked_height(first, tallest)?;
-        (self.subquery, self.json_query, self.insert_source) = outer;
+        (
+            self.subquery,
+            self.json_query,
+            self.insert_source,
+            self.query_with_suffix,
+        ) = outer;
         self.depth = depth;
         Ok(())
     }
@@ -516,6 +536,7 @@ impl<'a> Parser<'a> {
             &mut self.subquery,
             &mut self.json_query,
             &mut self.insert_source,
+            &mut self.query_with_suffix,
         ] {
             if *boundary == Some(from) {
                 *boundary = Some(self.depth);
@@ -1298,7 +1319,7 @@ impl<'a> Parser<'a> {
     /// last clause, or its VALUES list or TABLE relation): in a top-level statement the end of input or `;`, in
     /// a subquery its `)` (M2e-8).
     pub(super) fn ends_target_list(&self, token: Option<&Token>) -> bool {
-        if token.is_some_and(|t| self.ends_insert_source(t)) {
+        if token.is_some_and(|t| self.ends_insert_source(t) || self.ends_query_suffix(t)) {
             return true;
         }
         match self.subquery {
@@ -1319,12 +1340,17 @@ impl<'a> Parser<'a> {
     /// subquery.
     pub(super) fn closes_subquery(&self, token: &Token) -> bool {
         self.ends_insert_source(token)
+            || self.ends_query_suffix(token)
             || (self.subquery.is_some()
                 && (token.kind == TokenKind::RParen
                     || (self.json_query.is_some()
                         && self.json_query == self.subquery
                         && (is_keyword(token, PgToken::FormatLa)
                             || is_keyword(token, PgToken::Returning)))))
+    }
+
+    pub(super) fn ends_query_suffix(&self, token: &Token) -> bool {
+        self.query_with_suffix == Some(self.depth) && is_keyword(token, PgToken::With)
     }
 
     /// The error for a keyword at the start of a target that no target
@@ -1712,6 +1738,7 @@ impl<'a> Parser<'a> {
         let label_end = next.is_none_or(|t| {
             matches!(t.kind, TokenKind::Semicolon | TokenKind::Comma)
                 || is_select_clause(t)
+                || self.ends_query_suffix(t)
                 || (self.subquery == Some(self.depth) && self.closes_subquery(t))
         });
         let keyword = match token.kind {

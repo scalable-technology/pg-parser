@@ -723,17 +723,13 @@ impl Parser<'_> {
     /// qualified_name opt_with_data` (gram.y 4811): `skip_data` for `WITH
     /// NO DATA`; `WITH DATA` and nothing are the same tree.
     /// `CONCURRENTLY` is a type_func_name keyword, so never the name.
-    fn parse_refresh_mat_view(&mut self) -> Result<Node> {
+    pub(super) fn parse_refresh_mat_view(&mut self) -> Result<Node> {
         self.bump();
         self.expect_kw(PgToken::Materialized)?;
         self.expect_kw(PgToken::View)?;
         let concurrent = self.eat_keyword(PgToken::Concurrently);
         let relation = self.parse_qualified_name()?;
-        let mut skip_data = false;
-        if self.eat_keyword(PgToken::With) {
-            skip_data = self.eat_keyword(PgToken::No);
-            self.expect_kw(PgToken::DataP)?;
-        }
+        let skip_data = self.read_skip_data()?;
         self.finish_stmt()?;
         Ok(node_of(node::Node::RefreshMatViewStmt(
             RefreshMatViewStmt {

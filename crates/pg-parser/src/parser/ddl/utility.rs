@@ -4,7 +4,8 @@
 //! `COMMIT PREPARED`, `ROLLBACK PREPARED`), `LISTEN`, `NOTIFY`,
 //! `UNLISTEN`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, `TRUNCATE`, `LOCK`,
 //! `VACUUM`, `ANALYZE`, `COMMENT ON`, `DEALLOCATE`, `CLOSE`, `FETCH`,
-//! `MOVE`, `REINDEX`, `CLUSTER` and `ALTER SYSTEM`.
+//! `MOVE`, `REINDEX`, `CLUSTER`, `ALTER SYSTEM`, `EXPLAIN`, `PREPARE`,
+//! and `EXECUTE`.
 //!
 //! Built (M4a-0): `DISCARD` (gram.y 2033), `RESET` (gram.y 1890) and the
 //! generic `SET` (gram.y 1617, parser/ddl/set.rs). Built (M4a-1): every
@@ -67,6 +68,7 @@ fn param_number(token: Option<&Token>) -> Option<i32> {
 impl<'a> Parser<'a> {
     /// A utility statement at the cursor (its first token): the entry the
     /// router calls (parser/ddl/mod.rs).
+    #[inline(never)]
     pub(in crate::parser) fn parse_utility_stmt(&mut self) -> Result<Node> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
@@ -82,6 +84,16 @@ impl<'a> Parser<'a> {
             Some(PgToken::Set) => self.parse_variable_set_stmt(),
             Some(PgToken::Show) => self.parse_variable_show_stmt(),
             Some(PgToken::Alter) => self.parse_alter_system_stmt(),
+            Some(PgToken::Explain) => self.parse_explain_stmt(),
+            Some(PgToken::Execute) => self.parse_execute_stmt(),
+            Some(PgToken::Prepare)
+                if keyword_id(self.peek_nth(1)) != Some(PgToken::Transaction)
+                    || self.peek_nth(2).is_some_and(|t| {
+                        t.kind == TokenKind::LParen || is_keyword(t, PgToken::As)
+                    }) =>
+            {
+                self.parse_prepare_stmt()
+            }
             Some(
                 PgToken::BeginP
                 | PgToken::Start
@@ -758,6 +770,7 @@ mod tests {
                 c_expr_at: None,
                 json_query: None,
                 insert_source: None,
+                query_with_suffix: None,
                 assignment_copies: 0,
                 last_operand: (usize::MAX, usize::MAX),
                 last_cast: usize::MAX,
