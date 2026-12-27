@@ -1,0 +1,1 @@
+WITH x AS (CREATE TABLE t (a int)) TABLE x

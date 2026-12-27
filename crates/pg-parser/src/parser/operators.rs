@@ -3340,8 +3340,14 @@ mod tests {
         }
         // `subquery_Op sub_type select_with_parens`: valid, M3 (M2d-8
         // built the `'(' a_expr ')'` form these pinned first).
-        unsupported_at("SELECT a OPERATOR(=) ANY (SELECT 1 FROM t)", 35);
-        unsupported_at("SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t)", 46);
+        unsupported_at(
+            "SELECT a OPERATOR(=) ANY (SELECT 1 FROM t WINDOW w AS ())",
+            42,
+        );
+        unsupported_at(
+            "SELECT a OPERATOR(pg_catalog.<) all (SELECT b FROM t WINDOW w AS ())",
+            53,
+        );
     }
 
     /// `makeBoolExpr(boolop, args, location)`.
@@ -3586,13 +3592,13 @@ mod tests {
     #[test]
     fn unbuilt_forms_next_to_boolean_operators_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a not in (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT NOT a NOT IN (SELECT b FROM t)", 30),
-            ("SELECT a AND b NOT IN (SELECT c FROM t)", 32),
-            ("SELECT a AND b IN (VALUES (c))", 19),
-            ("SELECT NOT a IN (TABLE b)", 17),
-            ("SELECT a and from t", 9),
+            ("SELECT a not in (SELECT b FROM t WINDOW w AS ())", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))", 34),
+            ("SELECT NOT a NOT IN (SELECT b FROM t WINDOW w AS ())", 37),
+            ("SELECT a AND b NOT IN (SELECT c FROM t WINDOW w AS ())", 39),
+            ("SELECT a AND b IN (VALUES (c) UNION SELECT 1)", 30),
+            ("SELECT NOT a IN (TABLE b UNION TABLE c)", 25),
+            ("SELECT a and window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -4567,15 +4573,21 @@ mod tests {
     #[test]
     fn unbuilt_pattern_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a LIKE ANY (SELECT b FROM t)", 28),
-            ("SELECT a NOT LIKE ALL (SELECT b FROM t)", 32),
-            ("SELECT a ILIKE SOME (SELECT b FROM t)", 30),
-            ("SELECT a NOT ILIKE ANY (SELECT b FROM t)", 33),
-            ("SELECT a < b LIKE ANY (SELECT c FROM t)", 32),
-            ("SELECT a NOT IN (SELECT b FROM t)", 26),
-            ("SELECT a NOT IN ((SELECT b FROM t))", 27),
-            ("SELECT a LIKE b AND c NOT IN (SELECT d FROM t)", 39),
-            ("SELECT a like from t", 9),
+            ("SELECT a LIKE ANY (SELECT b FROM t WINDOW w AS ())", 35),
+            ("SELECT a NOT LIKE ALL (SELECT b FROM t WINDOW w AS ())", 39),
+            ("SELECT a ILIKE SOME (SELECT b FROM t WINDOW w AS ())", 37),
+            (
+                "SELECT a NOT ILIKE ANY (SELECT b FROM t WINDOW w AS ())",
+                40,
+            ),
+            ("SELECT a < b LIKE ANY (SELECT c FROM t WINDOW w AS ())", 39),
+            ("SELECT a NOT IN (SELECT b FROM t WINDOW w AS ())", 33),
+            ("SELECT a NOT IN ((SELECT b FROM t WINDOW w AS ()))", 34),
+            (
+                "SELECT a LIKE b AND c NOT IN (SELECT d FROM t WINDOW w AS ())",
+                46,
+            ),
+            ("SELECT a like window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -5469,8 +5481,11 @@ mod tests {
     #[test]
     fn unbuilt_between_neighbors_stay_unsupported() {
         for (sql, offset) in [
-            ("SELECT a BETWEEN b AND c = ANY (SELECT d FROM t)", 41),
-            ("SELECT a between from t", 9),
+            (
+                "SELECT a BETWEEN b AND c = ANY (SELECT d FROM t WINDOW w AS ())",
+                48,
+            ),
+            ("SELECT a between window w as ()", 9),
             ("SELECT a BETWEEN b(f(c) OVER ()) AND c", 24),
             ("SELECT a BETWEEN b = ALL (c) AND d", 21),
             ("SELECT a BETWEEN b = all AND c", 21),
@@ -5951,25 +5966,25 @@ mod tests {
     /// `in_expr: select_with_parens` and `a_expr subquery_Op sub_type
     /// select_with_parens` make a `SubLink` (M2e-8: the trees are in
     /// parser/sublink.rs's tests). A subquery that needs more than the seed
-    /// SELECT is M3: Unsupported at its first token not built (`VALUES`,
-    /// `WITH`, `TABLE`, a set operation, `FROM`), never Ok and never another
-    /// tree, whatever the nesting (the oracle makes `a IN ((values (1)))`
-    /// and `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
+    /// SELECT is M3: Unsupported at its first token not built (`WITH`, a
+    /// set operation, ORDER BY, LIMIT, locking; M3a-5 built `VALUES` and
+    /// `TABLE`, so those rows put a later clause after them), never Ok and
+    /// never another tree, whatever the nesting (the oracle makes
+    /// `a IN ((values (1)) UNION SELECT 1)` and
+    /// `a IN (((SELECT 1)) UNION (SELECT 2))` a SubLink).
     #[test]
     fn subqueries_after_in_and_any_beyond_the_seed_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a OPERATOR(=) ALL (VALUES (1))", 26),
-            ("SELECT a IN (VALUES (1))", 13),
-            ("SELECT a IN (values (1), 2)", 13),
-            ("SELECT a IN ((values (1)))", 14),
-            ("SELECT a IN (WITH x AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (WITH ordinality AS (SELECT 1) SELECT 1)", 13),
-            ("SELECT a IN (TABLE t)", 13),
+            ("SELECT a OPERATOR(=) ALL (VALUES (1) ORDER BY 1)", 37),
+            ("SELECT a IN (VALUES (1) LIMIT 1)", 24),
+            ("SELECT a IN (values (1), (2) UNION SELECT 1)", 29),
+            ("SELECT a IN ((values (1)) UNION SELECT 1)", 26),
+            ("SELECT a IN (TABLE t FOR UPDATE)", 21),
             ("SELECT a IN (((SELECT 1)) UNION (SELECT 2))", 26),
             ("SELECT a IN ((SELECT 1) UNION (SELECT 2))", 24),
-            ("SELECT a IN (SELECT 1 FROM t)", 22),
+            ("SELECT a IN (SELECT 1 FROM t WINDOW w AS ())", 29),
             ("SELECT a = ANY ((SELECT 1 UNION SELECT 2))", 26),
-            ("SELECT a IN (1, (SELECT 1 FROM t))", 26),
+            ("SELECT a IN (1, (SELECT 1 FROM t WINDOW w AS ()))", 33),
         ] {
             unsupported_at(sql, offset);
         }
@@ -5997,7 +6012,7 @@ mod tests {
             // name is a call (M2e).
             ("SELECT a IN ((values) (1))", 22),
             ("SELECT a IN (1, values (1))", 23),
-            ("SELECT a in from t", 9),
+            ("SELECT a in window w as ()", 9),
         ] {
             unsupported_at(sql, offset);
         }
@@ -6502,14 +6517,14 @@ mod tests {
     #[test]
     fn unbuilt_operators_are_unsupported() {
         for (sql, offset) in [
-            ("SELECT a < b in (SELECT c FROM t)", 26),
-            ("SELECT a < b not in (SELECT c FROM t)", 30),
-            ("SELECT a < b in (VALUES (c))", 17),
+            ("SELECT a < b in (SELECT c FROM t WINDOW w AS ())", 33),
+            ("SELECT a < b not in (SELECT c FROM t WINDOW w AS ())", 37),
+            ("SELECT a < b in (VALUES (c) EXCEPT SELECT 1)", 28),
             ("SELECT a < b operator", 13),
-            ("SELECT a = ANY (SELECT b FROM t)", 25),
-            ("SELECT a || some (TABLE b)", 18),
-            ("SELECT a < b not in ((SELECT c FROM t))", 31),
-            ("SELECT - 1 in (SELECT b FROM t)", 24),
+            ("SELECT a = ANY (SELECT b FROM t WINDOW w AS ())", 32),
+            ("SELECT a || some (TABLE b INTERSECT TABLE c)", 26),
+            ("SELECT a < b not in ((SELECT c FROM t WINDOW w AS ()))", 38),
+            ("SELECT - 1 in (SELECT b FROM t WINDOW w AS ())", 31),
             // M2d-8: `MathOp sub_type '(' a_expr ')'` is built; a window
             // call in its operand is not (M3; M2e-7 built the `array[1]`
             // these had, M2e-9 the XML call after them).

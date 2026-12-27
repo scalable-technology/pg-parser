@@ -1,0 +1,52 @@
+# Unsupported cases per row of crates/pg-parser-oracle/tests/statements/window.rs,
+# swept by tests/statements.rs (M3a-0b). Every such case matches a row of
+# REASONS there, which fails on a case no row explains: a later M3 slice
+# builds it (the oracle accepts), or pg-parser fails closed on SQL the
+# oracle rejects.
+# A ratchet: a count above its line fails the test; a count below it passes
+# with a notice. Lower the line (and its total) in the slice that makes the
+# cases parse.
+
+# Family alone: <row> and <row>; SELECT 1 = 2 cases per line.
+alone:over-partition-order unsupported=2
+alone:window-clause unsupported=2
+alone:frame-rows-between unsupported=2
+alone:frame-range-exclude unsupported=2
+alone:frame-groups unsupported=2
+alone:window-existing unsupported=2
+alone:filter-over unsupported=2
+alone:json-agg-over unsupported=2
+alone:total unsupported=16
+
+# Family context: the row in the 7 statement contexts = 7 cases per line.
+context:over-partition-order unsupported=7
+context:window-clause unsupported=7
+context:frame-rows-between unsupported=7
+context:frame-range-exclude unsupported=7
+context:frame-groups unsupported=7
+context:window-existing unsupported=7
+context:filter-over unsupported=7
+context:json-agg-over unsupported=7
+context:total unsupported=56
+
+# Family operand: each kind in each slot of the row (its slot kinds' kinds).
+operand:over-partition-order unsupported=6176
+operand:window-clause unsupported=2176
+operand:frame-rows-between unsupported=4352
+operand:frame-range-exclude unsupported=1824
+operand:frame-groups unsupported=2176
+operand:window-existing unsupported=2670
+operand:filter-over unsupported=1817
+operand:json-agg-over unsupported=5814
+operand:total unsupported=27005
+
+# Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
+kw:over-partition-order unsupported=1964
+kw:window-clause unsupported=1964
+kw:frame-rows-between unsupported=1964
+kw:frame-range-exclude unsupported=1964
+kw:frame-groups unsupported=1964
+kw:window-existing unsupported=1964
+kw:filter-over unsupported=1964
+kw:json-agg-over unsupported=1964
+kw:total unsupported=15712

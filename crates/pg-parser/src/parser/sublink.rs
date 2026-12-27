@@ -7,13 +7,14 @@
 //! select_with_parens` (line 15145; `sub_type`, line 16462) over a
 //! subquery. `select_with_parens` itself is line 12682.
 //!
-//! **The SELECT inside** is the seed grammar only: `SELECT` and a target
-//! list ([`Parser::read_targets`], parser/mod.rs, with
-//! [`Parser::subquery`] set, so its `)` ends the list). Everything else a
-//! subquery may hold is M3 and Unsupported, never Ok: `TABLE`, `WITH`,
-//! `VALUES` at its start, and `FROM`, `WHERE`, a set operation, `ORDER
-//! BY`, `LIMIT`, `INTO`, `DISTINCT`, ... after or before its target list
-//! (parser/mod.rs's after-target rules).
+//! **The SELECT inside** is a `simple_select` without WINDOW
+//! ([`Parser::read_simple_select`], parser/select.rs, with
+//! [`Parser::subquery`] set, so its `)` ends it), its FROM list read by
+//! parser/from.rs (M3a-2), or (M3a-5) a `values_clause` or `TABLE
+//! relation_expr`, which the same reader takes at its first keyword.
+//! The query may start with a WITH clause (parser/cte.rs). The SELECT
+//! reader handles its FROM list and reports unbuilt clauses such as WINDOW,
+//! set operations, ORDER BY and LIMIT.
 //!
 //! **Routes.** parser/expr.rs sends `(` before `SELECT`, `TABLE`, `WITH`
 //! or `VALUES (`, `EXISTS (`, `ARRAY (` and `UNIQUE` here
@@ -41,7 +42,8 @@
 //! it first, and the action's error whatever follows it).
 //!
 //! **Depth and height.** Each `(` of a `select_with_parens` opens a
-//! nesting level ([`Parser::enter`]), closed at its `)`. A SubLink is one
+//! nesting level ([`Parser::enter`]), closed at its `)`. A scalar subquery
+//! charges an extra level for its expression and statement frames. A SubLink is one
 //! node higher than its `SelectStmt` (and its `testexpr`), a `SelectStmt`
 //! one higher than its tallest `ResTarget` (a leaf with no target), and a
 //! `ResTarget` one higher than its value: so `(SELECT 1)` is three high,
@@ -49,7 +51,7 @@
 //! `max_depth` is [`Error::RecursionLimit`] at the SubLink's location.
 //!
 //! **Stack.** One subquery level is [`Parser::parse_sublink`] (or
-//! [`Parser::parse_subquery_operand`]), [`Parser::read_targets`] and one
+//! [`Parser::parse_subquery_operand`]), [`Parser::read_simple_select`] and one
 //! [`Parser::parse_expr`]: the state is on the heap ([`Sub`]), an error
 //! waits in it, and the work is in [`Parser::open_sublink`],
 //! [`Parser::close_sublink`] and [`Parser::finish_sublink`], which are
@@ -67,8 +69,12 @@
 //! that `max_depth` levels allow, so IN and ANY over a subquery open two
 //! levels: parser/operators.rs, `open_list`). 377 `(` levels around `1`
 //! (695 bytes a level) with [`Parser::paren_around`] on the `)` path.
+//! M3a-2 (FROM, a second arm in [`Parser::read_simple_select`]'s loop)
+//! added 14 bytes a subquery level: 270 levels of the first three (970
+//! bytes), 157 of `((SELECT ...))`, 258 of `1 = ANY ((SELECT ...))`, 297
+//! of the cast, 155 of the IN chain (1691 bytes, two levels each).
 
-use super::{internal, is_keyword, offset_i32, select_stmt, Parser, Targets};
+use super::{internal, is_keyword, offset_i32, select_stmt, Parser, SimpleSelect};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{node, Node, SubLink, SubLinkType, Token as PgToken};
@@ -114,8 +120,9 @@ struct Sub {
     kind: Kind,
     /// The byte offset of its first token: the SubLink's location.
     at: usize,
-    /// How many `(` it opened (each a nesting level).
+    /// How many `(` it opened, apart from the extra scalar depth charge.
     open: usize,
+    scalar_level: bool,
     /// [`Parser::subquery`] outside it, restored after its target list.
     outer: Option<usize>,
     /// Its `SelectStmt`, once read, and that one's height.
@@ -207,7 +214,7 @@ impl Parser<'_> {
     fn read_sublink(&mut self) -> Result<Box<Node>> {
         let mut sub = self.open_sublink(None);
         if sub.error.is_none() {
-            let mut targets = self.read_targets();
+            let mut targets = self.read_simple_select();
             self.close_sublink(&mut sub, &mut targets);
         }
         self.finish_sublink(sub)
@@ -220,7 +227,7 @@ impl Parser<'_> {
     pub(super) fn parse_subquery_operand(&mut self) -> Result<Box<Node>> {
         let mut sub = self.open_sublink(Some(Kind::Operand));
         if sub.error.is_none() {
-            let mut targets = self.read_targets();
+            let mut targets = self.read_simple_select();
             self.close_sublink(&mut sub, &mut targets);
         }
         if let Some(e) = sub.error.take() {
@@ -241,6 +248,7 @@ impl Parser<'_> {
             kind: Kind::Operand,
             at: self.sql.len(),
             open: 0,
+            scalar_level: false,
             outer: self.subquery,
             select: None,
             error: None,
@@ -253,14 +261,14 @@ impl Parser<'_> {
 
     /// [`Parser::open_sublink`], with `?`: the keyword (`EXISTS`, `ARRAY`,
     /// or `UNIQUE` and its `NULLS [NOT] DISTINCT`), each `(` (a nesting
-    /// level), then `SELECT`. The oracle (each a syntax error at the token
-    /// named): a `select_with_parens` is one or more `(`, then a
-    /// `select_no_parens`, whose first token is `SELECT`, `VALUES (`,
-    /// `TABLE` or `WITH` (`EXISTS (1)`, `EXISTS ((1))`, `ARRAY()`,
-    /// `exists(1)`: `EXISTS` is a col_name keyword, no `func_name`;
-    /// `EXISTS (values)` at the `)`; `UNIQUE 'x'`, `UNIQUE NULLS (` and
-    /// `UNIQUE NULLS DISTINCT` at the end). `VALUES`, `TABLE` and `WITH`
-    /// are M3, Unsupported.
+    /// level), up to the `simple_select`'s first keyword, which
+    /// [`Parser::read_simple_select`] reads. The oracle (each a syntax
+    /// error at the token named): a `select_with_parens` is one or more
+    /// `(`, then a `select_no_parens`, whose first token is `SELECT`,
+    /// `VALUES (`, `TABLE` or `WITH` (`EXISTS (1)`, `EXISTS ((1))`,
+    /// `ARRAY()`, `exists(1)`: `EXISTS` is a col_name keyword, no
+    /// `func_name`; `EXISTS (values)` at the `)`; `UNIQUE 'x'`, `UNIQUE
+    /// NULLS (` and `UNIQUE NULLS DISTINCT` at the end).
     fn read_open(&mut self, sub: &mut Sub, kind: Option<Kind>) -> Result<()> {
         let Some(first) = self.peek() else {
             return Err(internal(self.sql.len(), "no subquery at the cursor"));
@@ -287,6 +295,11 @@ impl Parser<'_> {
         if !token.is_some_and(|t| t.kind == TokenKind::LParen) {
             return Err(self.syntax(token));
         }
+        if let Some(open) = token.filter(|_| sub.kind == Kind::Expr) {
+            // D-c: a scalar query retains its statement and expression readers.
+            self.enter(open)?;
+            sub.scalar_level = true;
+        }
         while let Some(open) = token.filter(|t| t.kind == TokenKind::LParen) {
             self.enter(open)?;
             self.bump();
@@ -295,14 +308,10 @@ impl Parser<'_> {
         }
         let next = self.tokens.get(self.pos + 1);
         match token {
-            Some(t) if is_keyword(t, PgToken::Select) => {}
-            Some(t) if starts_select(token, next) => {
-                return Err(self.unsupported(t, "subquery"));
-            }
+            Some(_) if starts_select(token, next) => {}
             Some(t) if is_keyword(t, PgToken::Values) => return Err(self.syntax(next)),
             other => return Err(self.syntax(other)),
         }
-        self.bump();
         self.subquery = Some(self.depth);
         Ok(())
     }
@@ -333,18 +342,14 @@ impl Parser<'_> {
     /// goes on with a select (M3, Unsupported), and any other token is the
     /// oracle's syntax error at it.
     #[inline(never)]
-    fn close_sublink(&mut self, sub: &mut Sub, targets: &mut Targets) {
+    fn close_sublink(&mut self, sub: &mut Sub, targets: &mut SimpleSelect) {
         if let Some(e) = targets.error.take() {
             sub.error = Some(e);
             return;
         }
         self.subquery = sub.outer;
-        let height = if targets.list.is_empty() {
-            0
-        } else {
-            targets.tallest + 2
-        };
-        let select = Box::new(select_stmt(std::mem::take(&mut targets.list)));
+        let height = targets.height();
+        let select = Box::new(select_stmt(targets));
         sub.select = Some((select, height));
         for closed in 0..sub.open {
             match self.peek() {
@@ -366,6 +371,9 @@ impl Parser<'_> {
                     return;
                 }
             }
+        }
+        if sub.scalar_level {
+            self.leave();
         }
     }
 
@@ -876,7 +884,7 @@ mod tests {
         }
     }
 
-    /// The after-target rules of parser/mod.rs and parser/operators.rs in a
+    /// The after-target rules of parser/select.rs and parser/operators.rs in a
     /// subquery's target list (M2e-8), each re-proved with the oracle:
     /// `Ok` where the oracle accepts, else its syntax error at the token
     /// named. The subquery's `)` ends the list where a top-level
@@ -976,23 +984,22 @@ mod tests {
     #[test]
     fn a_subquery_beyond_the_seed_is_unsupported() {
         for (sql, offset) in [
-            ("SELECT (SELECT 1 FROM t)", 17),
-            ("SELECT (SELECT 1 WHERE true)", 17),
+            ("SELECT (SELECT 1 FROM t WINDOW w AS ())", 24),
+            ("SELECT (SELECT 1 OFFSET 1)", 17),
             ("SELECT (SELECT 1 UNION SELECT 2)", 17),
             ("SELECT (SELECT 1 ORDER BY 1)", 17),
             ("SELECT (SELECT 1 LIMIT 1)", 17),
-            ("SELECT (SELECT 1 INTO x)", 17),
-            ("SELECT (SELECT DISTINCT 1)", 15),
-            ("SELECT (SELECT ALL 1)", 15),
-            ("SELECT (VALUES (1))", 8),
-            ("SELECT (TABLE t)", 8),
-            ("SELECT (WITH a AS (SELECT 1) SELECT 1)", 8),
-            ("SELECT EXISTS (TABLE t)", 15),
+            ("SELECT (SELECT 1 WINDOW w AS ())", 17),
+            ("SELECT (SELECT DISTINCT 1 ORDER BY 1)", 26),
+            ("SELECT (SELECT ALL 1 LIMIT 1)", 21),
+            ("SELECT (VALUES (1) UNION VALUES (2))", 19),
+            ("SELECT (TABLE t ORDER BY 1)", 16),
+            ("SELECT EXISTS (TABLE t LIMIT 1)", 23),
             ("SELECT EXISTS ((SELECT 1) UNION (SELECT 2))", 26),
             ("SELECT EXISTS ((SELECT 1) ORDER BY 1)", 26),
             ("SELECT ARRAY((SELECT 1) LIMIT 1)", 24),
             ("SELECT ((SELECT 1) UNION (SELECT 2))", 19),
-            ("SELECT UNIQUE (SELECT 1 FROM t)", 24),
+            ("SELECT UNIQUE (SELECT 1 FROM t WINDOW w AS ())", 31),
             ("SELECT (SELECT 1)(2)", 17),
         ] {
             let result = parse(sql);
@@ -1021,7 +1028,8 @@ mod tests {
         assert_eq!(limit("SELECT (SELECT 1)", 0), Some(7));
         assert_eq!(limit("SELECT (SELECT 1)", 2), Some(7));
         assert_eq!(limit("SELECT (SELECT 1)", 3), None);
-        assert_eq!(limit("SELECT (SELECT)", 1), None);
+        assert_eq!(limit("SELECT (SELECT)", 1), Some(7));
+        assert_eq!(limit("SELECT (SELECT)", 2), None);
         assert_eq!(limit("SELECT (SELECT *)", 3), None);
         assert_eq!(limit("SELECT ((SELECT 1))", 1), Some(8));
         assert_eq!(limit("SELECT ((SELECT 1))", 3), None);

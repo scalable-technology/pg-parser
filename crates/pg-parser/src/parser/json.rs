@@ -39,13 +39,12 @@
 //!   `JsonValueExpr`s; `absent_on_null` true unless `NULL ON NULL`;
 //! - `JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING ...])`:
 //!   `JsonArrayQueryConstructor`, `absent_on_null` true, over the seed
-//!   SELECT only (`SELECT` and a target list, read by
-//!   [`Parser::read_targets`] with [`Parser::json_query`] set, so `FORMAT
-//!   JSON` and `RETURNING` end the list as its `)` does). `TABLE`, `WITH`
-//!   and `VALUES (` there, a FROM or any other clause in it, and a
-//!   `select_with_parens` first element that a set operation or a clause
-//!   follows (`json_array((select 1) union select 2)`), are M3:
-//!   Unsupported, never Ok;
+//!   `simple_select` (`SELECT`, and since M3a-4 `VALUES (` and `TABLE`,
+//!   read by [`Parser::read_simple_select`] with [`Parser::json_query`]
+//!   set, so `FORMAT JSON` and `RETURNING` end it as its `)` does). `WITH`
+//!   there, a clause M3c builds after it, and a `select_with_parens` first
+//!   element that a set operation or a clause follows (`json_array((select
+//!   1) union select 2)`), are M3: Unsupported, never Ok;
 //! - `JSON(v [WITH | WITHOUT UNIQUE [KEYS]])`: `JsonParseExpr`;
 //!   `JSON_SCALAR(a_expr)`: `JsonScalarExpr`; `JSON_SERIALIZE(v
 //!   [RETURNING ...])`: `JsonSerializeExpr`;
@@ -129,7 +128,7 @@
 //! `JsonValueExpr`, the `JsonBehavior`s and the `JsonOutput` are no
 //! Nodes). Past `max_depth`
 //! the form is RecursionLimit at its keyword. Every expression is one
-//! [`Parser::parse_expr`] (the query one [`Parser::read_targets`]) from the
+//! [`Parser::parse_expr`] (the query one [`Parser::read_simple_select`]) from the
 //! loop of [`Parser::parse_json_expr`], whose state is on the heap
 //! ([`Json`]); the work is in [`Parser::json_step`],
 //! [`Parser::push_json_item`] and [`Parser::finish_json`], never on the
@@ -161,7 +160,7 @@ use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_col_label, is_type_function_name};
 use super::sort::SortList;
 use super::sublink::{bare_select, starts_select, AFTER_INNER_SELECT};
-use super::{internal, is_keyword, offset_i32, select_stmt, Parser, Targets};
+use super::{internal, is_keyword, offset_i32, select_stmt, Parser, SimpleSelect};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -271,7 +270,7 @@ enum Stage {
 enum Next {
     /// One [`Parser::parse_expr`], for [`Parser::push_json_item`].
     Expr,
-    /// The query's target list ([`Parser::read_targets`]), for
+    /// The query's target list ([`Parser::read_simple_select`]), for
     /// [`Parser::push_json_select`].
     Select,
     /// The form is read, or an error waits.
@@ -520,7 +519,7 @@ impl Parser<'_> {
     /// or `JSON_VALUE`, before `(`; then zero or more `:: Typename`.
     ///
     /// **Stack.** One level is this frame and one [`Parser::parse_expr`]
-    /// (or [`Parser::read_targets`]); see the module docs.
+    /// (or [`Parser::read_simple_select`]); see the module docs.
     #[inline(never)]
     pub(super) fn parse_json_expr(&mut self) -> Result<Box<Node>> {
         let mut json = self.open_json();
@@ -531,7 +530,7 @@ impl Parser<'_> {
                     self.push_json_item(&mut json, item);
                 }
                 Next::Select => {
-                    let mut targets = self.read_targets();
+                    let mut targets = self.read_simple_select();
                     self.push_json_select(&mut json, &mut targets);
                 }
                 Next::Done => break,
@@ -612,23 +611,18 @@ impl Parser<'_> {
         }
     }
 
-    /// The query's target list, its last token before the cursor: the
-    /// `SelectStmt` (two higher than its tallest target, a leaf with none),
-    /// or its error.
+    /// The query, its last token before the cursor: the `SelectStmt`
+    /// ([`SimpleSelect::height`] high), or its error.
     #[inline(never)]
-    fn push_json_select(&mut self, json: &mut Json, targets: &mut Targets) {
+    fn push_json_select(&mut self, json: &mut Json, targets: &mut SimpleSelect) {
         (self.subquery, self.json_query) = json.outer;
         if let Some(e) = targets.error.take() {
             json.error = Some(e);
             return;
         }
-        let height = if targets.list.is_empty() {
-            0
-        } else {
-            targets.tallest + 2
-        };
+        let height = targets.height();
         json.tallest = json.tallest.max(height);
-        json.query = Some(Box::new(select_stmt(std::mem::take(&mut targets.list))));
+        json.query = Some(Box::new(select_stmt(targets)));
         json.stage = Stage::Query;
     }
 
@@ -705,14 +699,20 @@ impl Parser<'_> {
                 self.next_item(json, Stage::First)
             }
             Form::Array if starts_select(token, self.tokens.get(self.pos + 1)) => match token {
-                Some(t) if is_keyword(t, PgToken::Select) => {
+                // M3a-5 built VALUES and TABLE: each is a `simple_select`
+                // as SELECT is (parser/sublink.rs reads them the same way).
+                Some(t)
+                    if is_keyword(t, PgToken::Select)
+                        || is_keyword(t, PgToken::Values)
+                        || is_keyword(t, PgToken::Table)
+                        || super::cte::is_with(t) =>
+                {
                     // A level of `json_array(SELECT json_array(SELECT ...))`
                     // costs more stack than one nesting level allows
                     // (decision D-c, the module docs), so its `(` opens a
                     // second one.
                     self.enter(open)?;
                     json.query_level = true;
-                    self.bump();
                     json.outer = (self.subquery, self.json_query);
                     self.subquery = Some(self.depth);
                     self.json_query = Some(self.depth);
@@ -1361,7 +1361,8 @@ impl Parser<'_> {
     /// After the form's `)`: an aggregate's `FILTER (WHERE a_expr)` (its
     /// expression next) and `OVER` (M3); else the form is read.
     fn json_after(&mut self, json: &mut Json) -> Result<Next> {
-        if json.form.is_aggregate() {
+        // A FROM function table's aggregate takes neither (parser/from.rs).
+        if json.form.is_aggregate() && self.windowless != Some(json.keyword) {
             if let Some(t) = self.peek() {
                 if !json.filtered && is_keyword(t, PgToken::Filter) {
                     self.open_filter_clause()?;
@@ -1547,6 +1548,7 @@ impl Parser<'_> {
                 next.kind,
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
             ) || (json.form.is_aggregate()
+                && self.windowless != Some(json.keyword)
                 && (is_keyword(next, PgToken::Within) || is_keyword(next, PgToken::Filter)))
             {
                 return Err(self.syntax(Some(next)));
@@ -2494,6 +2496,57 @@ mod tests {
         }
     }
 
+    /// `JSON_ARRAY(VALUES ...)` and `JSON_ARRAY(TABLE ...)` (M3a-4): the
+    /// query form over the `simple_select` M3a-5 built, as SELECT is, then
+    /// FORMAT JSON and RETURNING (the trees are corpus/sql/m3a's
+    /// json_array_query.sql, compared exactly). Each rejection is the
+    /// oracle's syntax error at the token named.
+    #[test]
+    fn values_and_table_queries_are_the_query_form() {
+        for (sql, values) in [
+            ("SELECT json_array(VALUES (1))", true),
+            ("SELECT json_array(VALUES (1), (2) RETURNING text)", true),
+            (
+                "SELECT json_array(VALUES (1) FORMAT JSON RETURNING jsonb)",
+                true,
+            ),
+            ("SELECT json_array(TABLE t)", false),
+            ("SELECT json_array(TABLE t RETURNING text)", false),
+            (
+                "SELECT json_array(TABLE ONLY t FORMAT JSON RETURNING json FORMAT JSON)",
+                false,
+            ),
+        ] {
+            let tree = parse(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+                .protobuf;
+            let text = format!("{tree:?}");
+            assert!(text.contains("JsonArrayQueryConstructor"), "{sql}: {text}");
+            assert_eq!(
+                text.contains("values_lists: [Node"),
+                values,
+                "{sql}: {text}"
+            );
+        }
+        for (sql, token) in [
+            ("SELECT json_array(VALUES (1) x)", "x"),
+            ("SELECT json_array(TABLE t x)", "x"),
+            ("SELECT json_array(VALUES (1),)", ")"),
+            ("SELECT json_array(VALUES (1) RETURNING)", ")"),
+            ("SELECT json_array(TABLE)", ")"),
+            ("SELECT json_array(TABLE t WHERE a)", "WHERE"),
+            ("SELECT json_array(VALUES (1) NULL ON NULL)", "NULL ON"),
+            ("SELECT json_array(TABLE t ABSENT ON NULL)", "ABSENT"),
+        ] {
+            let offset = sql.rfind(token).expect("token");
+            let result = parse(sql);
+            assert!(
+                matches!(&result, Err(Error::Syntax { offset: o, .. }) if *o == offset),
+                "{sql} must be Syntax at {offset}: {result:?}"
+            );
+        }
+    }
+
     /// What the oracle accepts that is M3 (a window, a FROM, a set
     /// operation, a TABLE, VALUES or WITH query): Unsupported, never Ok.
     /// (M2e-12 built `IS JSON`, whose row `json_value(a IS JSON, '$')` was
@@ -2504,29 +2557,30 @@ mod tests {
             ("SELECT json_objectagg(a : b) over ()", 29),
             ("SELECT json_objectagg(a : b) over w", 29),
             ("SELECT json_arrayagg(a) filter (where c) over ()", 41),
-            ("SELECT json_array(select 1 from t)", 27),
+            ("SELECT json_array(select 1 from t WINDOW w AS ())", 34),
             ("SELECT json_array(select 1 union select 2)", 27),
-            ("SELECT json_array(table t)", 18),
-            ("SELECT json_array(values (1))", 18),
-            ("SELECT json_array(with x as (select 1) select 1)", 18),
+            // M3a-4 built `json_array(table t)` and `json_array(values
+            // (1))`, which were here; a set operation after them is M3c-1.
+            ("SELECT json_array(table t union select 2)", 26),
+            ("SELECT json_array(values (1) union select 2)", 29),
             ("SELECT json_array((select 1) union select 2)", 29),
             ("SELECT json_array((select 1) order by 1)", 29),
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
             // were here; M3's FROM and OVER in each of their expressions
             // stay unbuilt.
-            ("SELECT json_value((select a from t), '$')", 28),
-            ("SELECT json_value(a, (select '$' from t))", 33),
+            ("SELECT json_value((select a from t WINDOW w AS ()), '$')", 35),
+            ("SELECT json_value(a, (select '$' from t WINDOW w AS ()))", 40),
             (
-                "SELECT json_query(a, '$' PASSING (select 1 from t) AS x)",
-                43,
+                "SELECT json_query(a, '$' PASSING (select 1 from t WINDOW w AS ()) AS x)",
+                50,
             ),
             (
                 "SELECT json_exists(a, '$' DEFAULT f(b) OVER () ON ERROR)",
                 39,
             ),
             (
-                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t) ON EMPTY)",
-                57,
+                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t WINDOW w AS ()) ON EMPTY)",
+                64,
             ),
             ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),
         ] {
@@ -2657,13 +2711,15 @@ mod tests {
             doubled: false,
             mark: "(",
         },
-        // ... over a JsonValueExpr, a SubLink, a SelectStmt and a ResTarget.
+        // ... over a JsonValueExpr, a SubLink, a SelectStmt and a ResTarget;
+        // `json_array(` opens one level and the scalar subquery `(` opens two
+        // (frf996 Decision D-c), so each repeat costs 3 nesting levels.
         Shape {
             name: "array-sublink",
             open: "json_array((SELECT ",
             close: "))",
             height: 5,
-            parens: 2,
+            parens: 3,
             doubled: false,
             mark: "(",
         },
@@ -2845,7 +2901,9 @@ mod tests {
                 .map(|(i, _)| i + 1);
         }
         if n * shape.parens > max_depth {
-            let nth = if shape.doubled {
+            let nth = if shape.name == "array-sublink" {
+                (max_depth / 3) * 2 + usize::from(!max_depth.is_multiple_of(3))
+            } else if shape.doubled {
                 max_depth / 2
             } else {
                 max_depth

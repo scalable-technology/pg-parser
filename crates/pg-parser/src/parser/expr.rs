@@ -36,7 +36,7 @@ pub(super) enum Class {
     Param,
     /// `IDENT`: a name that is not a keyword, `"..."`, or `U&"..."`. A
     /// keyword is [`Class::Other`] even where it is a name: whether one may
-    /// follow an expression depends on the keyword (parser/mod.rs).
+    /// follow an expression depends on the keyword (parser/select.rs).
     Name,
     /// Anything else.
     Other,
@@ -73,7 +73,7 @@ pub(super) fn class(token: &Token) -> Class {
 ///   `SELECT coalesce 'x'`), or a typed literal (`SELECT a 'x' 'y'`).
 ///
 /// A keyword is [`Class::Other`], never rejected here: the alias rules in
-/// parser/mod.rs decide what a keyword after an expression is.
+/// parser/select.rs decide what a keyword after an expression is.
 ///
 /// `DOT_DOT` (`..`) too: gram.y declares it and uses it in no rule ("DOT_DOT
 /// is unused in the core SQL grammar, and so will always provoke parse
@@ -212,8 +212,7 @@ enum CExpr {
 ///   (`ROW`, `EXISTS`, `GROUPING`, `COALESCE`, `EXTRACT`, `XMLELEMENT`,
 ///   `JSON_OBJECT`, ...) only before `(`: without it each is a column
 ///   reference (`SELECT row`, `SELECT coalesce`);
-/// - `(` before `SELECT`, `TABLE`, `WITH` (not `WITH_LA`, which only
-///   `WITH TIME ZONE` and `WITH ORDINALITY` make), or `VALUES (`: a
+/// - `(` before `SELECT`, `TABLE`, `WITH` (including `WITH_LA`), or `VALUES (`: a
 ///   `select_with_parens`. `VALUES` with no `(` after it is a column
 ///   reference (the oracle: `SELECT (values.a)`).
 ///
@@ -226,13 +225,7 @@ fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
     let next = rest.next();
     let paren = next.is_some_and(|t| t.kind == TokenKind::LParen);
     if token.kind == TokenKind::LParen {
-        let TokenKind::Keyword { token: id, .. } = next?.kind else {
-            return None;
-        };
-        let after = rest.next();
-        let subquery = matches!(id, PgToken::Select | PgToken::Table | PgToken::With)
-            || (id == PgToken::Values && after.is_some_and(|t| t.kind == TokenKind::LParen));
-        return subquery.then_some(CExpr::Sublink);
+        return super::sublink::starts_select(next, rest.next()).then_some(CExpr::Sublink);
     }
     let TokenKind::Keyword { token: id, .. } = token.kind else {
         return None;
@@ -304,6 +297,32 @@ pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
 }
 
 impl Parser<'_> {
+    /// A func_expr_windowless start in an index element. Its grammar
+    /// includes function-like c_expr forms, but not rows, arrays, CASE,
+    /// GROUPING or subqueries.
+    pub(super) fn at_index_function(&self) -> bool {
+        let Some(first) = self.peek() else {
+            return false;
+        };
+        match c_expr_start(self.tokens.get(self.pos..).unwrap_or(&[])) {
+            Some(CExpr::SqlFunc | CExpr::Xml | CExpr::Json) => return true,
+            Some(CExpr::Special) => {
+                return !is_keyword(first, PgToken::Case) && !is_keyword(first, PgToken::Grouping);
+            }
+            Some(CExpr::ArrayRow | CExpr::Sublink) => return false,
+            _ => {}
+        }
+        if is_keyword(first, PgToken::Cast) {
+            return self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen);
+        }
+        self.func_name_end()
+            .and_then(|end| self.tokens.get(end))
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
     /// An operand of [`Parser::parse_expr`] (parser/operators.rs): what
     /// binds tighter than every operator built so far.
     ///
@@ -666,41 +685,43 @@ mod tests {
             ("SELECT (case a)", syntax(")", 14)),
             ("SELECT current_date.a", syntax(".", 19)),
             // sqlfunc.rs: built (M2e-6), its rows are in parser/sqlfunc.rs's
-            // tests; a FROM clause after one is M3's.
+            // tests; a join after one is M3's (M3a-3).
             (
-                "SELECT extract(year from a) FROM t",
-                unsupported("token after a target", "FROM", 28),
+                "SELECT extract(year from a) FROM t WINDOW w AS ()",
+                unsupported("token after a target", "WINDOW", 35),
             ),
             (
-                "SELECT 1 + trim(a) FROM t",
-                unsupported("token after a target", "FROM", 19),
+                "SELECT 1 + trim(a) FROM t WINDOW w AS ()",
+                unsupported("token after a target", "WINDOW", 26),
             ),
             // array_row.rs (M2e-7 built `array[1]` and `row(1)`).
             ("SELECT array 'x'", syntax("'x'", 13)),
             // sublink.rs (M2e-8 built subqueries over the seed SELECT: their
-            // rows are in parser/sublink.rs's tests; a FROM is M3's)
+            // rows are in parser/sublink.rs's tests; a join is M3's, M3a-3)
             (
-                "SELECT exists (select 1 from t)",
-                unsupported("token after a target", "from", 24),
+                "SELECT exists (select 1 from t window w as ())",
+                unsupported("token after a target", "window", 31),
             ),
             (
-                "SELECT array(select 1 from t)",
-                unsupported("token after a target", "from", 22),
+                "SELECT array(select 1 from t window w as ())",
+                unsupported("token after a target", "window", 29),
             ),
             (
-                "SELECT (select 1 from t)",
-                unsupported("token after a target", "from", 17),
+                "SELECT (select 1 from t window w as ())",
+                unsupported("token after a target", "window", 24),
             ),
             (
-                "SELECT ((select 1 from t))",
-                unsupported("token after a target", "from", 18),
+                "SELECT ((select 1 from t window w as ()))",
+                unsupported("token after a target", "window", 25),
             ),
-            ("SELECT (table t)", unsupported("subquery", "table", 8)),
             (
-                "SELECT (with a as (select 1) select 1)",
-                unsupported("subquery", "with", 8),
+                "SELECT (table t union select 1)",
+                unsupported("token after a target", "union", 16),
             ),
-            ("SELECT (values (1))", unsupported("subquery", "values", 8)),
+            (
+                "SELECT (values (1) union select 1)",
+                unsupported("token after a target", "union", 19),
+            ),
             // xml.rs: built (M2e-9); its rows are in parser/xml.rs's tests.
             // json.rs: M2e-10 built the constructors and aggregates, which
             // were here (their rows are in parser/json.rs's tests); OVER after

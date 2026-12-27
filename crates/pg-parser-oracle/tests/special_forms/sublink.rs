@@ -1,7 +1,7 @@
 //! Lane M2e-8, parser/sublink.rs: subqueries in expressions (a scalar
 //! subquery, EXISTS, `ARRAY (SELECT ...)`, IN and ANY/ALL over a subquery)
 //! over the seed SELECT (a target list). M3 builds the rest of the SELECT
-//! inside them.
+//! inside them; the rows from `subquery-where` on hold M3a-1's clauses.
 
 use super::{special, Lane::Sublink, SpecialForm};
 
@@ -66,4 +66,31 @@ pub const FORMS: &[SpecialForm] = &[
     ),
     special("subquery-empty", Sublink, "(SELECT)", None),
     special("subquery-star", Sublink, "(SELECT *)", None),
+    // M3a-1: a subquery with the clauses parser/select.rs builds, as an
+    // operand of every operator form, the BETWEEN lower bound included.
+    special(
+        "subquery-where",
+        Sublink,
+        "(SELECT {} WHERE {})",
+        Some("(SELECT a WHERE {})"),
+    ),
+    special(
+        "exists-group-having",
+        Sublink,
+        "EXISTS (SELECT {} GROUP BY {} HAVING {})",
+        None,
+    ),
+    special(
+        "subquery-distinct-on",
+        Sublink,
+        "(SELECT DISTINCT ON ({}) {})",
+        None,
+    ),
+    special(
+        "in-subquery-grouping-sets",
+        Sublink,
+        "{} IN (SELECT 1 GROUP BY GROUPING SETS (({}), ROLLUP ({})))",
+        None,
+    ),
+    special("subquery-into", Sublink, "(SELECT {} INTO x)", None),
 ];

@@ -1,0 +1,36 @@
+-- M3a-5: VALUES lists and TABLE, as a statement and in every subquery
+-- context. Every unit is accepted by the oracle and parses to the same tree.
+VALUES (1);
+VALUES (1, 2), (3, 4), (5, 6);
+VALUES (1, DEFAULT), (a, b + 1), (DEFAULT, DEFAULT + 1);
+VALUES (1), (1, 2), (1, 2, 3);
+VALUES ((1, 2)), (ROW(1)), (t.*), (a.b[1]);
+VALUES ((VALUES (1))), ((SELECT 1)), ((TABLE t));
+VALUES (values), (values.a), ("values");
+VALUES (a IN (VALUES (1), (2))), (EXISTS (VALUES (1)));
+TABLE t;
+TABLE s.t;
+TABLE c.s.t;
+TABLE t *;
+TABLE ONLY t;
+TABLE ONLY (s.t);
+TABLE values;
+TABLE xmltable;
+TABLE abort;
+SELECT (VALUES (1));
+SELECT (VALUES (1), (2)), ((VALUES (1)));
+SELECT (VALUES (1)).a, (VALUES (1))[1], (VALUES (1))::int;
+SELECT (TABLE t), ((TABLE t)), (TABLE ONLY t).a;
+SELECT a IN (VALUES (1), (2)), a NOT IN (VALUES (1)), a IN (TABLE t);
+SELECT a IN ((VALUES (1))), a = ANY (VALUES (1)), a < ALL (TABLE t);
+SELECT a OPERATOR(=) ALL (VALUES (1)), a = SOME (TABLE ONLY t);
+SELECT EXISTS (VALUES (1)), EXISTS (TABLE t), EXISTS ((VALUES (1)));
+SELECT ARRAY(VALUES (1), (2)), ARRAY(TABLE t), ARRAY((TABLE t));
+SELECT * FROM (VALUES (1), (2)) AS t (a);
+SELECT * FROM (VALUES (1, 2), (3, 4)) AS t (a, b), (VALUES (1)) u;
+SELECT * FROM (VALUES (1)), (TABLE t), (TABLE ONLY t) AS x (y);
+SELECT * FROM LATERAL (VALUES (a)) v, LATERAL (TABLE t) w;
+SELECT * FROM ((VALUES (1))) s, (((TABLE t))) u;
+SELECT a FROM t WHERE a IN (VALUES (1)) GROUP BY (VALUES (1)) HAVING EXISTS (TABLE t);
+SELECT (SELECT (VALUES ((VALUES ((TABLE t))))));
+SELECT (VALUES (1 and 2)), (VALUES (a is null));

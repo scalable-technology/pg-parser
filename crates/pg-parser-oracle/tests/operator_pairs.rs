@@ -243,7 +243,7 @@
 //! | `ALL`, `DISTINCT`, `FROM`, `HAVING`, `LIMIT`, `OFFSET`, `WHERE` first | `SELECT where + a` | yes | `SELECT ALL`, `SELECT DISTINCT`, an empty target list and a clause (M3) |
 //! | another reserved keyword at an operand | `SELECT a + case` | no | it may start another construct (`CASE`, `ARRAY`, a subquery, a clause) |
 //! | a label keyword before a clause keyword | `SELECT a AND having(k)` | both | the label and the clause (M3) |
-//! | `TABLE`, `VALUES` or `WITH` right after the `(` of a `List` form | `SELECT a IN (values(k))`, `SELECT a IN (table)` | both | a subquery that is no seed SELECT (M3; M2e-8 built `a IN (select)`) |
+//! | `WITH` right after the `(` of a `List` form | `SELECT a IN (with)` | no | a WITH subquery (M3b-1; M2e-8 built `a IN (select)`, M3a-5 `a IN (values(k))` and `a IN (table t)`) |
 //! | `::` after `SYMMETRIC` | `SELECT a BETWEEN asymmetric::int AND b` | no | the lower bound starts at `::` |
 //! | a binary operator after `NOT` | `SELECT not / a` | no | an operator token at an expression start |
 //!
@@ -418,16 +418,9 @@ const REASONS: &[Reason] = &[
     Reason {
         family: Family::Operands,
         context: "subquery",
-        tokens: SUBQUERY_STARTS,
-        oracle_ok: true,
-        label: "a VALUES subquery, `a IN (values(k))` (M3)",
-    },
-    Reason {
-        family: Family::Operands,
-        context: "subquery",
-        tokens: SUBQUERY_STARTS,
+        tokens: &["WITH"],
         oracle_ok: false,
-        label: "a subquery start, `a IN (table)`",
+        label: "a WITH subquery start (M3b-1), `a IN (with)`",
     },
     Reason {
         family: Family::Operands,
@@ -444,12 +437,6 @@ const REASONS: &[Reason] = &[
         label: "a binary operator after NOT",
     },
 ];
-
-/// The first token of each `List` form, where pg-parser reports a
-/// subquery after IN or ANY.
-/// The first keywords of a subquery that is no seed `SELECT` (M2e-8:
-/// parser/sublink.rs reads `SELECT` and is Unsupported at these).
-const SUBQUERY_STARTS: &[&str] = &["TABLE", "VALUES", "WITH"];
 
 /// The reserved keywords that start no operand here but another construct
 /// (a clause, a subquery, `ARRAY`, `CASE`, ...), so pg-parser does not yet
