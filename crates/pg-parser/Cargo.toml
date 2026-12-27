@@ -1,19 +1,20 @@
 [package]
 name = "pg-parser"
 description = "Pure-Rust PostgreSQL 17 SQL and PL/pgSQL parser, lexer, splitter, and deparser"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-keywords.workspace = true
-categories.workspace = true
-readme = "../../README.md"
+# Keep the crate usable when copied outside this workspace.
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/tyrauber/pg-parser"
+authors = ["Ty Rauber <ty@scalable.technology>"]
+keywords = ["postgresql", "postgres", "sql", "parser", "plpgsql"]
+categories = ["parsing", "database"]
+readme = "README.md"
 
 [features]
 default = ["serde"]
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { workspace = true, optional = true }
-thiserror.workspace = true
+serde = { version = "1.0", features = ["derive"], optional = true }
+thiserror = "2.0"
