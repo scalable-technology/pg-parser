@@ -1,0 +1,1 @@
+CREATE ROLE a SYSID -1

@@ -245,7 +245,6 @@ pub(super) fn is_type_function_name(kind: &TokenKind) -> bool {
 
 /// `NonReservedWord: IDENT | unreserved_keyword | col_name_keyword |
 /// type_func_name_keyword`.
-#[cfg_attr(not(test), allow(dead_code))] // used by the grammar in a later slice
 pub(super) fn is_non_reserved_word(kind: &TokenKind) -> bool {
     accepts(kind, |entry| {
         matches!(

@@ -1,0 +1,1 @@
+DROP DATABASE d WITH (x)

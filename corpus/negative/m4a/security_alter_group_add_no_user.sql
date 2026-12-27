@@ -1,0 +1,1 @@
+ALTER GROUP a ADD b

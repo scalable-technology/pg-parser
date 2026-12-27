@@ -63,7 +63,11 @@
 //!   name (lowercase). Which keywords a name takes is decided only by
 //!   the predicates of `parser/names.rs`, so an `_LA` token is never a name;
 //! - any number of statements separated by `;`, with PostgreSQL's exact
-//!   `stmt_location` / `stmt_len`.
+//!   `stmt_location` / `stmt_len`;
+//! - every other statement goes to the router of `parser/ddl/` (M4a), which
+//!   builds the utility, security, catalog object, table and routine
+//!   statements (its module docs list each family's files); a statement
+//!   that holds a `SELECT` (views, `CREATE TABLE AS`, DML) is Wave 2.
 //!
 //! Token values come from the crate's `values` decoders, which mirror
 //! `scan.l`; the grammar reads the token stream that `base_yylex` makes
@@ -82,6 +86,7 @@
 
 mod array_row;
 mod cte;
+mod ddl;
 mod dml;
 mod expr;
 mod from;
@@ -530,18 +535,18 @@ impl<'a> Parser<'a> {
     /// One statement starting at `token`. On success the cursor is at the `;`
     /// that ends it, or at the end of input.
     ///
-    /// Each statement start goes to the module that reads it (M3a-0):
+    /// Each statement start goes to the module that reads it:
     /// `SELECT`, `VALUES`, `TABLE`, `WITH`, `WITH_LA` and `(` to
     /// parser/select.rs ([`Parser::parse_select_stmt`]); `INSERT`, `UPDATE`
     /// and `DELETE` to parser/dml.rs ([`Parser::parse_dml_stmt`]); `MERGE`
-    /// to parser/merge.rs ([`Parser::parse_merge_stmt`]). Any other start is
-    /// Unsupported (M4).
+    /// to parser/merge.rs ([`Parser::parse_merge_stmt`]); every other
+    /// statement to parser/ddl/mod.rs ([`Parser::parse_ddl_stmt`]).
     fn parse_stmt(&mut self, token: &'a Token) -> Result<Node> {
         match stmt_start(token) {
             Some(Start::Select) => self.parse_select_stmt(token),
             Some(Start::Dml) => self.parse_dml_stmt(token).map(|stmt| *stmt),
             Some(Start::Merge) => self.parse_merge_stmt(token),
-            None => Err(self.unsupported(token, "statement")),
+            None => self.parse_ddl_stmt(token),
         }
     }
 

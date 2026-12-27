@@ -1,0 +1,1 @@
+CREATE FUNCTION f[1]() AS ''

@@ -1936,7 +1936,7 @@ const CONTINUES_A_EXPR: [PgToken; 14] = [
 
 /// The `BARE_LABEL` keywords that gram.y lets follow an `a_expr` inside a
 /// larger `a_expr` (see [`Parser::is_bare_label`]).
-fn continues_expression(token: &Token) -> bool {
+pub(super) fn continues_expression(token: &Token) -> bool {
     matches!(
         token.kind,
         TokenKind::Keyword {

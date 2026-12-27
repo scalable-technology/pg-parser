@@ -1,0 +1,58 @@
+-- M4a-4: CREATE TABLE (CreateStmt) and CREATE FOREIGN TABLE
+-- (CreateForeignTableStmt): every form, the OptTemp heads, the clauses
+-- after the element list, columns, typed tables, partitions. Every unit is
+-- accepted by the oracle and parses to the same tree.
+CREATE TABLE t (a int);
+CREATE TABLE t ();
+CREATE TABLE IF NOT EXISTS s.t (a int, b text);
+CREATE TABLE c.s.t (a int);
+CREATE TEMP TABLE t (a int);
+CREATE TEMPORARY TABLE t (a int);
+CREATE LOCAL TEMP TABLE t (a int);
+CREATE LOCAL TEMPORARY TABLE t (a int);
+CREATE GLOBAL TEMP TABLE t (a int);
+CREATE GLOBAL TEMPORARY TABLE IF NOT EXISTS t (a int);
+CREATE UNLOGGED TABLE t (a int);
+create table "T" ("A" int4, b varchar(10), c numeric(10, 2), d timestamp with time zone);
+CREATE TABLE t (a int[], b int ARRAY[3], c double precision, d interval day to second(3), e bit varying(4));
+CREATE TABLE t (a setof int, b s.typ, c "Q".x(1));
+CREATE TABLE t (a int) INHERITS (p);
+CREATE TABLE t (a int) INHERITS (p, s.q);
+CREATE TABLE t (a int) USING heap;
+CREATE TABLE t (a int) WITH (fillfactor = 70, autovacuum_enabled = false, toast.x = 'y', z);
+CREATE TABLE t (a int) WITHOUT OIDS;
+CREATE TEMP TABLE t (a int) ON COMMIT DROP;
+CREATE TEMP TABLE t (a int) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE t (a int) ON COMMIT PRESERVE ROWS;
+CREATE TABLE t (a int) TABLESPACE ts;
+CREATE TABLE t (a int) INHERITS (p) PARTITION BY RANGE (a) USING heap WITH (fillfactor = 1) ON COMMIT PRESERVE ROWS TABLESPACE ts;
+CREATE TABLE t (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE t (a int, b text) PARTITION BY HASH (a, b);
+CREATE TABLE t (a int, b text) PARTITION BY "Range" (a);
+CREATE TABLE t (a int, b text) PARTITION BY range (a COLLATE "C" text_ops, (a + 1), (lower(b)) COLLATE x.y s.ops);
+CREATE TABLE t (a int, b text) PARTITION BY RANGE (b varchar_pattern_ops);
+CREATE TABLE t (a int STORAGE plain, b text STORAGE DEFAULT COMPRESSION lz4, c text COMPRESSION default);
+CREATE TABLE t (a int OPTIONS (x 'y', "Z" $$w$$));
+CREATE TABLE t (exclude int, generated int, storage int, compression text, "check" int);
+CREATE TABLE t (a generated, b storage);
+CREATE TABLE t (LIKE s);
+CREATE TABLE t (LIKE s.u INCLUDING ALL);
+CREATE TABLE t (LIKE s INCLUDING ALL EXCLUDING COMMENTS, a int, LIKE u EXCLUDING ALL INCLUDING INDEXES);
+CREATE TABLE t (LIKE s INCLUDING COMMENTS INCLUDING COMPRESSION INCLUDING CONSTRAINTS INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY INCLUDING INDEXES INCLUDING STATISTICS INCLUDING STORAGE);
+CREATE TABLE t OF typ;
+CREATE TABLE t OF s.typ (a WITH OPTIONS NOT NULL, b DEFAULT 1, c, PRIMARY KEY (a), CHECK (b > 0));
+CREATE TABLE IF NOT EXISTS t OF typ (a) PARTITION BY LIST (a) WITH (fillfactor = 1) TABLESPACE ts;
+CREATE TABLE p PARTITION OF q FOR VALUES IN (1, 2, 'x', NULL);
+CREATE TABLE p PARTITION OF q (a NOT NULL, CONSTRAINT c CHECK (a > 0)) FOR VALUES IN (1) PARTITION BY LIST (b);
+CREATE TABLE p PARTITION OF q FOR VALUES FROM (MINVALUE, 1) TO (MAXVALUE, 'x');
+CREATE TABLE p PARTITION OF q FOR VALUES FROM (1 + 1) TO (now());
+CREATE TABLE p PARTITION OF q FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE p PARTITION OF q FOR VALUES WITH (remainder 0, modulus 2);
+CREATE TABLE p PARTITION OF q DEFAULT;
+CREATE TEMP TABLE IF NOT EXISTS p PARTITION OF s.q DEFAULT USING heap ON COMMIT DROP;
+CREATE FOREIGN TABLE t (a int) SERVER s;
+CREATE FOREIGN TABLE IF NOT EXISTS s.t (a int OPTIONS (x 'y') NOT NULL, b text) INHERITS (p) SERVER srv OPTIONS (a 'b', c '');
+CREATE FOREIGN TABLE t () SERVER s;
+CREATE FOREIGN TABLE p PARTITION OF q FOR VALUES IN (1) SERVER s;
+CREATE FOREIGN TABLE IF NOT EXISTS p PARTITION OF q (a DEFAULT 0) DEFAULT SERVER s OPTIONS (o 'v');
+CREATE TABLE t (a int); CREATE TABLE u (b int);
