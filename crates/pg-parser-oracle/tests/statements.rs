@@ -455,6 +455,7 @@ const REASONS: &[Reason] = &[
     reason(Operand, STATEMENT, &["UPDATE", "DELETE"], Slice("M3b-4"), "UPDATE and DELETE: `UPDATE t SET a = DEFAULT FROM u ...`"),
     reason(Operand, STATEMENT, &["MERGE"], Slice("M3d-1"), "MERGE: `MERGE INTO t USING s ON DEFAULT ...`"),
     reason(Operand, AFTER_TARGET, &["("], FailClosed, "( after a keyword that is no function name, as a target: `SELECT between(k) FROM t`"),
+    reason(Operand, "token after an operand", &["("], FailClosed, "( after a keyword that is no function name, in an XMLTABLE b_expr: `PATH between(k)`"),
     reason(Operand, "token after a call argument", &["("], FailClosed, "( after a keyword that is no function name, as an argument: `f(between(k))`"),
     reason(Operand, "token in a FILTER clause", &["("], FailClosed, "( after a keyword that is no function name, in FILTER: `FILTER (WHERE between(k))`"),
     reason(Operand, "token in a SQL/JSON expression", &["("], FailClosed, "( after a keyword that is no function name, in a JSON aggregate: `json_objectagg(between(k) : b)`"),

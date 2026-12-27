@@ -1304,15 +1304,7 @@ mod tests {
                 "SELECT (SELECT 1 FROM json_table(j, '$' COLUMNS (a int)))",
                 unsupported("table function in FROM", "json_table", 22),
             ),
-            (
-                "SELECT (SELECT 1 FROM xmltable('/' PASSING x COLUMNS a int))",
-                unsupported("table function in FROM", "xmltable", 22),
-            ),
-            // xmltable.rs (M3c-4) and json_table.rs (M3c-5), FROM items.
-            (
-                "SELECT * FROM xmltable('/' PASSING x COLUMNS a int)",
-                unsupported("table function in FROM", "xmltable", 14),
-            ),
+            // json_table.rs (M3c-5), FROM item.
             (
                 "SELECT * FROM json_table(j, '$' COLUMNS (a int))",
                 unsupported("table function in FROM", "json_table", 14),
