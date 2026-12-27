@@ -99,8 +99,15 @@
 //! the name's). No action of these rules raises an error: every
 //! rejection is the grammar's (`tests::invalid_function_tables_are_syntax_errors`).
 //!
-//! XMLTABLE and JSON_TABLE remain unsupported. A SELECT tail after a
-//! subquery inside an open FROM parenthesis continues the query, so
+//! **Built (M3c-4): XMLTABLE.** `[LATERAL] xmltable opt_alias_clause` at
+//! `XMLTABLE (` ([`Parser::at_xmltable`]), a `RangeTableFunc` read whole by
+//! parser/xmltable.rs, its alias here.
+//!
+//! **Built (M3c-5): JSON_TABLE.** `[LATERAL] json_table opt_alias_clause`
+//! at `JSON_TABLE (` ([`Parser::at_json_table`]), a `JsonTable` read whole
+//! by parser/json_table.rs, its alias here; a piece of its height, as a
+//! relation is. A SELECT tail after a subquery inside an open FROM
+//! parenthesis continues the query, so
 //! `((SELECT 1) UNION SELECT 2) s` makes one RangeSubselect.
 //!
 //! **What may follow a `table_ref`** (the oracle, every kwlist.h keyword
@@ -210,6 +217,7 @@
 //! stops them at 51, 51, 51 and 63 levels at `max_depth` 256.
 
 use super::indirection::is_star;
+use super::json_table::json_table_node;
 use super::names::{is_col_id, is_col_label, is_type_function_name};
 use super::select::is_select_clause;
 use super::sublink::{starts_select, AFTER_INNER_SELECT};
@@ -217,8 +225,9 @@ use super::{is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, Alias, CollateClause, ColumnDef, JoinExpr, JoinType, List, Node, RangeFunction,
-    RangeSubselect, RangeTableSample, RangeVar, String as PgString, Token as PgToken, TypeName,
+    node, Alias, CollateClause, ColumnDef, JoinExpr, JoinType, JsonTable, List, Node,
+    RangeFunction, RangeSubselect, RangeTableSample, RangeVar, String as PgString,
+    Token as PgToken, TypeName,
 };
 
 /// The keywords that start a join after a `table_ref` (`joined_table`,
@@ -376,6 +385,9 @@ pub(super) struct FromList {
     sample: Option<Box<Sample>>,
     /// The function table whose next function the caller reads.
     func: Option<Box<FuncTable>>,
+    /// A JSON_TABLE item the caller reads next ([`Step::Function`]); `true`
+    /// after `LATERAL`.
+    json_table: Option<bool>,
     /// The list ended.
     done: bool,
     /// The error that ended the list, once one happened.
@@ -392,7 +404,7 @@ impl FromList {
     /// The caller reads a function of its function table next
     /// ([`Step::Function`]), not a subquery item's SELECT.
     pub(super) fn wants_function(&self) -> bool {
-        self.func.is_some()
+        self.func.is_some() || self.json_table.is_some()
     }
 
     /// Its items and the height of the tallest, taken out.
@@ -525,6 +537,7 @@ impl Parser<'_> {
             sub: None,
             sample: None,
             func: None,
+            json_table: None,
             done: false,
             error: None,
         })
@@ -568,12 +581,20 @@ impl Parser<'_> {
             self.bump();
             return match self.peek() {
                 Some(open) if open.kind == TokenKind::LParen => self.lateral_subquery(from),
+                Some(_) if self.at_xmltable() => self.xmltable_item(from, true),
+                Some(_) if self.at_json_table() => self.json_table_item(from, true),
                 Some(_) if self.at_function_table(false) => self.function_table(from, true),
                 next => Err(self.lateral_error(next)),
             };
         }
         if first.kind == TokenKind::LParen {
             return self.paren_start(from);
+        }
+        if self.at_xmltable() {
+            return self.xmltable_item(from, false);
+        }
+        if self.at_json_table() {
+            return self.json_table_item(from, false);
         }
         if self.at_function_table(false) {
             return self.function_table(from, false);
@@ -587,6 +608,66 @@ impl Parser<'_> {
         }
         self.piece_done(from, table_piece(rangevar, 0))?;
         Ok(None)
+    }
+
+    /// Whether `XMLTABLE (` is at the cursor (M3c-4); without the `(`
+    /// `xmltable` is a relation's name.
+    fn at_xmltable(&self) -> bool {
+        self.peek()
+            .is_some_and(|t| is_keyword(t, PgToken::Xmltable))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    #[inline(never)]
+    fn xmltable_item(&mut self, from: &mut FromList, lateral: bool) -> Result<Option<Step>> {
+        let mut item = self.parse_xmltable()?;
+        let height = self.height;
+        let alias = self.opt_alias()?;
+        if let Some(node::Node::RangeTableFunc(table)) = item.node.as_mut() {
+            table.lateral = lateral;
+            table.alias = alias;
+        }
+        self.piece_done(from, table_piece(item, height))?;
+        Ok(None)
+    }
+
+    /// Whether `JSON_TABLE (` is at the cursor (M3c-5); without the `(`
+    /// `json_table` is a relation's name.
+    fn at_json_table(&self) -> bool {
+        self.peek()
+            .is_some_and(|t| is_keyword(t, PgToken::JsonTable))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    /// `[LATERAL] json_table opt_alias_clause` at the cursor, `JSON_TABLE
+    /// (`: parser/select.rs's loop reads it ([`Step::Function`],
+    /// [`Parser::read_function_part`]), as a function table's function, so
+    /// its expressions recurse from that loop's frame, not from this
+    /// module's steps.
+    fn json_table_item(&mut self, from: &mut FromList, lateral: bool) -> Result<Option<Step>> {
+        from.json_table = Some(lateral);
+        Ok(Some(Step::Function))
+    }
+
+    /// The JSON_TABLE item `table` (parser/json_table.rs,
+    /// [`Parser::read_json_table`]) and its height, or its error: its
+    /// `opt_alias_clause`, then a piece as a relation is. An error waits in
+    /// the list.
+    #[inline(never)]
+    fn push_json_table(&mut self, from: &mut FromList, table: Result<(Box<JsonTable>, usize)>) {
+        let result = table.and_then(|(mut table, height)| {
+            table.alias = self.opt_alias()?;
+            self.piece_done(from, table_piece(json_table_node(table), height))
+        });
+        if let Err(e) = result {
+            from.error = Some(e);
+        }
     }
 
     /// A `(` after `LATERAL` (the cursor): a `select_with_parens` if a
@@ -1058,8 +1139,8 @@ impl Parser<'_> {
         self.piece_done(from, piece)
     }
 
-    /// The error after `LATERAL` when neither `(` nor a function table
-    /// follows (`next`): `XMLTABLE (` or `JSON_TABLE (` (their stubs); a
+    /// The error after `LATERAL` when neither `(`, `XMLTABLE (`, `JSON_TABLE (`,
+    /// nor a function table follows (`next`): a
     /// name ([`Parser::after_name_error`]: `LATERAL t x` at `x`, `LATERAL
     /// t` at the end, `LATERAL row(1)` at the `(`); any other token is the
     /// oracle's syntax error at it (`LATERAL 1` at `1`).
@@ -1106,9 +1187,9 @@ impl Parser<'_> {
     }
 
     /// The error for a `table_ref` (or `LATERAL` item) that starts at `t`
-    /// (the cursor) and is neither a relation nor a function table
-    /// ([`Parser::at_function_table`] read those), if it is one:
-    /// `XMLTABLE (` and `JSON_TABLE (` (their stubs); any other reserved or
+    /// (the cursor) and is neither a relation, `XMLTABLE (`, `JSON_TABLE (`,
+    /// nor a function table ([`Parser::at_function_table`] read those), if it
+    /// is one: any other reserved or
     /// `type_func_name` keyword is a syntax error at it, or (`CAST` and a
     /// `type_func_name` keyword, which only a `(` may follow) at the token
     /// after it. The oracle: `FROM select`, `FROM where` at the keyword;
@@ -1116,13 +1197,10 @@ impl Parser<'_> {
     /// for a `ColId`, and a token that is no keyword.
     fn function_item_error(&self, t: &Token) -> Option<Error> {
         let next = self.tokens.get(self.pos + 1);
-        let paren = next.is_some_and(|n| n.kind == TokenKind::LParen);
         let TokenKind::Keyword { token: id, .. } = t.kind else {
             return None;
         };
         match id {
-            PgToken::Xmltable if paren => Some(self.unbuilt_xmltable(t)),
-            PgToken::JsonTable if paren => Some(self.unbuilt_json_table(t)),
             _ if is_col_id(&t.kind) => None,
             _ if id == PgToken::Cast || is_type_function_name(&t.kind) => Some(self.syntax(next)),
             _ => Some(self.syntax(Some(t))),
@@ -1182,8 +1260,14 @@ impl Parser<'_> {
     /// ([`FromList::func`]), at the cursor, for parser/select.rs's loop
     /// ([`Step::Function`]): [`Parser::read_windowless`], kept in the table
     /// with its height ([`Parser::height`]). An error waits in the list.
+    /// A JSON_TABLE item ([`FromList::json_table`]) is read here whole
+    /// ([`Parser::read_json_table`]).
     #[inline(never)]
     pub(super) fn read_function_part(&mut self, from: &mut FromList) {
+        if let Some(lateral) = from.json_table.take() {
+            let table = self.read_json_table(lateral);
+            return self.push_json_table(from, table);
+        }
         let rowsfrom = from.func.as_ref().is_some_and(|f| f.rowsfrom);
         let func = self.read_windowless(rowsfrom);
         self.push_function(from, func);
@@ -2422,34 +2506,7 @@ mod tests {
 
     #[test]
     fn unbuilt_from_items_are_unsupported() {
-        for (sql, token) in [
-            (
-                "SELECT * FROM t JOIN json_table(a, '$' COLUMNS (c int)) j ON true",
-                "json_table",
-            ),
-            (
-                "SELECT * FROM LATERAL json_table(a, '$' COLUMNS (c int))",
-                "json_table",
-            ),
-            (
-                "SELECT * FROM f() x, xmltable('/r' PASSING a COLUMNS c int)",
-                "xmltable",
-            ),
-            (
-                "SELECT * FROM xmltable('/r' PASSING a COLUMNS c int)",
-                "xmltable",
-            ),
-            (
-                "SELECT * FROM json_table(a, '$' COLUMNS (c int))",
-                "json_table",
-            ),
-            (
-                "SELECT * FROM LATERAL xmltable('/r' PASSING a COLUMNS c int)",
-                "xmltable",
-            ),
-            ("SELECT * FROM t.*", "*"),
-            ("SELECT * FROM t[1]", "["),
-        ] {
+        for (sql, token) in [("SELECT * FROM t.*", "*"), ("SELECT * FROM t[1]", "[")] {
             let offset = sql
                 .rfind(token)
                 .unwrap_or_else(|| panic!("{token:?} in {sql:?}"));

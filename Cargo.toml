@@ -6,6 +6,7 @@ members = [
     "crates/pg-parser-codegen",
 ]
 default-members = ["crates/pg-parser"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

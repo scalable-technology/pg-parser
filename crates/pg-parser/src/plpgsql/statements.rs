@@ -169,8 +169,12 @@ impl<'a> Parser<'a> {
             self.require("=")?;
         }
         self.validate(target, EXPR)?;
-        let rhs = self.read(&[";"])?;
-        self.validate(rhs, EXPR)?;
+        // RAW_PARSE_PLPGSQL_ASSIGN accepts an empty RHS. Other expressions,
+        // including declaration initializers, still require a value.
+        if !self.at(";") {
+            let rhs = self.read(&[";"])?;
+            self.validate(rhs, EXPR)?;
+        }
         let end = self
             .pos
             .checked_sub(1)

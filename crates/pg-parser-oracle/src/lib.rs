@@ -5,6 +5,7 @@
 // owns its layout, and the codegen-fresh gate checks it.
 #[rustfmt::skip]
 pub mod convert;
+pub mod fuzz;
 pub mod slt;
 
 /// Outcome of comparing the two crates' `split_with_scanner` results exactly.

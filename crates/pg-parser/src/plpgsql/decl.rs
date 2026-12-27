@@ -37,7 +37,7 @@ impl Parser<'_> {
         if !constant && (self.at("cursor") || self.at("no") || self.at("scroll")) {
             return self.declare_cursor(name, line);
         }
-        let type_name = self.read_type(&["collate", "not", ":=", "=", "default", ";"])?;
+        let type_name = self.read_type()?;
         let mut datum = Datum::variable(name, line, type_name);
         datum.constant = constant;
         if self.eat("collate") {
@@ -63,10 +63,43 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn read_type(&mut self, stops: &[&str]) -> Result<String> {
-        // The pinned compiler's parse_datatype shim keeps the declaration
-        // text, including whitespace, without resolving SQL type names.
-        Ok(self.read_span(stops, false)?.into())
+    fn read_type(&mut self) -> Result<String> {
+        // pl_gram.y's read_datatype stops at these followers even outside
+        // cursor arguments. Unlike read_sql_construct, it stops at ';' or
+        // an initializer even with an unfinished typmod. The reference's
+        // parse_datatype shim retains that raw text without SQL validation.
+        let start = self.offset();
+        let mut parens = 0;
+        loop {
+            if self.text().is_empty() {
+                return Err(self.error("incomplete data type declaration"));
+            }
+            if [";", "collate", "not", "=", ":=", "default"]
+                .iter()
+                .any(|word| self.at(word))
+                || parens == 0 && (self.at(",") || self.at(")"))
+            {
+                break;
+            }
+            if self.at("(") {
+                parens += 1;
+                if parens > super::MAX_DEPTH {
+                    return Err(crate::Error::RecursionLimit {
+                        limit: super::MAX_DEPTH,
+                        offset: self.base_offset.saturating_add(self.offset()),
+                    });
+                }
+            } else if self.at(")") {
+                parens -= 1;
+            }
+            self.bump()?;
+        }
+        let text = self
+            .sql
+            .get(start..self.offset())
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| self.error("missing data type declaration"))?;
+        Ok(text.into())
     }
 
     fn declare_cursor(&mut self, name: String, line: i64) -> Result<()> {
@@ -78,7 +111,7 @@ impl Parser<'_> {
             loop {
                 let line = self.line();
                 let name = self.name()?;
-                let ty = self.read_type(&[",", ")"])?;
+                let ty = self.read_type()?;
                 arguments.push(self.add_named(Datum::variable(name, line, ty))?);
                 if !self.eat(",") {
                     break;

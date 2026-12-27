@@ -1,0 +1,55 @@
+# libFuzzer targets for pg-parser, differential against the PostgreSQL 17
+# oracle. Excluded from the root workspace (`exclude = ["fuzz"]`), so stable
+# `cargo test` and `ci/pg-parser-deps.txt` never see libfuzzer-sys. See
+# README.md.
+[package]
+name = "pg-parser-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pg-parser-oracle = { path = "../crates/pg-parser-oracle" }
+
+# Its own workspace: never a member of the root one.
+[workspace]
+
+[[bin]]
+name = "fuzz_parse"
+path = "fuzz_targets/fuzz_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_scan"
+path = "fuzz_targets/fuzz_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_split"
+path = "fuzz_targets/fuzz_split.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_plpgsql"
+path = "fuzz_targets/fuzz_plpgsql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_deparse"
+path = "fuzz_targets/fuzz_deparse.rs"
+test = false
+doc = false
+bench = false
