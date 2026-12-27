@@ -11,34 +11,34 @@
 alone:xmltable unsupported=2
 alone:xmltable-namespaces unsupported=2
 alone:xmltable-lateral unsupported=2
-alone:json-table unsupported=2
-alone:json-table-nested unsupported=2
-alone:json-table-exists-on-error unsupported=2
-alone:total unsupported=12
+alone:json-table unsupported=0
+alone:json-table-nested unsupported=0
+alone:json-table-exists-on-error unsupported=0
+alone:total unsupported=6
 
 # Family context: the row in the 7 statement contexts = 7 cases per line.
 context:xmltable unsupported=7
 context:xmltable-namespaces unsupported=7
 context:xmltable-lateral unsupported=7
-context:json-table unsupported=7
-context:json-table-nested unsupported=7
-context:json-table-exists-on-error unsupported=7
-context:total unsupported=42
+context:json-table unsupported=0
+context:json-table-nested unsupported=0
+context:json-table-exists-on-error unsupported=0
+context:total unsupported=21
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:xmltable unsupported=4352
 operand:xmltable-namespaces unsupported=4352
 operand:xmltable-lateral unsupported=494
-operand:json-table unsupported=2176
-operand:json-table-nested unsupported=2176
-operand:json-table-exists-on-error unsupported=2176
-operand:total unsupported=15726
+operand:json-table unsupported=112
+operand:json-table-nested unsupported=112
+operand:json-table-exists-on-error unsupported=112
+operand:total unsupported=9534
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:xmltable unsupported=1964
 kw:xmltable-namespaces unsupported=1964
 kw:xmltable-lateral unsupported=1964
-kw:json-table unsupported=1964
-kw:json-table-nested unsupported=1964
-kw:json-table-exists-on-error unsupported=1964
-kw:total unsupported=11784
+kw:json-table unsupported=0
+kw:json-table-nested unsupported=0
+kw:json-table-exists-on-error unsupported=0
+kw:total unsupported=5892

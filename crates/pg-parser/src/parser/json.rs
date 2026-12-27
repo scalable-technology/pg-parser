@@ -436,7 +436,7 @@ const FUNC_KEYWORDS: [PgToken; 23] = [
 ];
 
 /// `makeJsonFormat(JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1)`.
-fn default_format() -> JsonFormat {
+pub(super) fn default_format() -> JsonFormat {
     JsonFormat {
         format_type: JsonFormatType::JsFormatDefault.into(),
         encoding: JsonEncoding::JsEncDefault.into(),
@@ -465,7 +465,7 @@ pub(super) fn json_is_predicate(
 }
 
 /// `makeJsonValueExpr(expr, NULL, format)`.
-fn value_expr(expr: Box<Node>, format: JsonFormat) -> Box<JsonValueExpr> {
+pub(super) fn value_expr(expr: Box<Node>, format: JsonFormat) -> Box<JsonValueExpr> {
     Box::new(JsonValueExpr {
         raw_expr: Some(expr),
         formatted_expr: None,
@@ -888,7 +888,7 @@ impl Parser<'_> {
 
     /// `json_format_clause_opt` at the cursor: the `FORMAT JSON` read, or
     /// the default; and whether one was read.
-    fn optional_json_format(&mut self) -> Result<(JsonFormat, bool)> {
+    pub(super) fn optional_json_format(&mut self) -> Result<(JsonFormat, bool)> {
         if self
             .peek()
             .is_some_and(|t| is_keyword(t, PgToken::FormatLa))
@@ -1006,7 +1006,7 @@ impl Parser<'_> {
     /// `json_wrapper_behavior` at the cursor (`WITH` or `WITHOUT`):
     /// `WITHOUT [ARRAY] WRAPPER` or `WITH [CONDITIONAL | UNCONDITIONAL]
     /// [ARRAY] WRAPPER` (`ARRAY` is a noise word).
-    fn read_wrapper(&mut self) -> Result<JsonWrapper> {
+    pub(super) fn read_wrapper(&mut self) -> Result<JsonWrapper> {
         let with = self.peek().is_some_and(|t| is_keyword(t, PgToken::With));
         self.bump();
         let mut wrapper = if with {
@@ -1033,7 +1033,7 @@ impl Parser<'_> {
 
     /// `json_quotes_clause_opt` at the cursor (`KEEP` or `OMIT`): `QUOTES
     /// [ON SCALAR STRING]` after it.
-    fn read_quotes(&mut self) -> Result<()> {
+    pub(super) fn read_quotes(&mut self) -> Result<()> {
         self.bump();
         self.expect_json_keyword(PgToken::Quotes)?;
         if self.peek().is_some_and(|t| is_keyword(t, PgToken::On)) {
@@ -1048,7 +1048,7 @@ impl Parser<'_> {
     /// `FALSE`, `UNKNOWN`, `EMPTY ARRAY`, `EMPTY OBJECT`, or `EMPTY` alone
     /// (`JSON_BEHAVIOR_EMPTY_ARRAY`, "for Oracle compatibility"). `None`
     /// at any other token, the cursor where it was.
-    fn read_behavior_type(&mut self) -> Result<Option<JsonBehaviorType>> {
+    pub(super) fn read_behavior_type(&mut self) -> Result<Option<JsonBehaviorType>> {
         let Some(t) = self.peek() else {
             return Ok(None);
         };
