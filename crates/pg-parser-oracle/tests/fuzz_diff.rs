@@ -251,16 +251,16 @@ fn operator_runs_match_the_oracle() {
     assert_clean(cases.len() * TEXT_CHECKS.len(), &failed);
 }
 
-/// The fastest of two runs of `f`.
+/// The fastest of five runs of `f`.
 fn fastest(f: impl Fn()) -> Duration {
-    (0..2)
+    (0..5)
         .map(|_| {
             let start = Instant::now();
             f();
             start.elapsed()
         })
         .min()
-        .expect("two runs")
+        .expect("five runs")
 }
 
 /// Operator runs of 64 KiB and more scan in linear time. PostgreSQL's
@@ -583,6 +583,27 @@ fn depth_on_rejected_input_needs_an_unbounded_rejection() {
     let truncated = format!("SELECT {}1", "(SELECT ".repeat(200));
     assert!(pg_parser_oracle::bracket_depth(&truncated).unwrap() < 256);
     assert_eq!(check(Check::Parse, &truncated).ok(), Some(Bucket::Depth));
+}
+
+/// Comments around or inside a unary sign chain must not fool `KnownGap`:
+/// a comment between an operand and a binary minus still counts the first
+/// minus as binary (so 1 + 256 signs after `1 /* c */` is not a 257-sign
+/// unary chain), and a comment inside a 257-sign unary chain still counts as
+/// the documented unary-minus `KnownGap`.
+#[test]
+fn sign_run_filters_comments() {
+    // 1 /* c */ - (- repeated 255 times) 1 -> 1 binary minus + 256 unary minuses
+    // preceded by a parenthesized wrapper so pg-parser hits max_depth (256)
+    // prematurely with only 256 unary signs.
+    let binary_after_comment = format!("SELECT (1 /* c */ {}1)", "- ".repeat(257));
+    let found = check(Check::Parse, &binary_after_comment).expect_err("not a 257-unary chain");
+    assert_eq!(found.bucket, Bucket::Mismatch, "{found}");
+
+    let unary_with_comment = format!("SELECT - /* c */ {}1", "- ".repeat(256));
+    assert_eq!(
+        check(Check::Parse, &unary_with_comment).ok(),
+        Some(Bucket::KnownGap)
+    );
 }
 
 #[test]

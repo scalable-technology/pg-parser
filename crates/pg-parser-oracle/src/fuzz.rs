@@ -501,19 +501,23 @@ fn sign_run(sql: &str) -> usize {
             KeywordKind::NoKeyword | KeywordKind::ReservedKeyword
         )
     };
-    let tokens = &scanned.tokens;
+    let tokens: Vec<_> = scanned
+        .tokens
+        .iter()
+        .filter(|token| !is(token, &[Token::SqlComment, Token::CComment]))
+        .collect();
     let mut longest = 0;
     let mut i = 0;
     while i < tokens.len() {
-        if !sign(&tokens[i]) {
+        if !sign(tokens[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        while tokens.get(i).is_some_and(sign) {
+        while tokens.get(i).is_some_and(|token| sign(token)) {
             i += 1;
         }
-        let binary = start > 0 && ends_operand(&tokens[start - 1]);
+        let binary = start > 0 && ends_operand(tokens[start - 1]);
         if tokens
             .get(i)
             .is_some_and(|token| is(token, &[Token::Iconst, Token::Fconst]))
