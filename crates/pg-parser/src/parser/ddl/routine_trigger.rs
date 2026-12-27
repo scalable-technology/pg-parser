@@ -58,6 +58,16 @@ impl<'a> Parser<'a> {
     /// `STATEMENT`; `CREATE TRIGGER t ... DEFERRABLE` and `... FROM u` at
     /// that keyword; `WHEN` before `FOR` at the `FOR`.
     pub(super) fn parse_create_trigger(&mut self, first: &Token, replace: bool) -> Result<Node> {
+        let stmt = self.parse_create_trigger_inner(first, replace);
+        self.finished(stmt)
+    }
+
+    /// `CreateTrigStmt` without a statement-end check, for `schema_stmt`.
+    pub(in crate::parser::ddl) fn parse_create_trigger_inner(
+        &mut self,
+        first: &Token,
+        replace: bool,
+    ) -> Result<Node> {
         let isconstraint = self.eat_keyword(PgToken::Constraint);
         self.expect_kw(PgToken::Trigger)?;
         if isconstraint && replace {
@@ -120,7 +130,6 @@ impl<'a> Parser<'a> {
         stmt.funcname = self.parse_func_name()?;
         self.expect_token(TokenKind::LParen)?;
         stmt.args = self.parse_trigger_func_args()?;
-        self.finish_stmt()?;
         Ok(node_of(node::Node::CreateTrigStmt(Box::new(stmt))))
     }
 
