@@ -534,7 +534,10 @@ impl<'a> Parser<'a> {
                     (None, 0)
                 } else {
                     let name = format!("__Case__Variable_{}__", self.datums.len());
-                    let id = self.add_named(Datum::variable(name.clone(), line, INT.into()))?;
+                    // PG17 make_case binds the compiler variable without the
+                    // duplicate-name check used for user declarations.
+                    let id = self.add(Datum::variable(name.clone(), line, INT.into()));
+                    self.bind(name.clone(), id)?;
                     (Some(name), id as i64)
                 };
                 let mut arms = Vec::with_capacity(whens.len());
