@@ -1,6 +1,5 @@
-//! `COMMENT ON <object> IS comment_text` (M4a-1): `CommentStmt` (gram.y
-//! 7049), every object kind but `AGGREGATE` (`aggr_args` is not built)
-//! and `OPERATOR` (`operator_with_argtypes`), which are Unsupported.
+//! `COMMENT ON <object> IS comment_text` (M4a-1, W3-b): `CommentStmt`
+//! (gram.y 7049), every object kind.
 //!
 //! The `object` node is the oracle's (`dump-ast`):
 //! - `object_type_any_name any_name` and `COLUMN any_name`: a `List` of
@@ -9,6 +8,10 @@
 //! - `TYPE_P Typename`, `DOMAIN_P Typename`: a `TypeName`;
 //! - `FUNCTION`, `PROCEDURE`, `ROUTINE function_with_argtypes`: an
 //!   `ObjectWithArgs`;
+//! - `OPERATOR operator_with_argtypes`: an `ObjectWithArgs` with
+//!   `objargs` only (parser/ddl/routine_operator.rs);
+//! - `AGGREGATE aggregate_with_argtypes`: an `ObjectWithArgs` of the
+//!   aggregate's arguments ([`Parser::parse_comment_aggregate`]);
 //! - `CONSTRAINT name ON any_name`, `object_type_name_on_any_name name ON
 //!   any_name` (`POLICY`, `RULE`, `TRIGGER`): a `List` of the table's
 //!   names and then the `String` name;
@@ -21,13 +24,18 @@
 //! - `LARGE_P OBJECT_P NumericOnly`: the `Integer` or `Float`;
 //! - `CAST '(' Typename AS Typename ')'`: a `List` of the two `TypeName`s.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
-use crate::parser::ddl::common::{keyword_id, list_node, string_node, type_name_node};
-use crate::parser::ddl::signature::object_with_args_node;
+use crate::parser::ddl::common::{is_op, keyword_id, list_node, string_node, type_name_node};
+use crate::parser::ddl::signature::{
+    extract_arg_types, function_parameter_node, object_with_args_node,
+};
 use crate::parser::names::is_col_id;
 use crate::parser::Parser;
-use crate::protobuf::{node, CommentStmt, Node, ObjectType, Token as PgToken, TypeName};
+use crate::protobuf::{
+    node, CommentStmt, FunctionParameter, FunctionParameterMode, Node, ObjectType, ObjectWithArgs,
+    Token as PgToken, TypeName,
+};
 
 impl<'a> Parser<'a> {
     /// `CommentStmt` (gram.y 7049) at the cursor (`COMMENT`), built whole.
@@ -193,8 +201,15 @@ impl<'a> Parser<'a> {
                     list_node(vec![type_name_node(source), type_name_node(target)]),
                 ))
             }
-            Some(T::Aggregate | T::Operator) => {
-                Err(self.unsupported(first, "COMMENT ON AGGREGATE or OPERATOR"))
+            Some(T::Operator) => {
+                self.bump();
+                let operator = self.parse_operator_with_argtypes()?;
+                Ok((O::ObjectOperator, object_with_args_node(operator)))
+            }
+            Some(T::Aggregate) => {
+                self.bump();
+                let aggregate = self.parse_comment_aggregate()?;
+                Ok((O::ObjectAggregate, object_with_args_node(aggregate)))
             }
             _ => Err(self.syntax(Some(first))),
         }
@@ -241,4 +256,134 @@ impl<'a> Parser<'a> {
             list_node(vec![type_name_node(domain), string_node(name)]),
         ))
     }
+
+    /// `aggregate_with_argtypes: func_name aggr_args` (gram.y 8590), the
+    /// cursor at the name: an `ObjectWithArgs` whose `objfuncargs` are the
+    /// first sublist of `aggr_args` and whose `objargs` are its types
+    /// (`extractAggrArgTypes`). `aggr_args` (gram.y 8564):
+    /// - `'(' '*' ')'`: no arguments;
+    /// - `'(' aggr_args_list ')'`, `'(' ORDER BY aggr_args_list ')'`: the
+    ///   arguments;
+    /// - `'(' aggr_args_list ORDER BY aggr_args_list ')'`:
+    ///   `makeOrderedSetArgs` (gram.y 18816), the direct and then the
+    ///   aggregated arguments, except that a `VARIADIC` last direct
+    ///   argument must be matched by exactly one aggregated argument, also
+    ///   `VARIADIC` and of an `equal()` type, which is then dropped; any
+    ///   other aggregated list there is the action's error.
+    ///
+    /// Each `aggr_arg` is a `func_arg` whose mode is none, `IN` or
+    /// `VARIADIC`; `OUT` and `INOUT` are the action's error "aggregates
+    /// cannot have output arguments".
+    ///
+    /// Named for its caller: the W3 aggregate track builds `aggr_args` for
+    /// `CREATE`, `ALTER` and `DROP AGGREGATE` on its own.
+    fn parse_comment_aggregate(&mut self) -> Result<ObjectWithArgs> {
+        let objname = self.parse_func_name()?;
+        self.expect_token(TokenKind::LParen)?;
+        let mut args = Vec::new();
+        if is_op(self.sql, self.peek(), "*") {
+            self.bump();
+        } else {
+            if !self.at_keyword(PgToken::Order) {
+                args = self.parse_aggr_args_list()?;
+            }
+            if self.eat_keyword(PgToken::Order) {
+                self.expect_kw(PgToken::By)?;
+                let ordered = self.parse_aggr_args_list()?;
+                if !ordered_set_drops_variadic(&args, &ordered)? {
+                    args.extend(ordered);
+                }
+            }
+        }
+        self.expect_token(TokenKind::RParen)?;
+        let objfuncargs: Vec<Node> = args
+            .into_iter()
+            .map(|(param, _)| function_parameter_node(param))
+            .collect();
+        Ok(ObjectWithArgs {
+            objname,
+            objargs: extract_arg_types(&objfuncargs),
+            objfuncargs,
+            args_unspecified: false,
+        })
+    }
+
+    /// `aggr_args_list: aggr_arg | aggr_args_list ',' aggr_arg` (gram.y
+    /// 8583): each `aggr_arg` (gram.y 8522), checked for its mode, and the
+    /// byte offset of its first token (for `makeOrderedSetArgs`' error).
+    fn parse_aggr_args_list(&mut self) -> Result<Vec<(FunctionParameter, usize)>> {
+        let mut args = Vec::new();
+        loop {
+            let offset = self.peek().map_or(self.sql.len(), |t| t.span.start);
+            let param = self.parse_func_arg()?;
+            if !matches!(
+                param.mode(),
+                FunctionParameterMode::FuncParamDefault
+                    | FunctionParameterMode::FuncParamIn
+                    | FunctionParameterMode::FuncParamVariadic
+            ) {
+                return Err(Error::Syntax {
+                    message: "aggregates cannot have output arguments".into(),
+                    offset,
+                });
+            }
+            args.push((param, offset));
+            if !self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+                return Ok(args);
+            }
+            self.bump();
+        }
+    }
+}
+
+/// `makeOrderedSetArgs` (gram.y 18816) of `direct` and `ordered` (the
+/// aggregated arguments, not empty): `Ok(true)` if `ordered` is dropped (a
+/// `VARIADIC` last direct argument and one `VARIADIC` aggregated argument
+/// of an `equal()` type), `Ok(false)` if it is kept (no direct arguments,
+/// or the last is not `VARIADIC`), else the action's error at the first
+/// aggregated argument.
+///
+/// `equal()` on two `TypeName`s ignores their locations and compares the
+/// rest, type modifier expressions too. pg-parser does not compare
+/// expressions, so two types that both have modifiers are Unsupported;
+/// with modifiers on one side only they differ.
+fn ordered_set_drops_variadic(
+    direct: &[(FunctionParameter, usize)],
+    ordered: &[(FunctionParameter, usize)],
+) -> Result<bool> {
+    let variadic =
+        |param: &FunctionParameter| param.mode() == FunctionParameterMode::FuncParamVariadic;
+    let Some((last, _)) = direct.last().filter(|(p, _)| variadic(p)) else {
+        return Ok(false);
+    };
+    let Some((first, offset)) = ordered.first() else {
+        return Ok(false);
+    };
+    let same = ordered.len() == 1
+        && variadic(first)
+        && match (&last.arg_type, &first.arg_type) {
+            (Some(a), Some(b)) if !a.typmods.is_empty() && !b.typmods.is_empty() => {
+                return Err(Error::Unsupported {
+                    feature: "VARIADIC ordered-set arguments with type modifiers".into(),
+                    offset: *offset,
+                })
+            }
+            (Some(a), Some(b)) => {
+                let unplaced = |t: &TypeName| TypeName {
+                    location: 0,
+                    ..t.clone()
+                };
+                unplaced(a) == unplaced(b)
+            }
+            _ => false,
+        };
+    if same {
+        return Ok(true);
+    }
+    Err(Error::Syntax {
+        message: "an ordered-set aggregate with a VARIADIC direct argument must have one \
+                  VARIADIC aggregated argument of the same data type"
+            .into(),
+        offset: *offset,
+    })
 }
