@@ -504,6 +504,24 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
     Ok(true)
 }
 
+// These raw atoms have neither an exposed operator nor a leading sign. Keep
+// grouping for every other shape, including negative constants and SQL-syntax
+// function calls that can render as infix expressions.
+fn atomic_operator_rhs(node: &Node) -> Result<bool> {
+    use p::a_const::Val;
+    Ok(match node_ref(node)? {
+        NodeRef::AConst(constant) => match &constant.val {
+            Some(Val::Ival(value)) => value.ival >= 0,
+            Some(Val::Fval(value)) => !value.fval.starts_with(['-', '+']),
+            Some(Val::Sval(_) | Val::Bsval(_) | Val::Boolval(_)) => true,
+            None => constant.isnull,
+        },
+        NodeRef::ColumnRef(_) | NodeRef::ParamRef(_) => true,
+        NodeRef::FuncCall(call) => call.funcformat == p::CoercionForm::CoerceExplicitCall as i32,
+        _ => false,
+    })
+}
+
 fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
     use p::AExprKind::*;
     let kind = p::AExprKind::try_from(n.kind).map_err(|_| unsupported("expression kind"))?;
@@ -515,10 +533,15 @@ fn aexpr<'a>(r: &mut Render<'a>, n: &'a p::AExpr) -> Result<()> {
         }
         operator(r, &n.name, n.lexpr.is_none())?;
         r.text(" ");
-        // Parentheses prevent adjacent minus tokens from becoming a comment.
-        r.text("(");
+        // Preserve precedence and protect signed/prefix operands from -- or /*.
+        let grouped = n.lexpr.is_none() || !atomic_operator_rhs(right)?;
+        if grouped {
+            r.text("(");
+        }
         r.value(right)?;
-        r.text(")");
+        if grouped {
+            r.text(")");
+        }
         return Ok(());
     }
     let left = needed(n.lexpr.as_deref())?;

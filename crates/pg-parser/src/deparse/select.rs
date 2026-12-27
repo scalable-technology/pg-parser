@@ -352,7 +352,7 @@ fn window<'a>(r: &mut Render<'a>, w: &'a p::WindowDef) -> Result<()> {
     }
     r.text("(");
     if !w.refname.is_empty() {
-        r.ident(&w.refname)?;
+        r.window_reference(&w.refname)?;
         r.text(" ");
     }
     if !w.partition_clause.is_empty() {

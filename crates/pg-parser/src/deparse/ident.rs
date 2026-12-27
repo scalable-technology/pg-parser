@@ -1,7 +1,7 @@
 use super::{unsupported, Render};
 use crate::error::Result;
 use crate::keywords::lookup_keyword;
-use crate::protobuf::{a_const::Val, AConst, Token};
+use crate::protobuf::{a_const::Val, AConst, KeywordKind, Token};
 use crate::values::ident::NAMEDATALEN;
 
 pub(super) fn quote_identifier(name: &str) -> Result<String> {
@@ -13,7 +13,8 @@ pub(super) fn quote_identifier(name: &str) -> Result<String> {
     let mut bytes = name.bytes();
     let bare = matches!(bytes.next(), Some(b'a'..=b'z' | b'_'))
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$'))
-        && lookup_keyword(name).is_none();
+        && lookup_keyword(name)
+            .is_none_or(|keyword| keyword.kind == KeywordKind::UnreservedKeyword);
     if bare {
         return Ok(name.into());
     }
