@@ -283,6 +283,12 @@ pub(super) fn is_type_func_name_keyword(kind: &TokenKind) -> bool {
     matches!(name_token(kind), NameToken::Keyword(entry) if entry.kind == KeywordKind::TypeFuncNameKeyword)
 }
 
+/// Whether a token is a `reserved_keyword` from `kwlist.h` (excluding `_LA`
+/// lookahead tokens, which have no `kwlist.h` entry and are never names).
+pub(super) fn is_reserved_keyword(kind: &TokenKind) -> bool {
+    matches!(name_token(kind), NameToken::Keyword(entry) if entry.kind == KeywordKind::ReservedKeyword)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

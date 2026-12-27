@@ -704,7 +704,8 @@ impl Parser<'_> {
                 Some(t)
                     if is_keyword(t, PgToken::Select)
                         || is_keyword(t, PgToken::Values)
-                        || is_keyword(t, PgToken::Table) =>
+                        || is_keyword(t, PgToken::Table)
+                        || super::cte::is_with(t) =>
                 {
                     // A level of `json_array(SELECT json_array(SELECT ...))`
                     // costs more stack than one nesting level allows
@@ -2562,7 +2563,6 @@ mod tests {
             // (1))`, which were here; a set operation after them is M3c-1.
             ("SELECT json_array(table t union select 2)", 26),
             ("SELECT json_array(values (1) union select 2)", 29),
-            ("SELECT json_array(with x as (select 1) select 1)", 18),
             ("SELECT json_array((select 1) union select 2)", 29),
             ("SELECT json_array((select 1) order by 1)", 29),
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
