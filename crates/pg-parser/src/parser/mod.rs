@@ -1295,23 +1295,6 @@ mod tests {
     /// Green on main (6e64376) before the move.
     #[test]
     fn statement_entries_keep_the_errors_of_before_m3() {
-        let unsupported = |context: &str, text: &str, offset: usize| Error::Unsupported {
-            feature: format!("{context} starting with '{text}' (not in the seed grammar yet)"),
-            offset,
-        };
-        for (sql, error) in [
-            (
-                "SELECT (SELECT 1 FROM json_table(j, '$' COLUMNS (a int)))",
-                unsupported("table function in FROM", "json_table", 22),
-            ),
-            // json_table.rs (M3c-5), FROM item.
-            (
-                "SELECT * FROM json_table(j, '$' COLUMNS (a int))",
-                unsupported("table function in FROM", "json_table", 14),
-            ),
-        ] {
-            assert_eq!(parse(sql), Err(error), "parse({sql:?})");
-        }
         // The clause keywords' syntax errors stay the target list's.
         for (sql, offset) in [("SELECT 1 FROM", 13), ("SELECT 1 window", 15)] {
             assert_eq!(
