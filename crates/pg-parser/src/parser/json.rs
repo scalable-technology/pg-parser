@@ -38,22 +38,18 @@
 //!   `JSON_ARRAY([RETURNING ...])`: `JsonArrayConstructor`, its exprs
 //!   `JsonValueExpr`s; `absent_on_null` true unless `NULL ON NULL`;
 //! - `JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING ...])`:
-//!   `JsonArrayQueryConstructor`, `absent_on_null` true, over the seed
-//!   `simple_select` (`SELECT`, and since M3a-4 `VALUES (` and `TABLE`,
-//!   read by [`Parser::read_simple_select`] with [`Parser::json_query`]
-//!   set, so `FORMAT JSON` and `RETURNING` end it as its `)` does). `WITH`
-//!   there, a clause M3c builds after it, and a `select_with_parens` first
-//!   element that a set operation or a clause follows (`json_array((select
-//!   1) union select 2)`), are M3: Unsupported, never Ok;
+//!   `JsonArrayQueryConstructor`, `absent_on_null` true. FORMAT JSON and
+//!   RETURNING end its query. A parenthesized query alone is a scalar
+//!   operand, and a SELECT tail after it makes it the query's left operand;
+//!   for example, `json_array((select 1) union select 2)`;
+//!
 //! - `JSON(v [WITH | WITHOUT UNIQUE [KEYS]])`: `JsonParseExpr`;
 //!   `JSON_SCALAR(a_expr)`: `JsonScalarExpr`; `JSON_SERIALIZE(v
 //!   [RETURNING ...])`: `JsonSerializeExpr`;
 //! - `JSON_OBJECTAGG(k : v ...)` and `JSON_ARRAYAGG(v [ORDER BY
 //!   sortby_list] ...)`: `JsonObjectAgg` and `JsonArrayAgg` over a
 //!   `JsonAggConstructor` (location, output, `agg_order`), then
-//!   `FILTER (WHERE a_expr)` (`agg_filter`, parser/func.rs's reader).
-//!   `OVER` is M3: Unsupported once the token after it can start a window
-//!   ([`Parser::over_error`]), never Ok.
+//!   `FILTER (WHERE a_expr)` (`agg_filter`) and an optional OVER clause.
 //!
 //! **Built (M2e-11):** `JSON_QUERY`, `JSON_EXISTS` and `JSON_VALUE`
 //! `(json_value_expr, a_expr [PASSING v AS ColLabel, ...] ...)`: a
@@ -84,7 +80,7 @@
 //! (any case) is the action's error "unrecognized JSON encoding: <name>",
 //! with no `parser_errposition`, so at byte 0, raised before the token
 //! after the name is read. A `k VALUE v` key is a `c_expr`
-//! ([`Parser::key_is_c_expr`]); the oracle rejects `a::int VALUE 1`,
+//! ([`Parser::expr_is_c_expr`]); the oracle rejects `a::int VALUE 1`,
 //! `-a VALUE 1`, `-1 VALUE 1`, `(a)+b VALUE 1` and `DEFAULT VALUE 1` at
 //! `VALUE`, and takes `(a+b) VALUE 1` and `nullif(a, b) VALUE 1`. PG17 has
 //! no `KEY k VALUE v` (gram.y comments it out): `key 'a' value 1` is the
@@ -158,9 +154,11 @@
 
 use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_col_label, is_type_function_name};
+use super::select::starts_select_tail;
+use super::select::SimpleSelect;
 use super::sort::SortList;
-use super::sublink::{bare_select, starts_select, AFTER_INNER_SELECT};
-use super::{internal, is_keyword, offset_i32, select_stmt, Parser, SimpleSelect};
+use super::sublink::{bare_select, starts_select};
+use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
@@ -345,6 +343,7 @@ struct Json {
     filter: Option<Box<Node>>,
     /// The FILTER clause was read.
     filtered: bool,
+    over: Option<Box<crate::protobuf::WindowDef>>,
     /// The query's `SelectStmt`, then its `FORMAT JSON`.
     query: Option<Box<Node>>,
     query_format: Option<JsonFormat>,
@@ -569,6 +568,7 @@ impl Parser<'_> {
             sorted: false,
             filter: None,
             filtered: false,
+            over: None,
             query: None,
             query_format: None,
             query_level: false,
@@ -615,15 +615,16 @@ impl Parser<'_> {
     /// ([`SimpleSelect::height`] high), or its error.
     #[inline(never)]
     fn push_json_select(&mut self, json: &mut Json, targets: &mut SimpleSelect) {
+        let result = self.finish_query(targets);
         (self.subquery, self.json_query) = json.outer;
-        if let Some(e) = targets.error.take() {
-            json.error = Some(e);
-            return;
+        match result {
+            Ok(query) => {
+                json.tallest = json.tallest.max(self.height);
+                json.query = Some(query);
+                json.stage = Stage::Query;
+            }
+            Err(e) => json.error = Some(e),
         }
-        let height = targets.height();
-        json.tallest = json.tallest.max(height);
-        json.query = Some(Box::new(select_stmt(targets)));
-        json.stage = Stage::Query;
     }
 
     /// [`Parser::json_step`], with `?`.
@@ -698,29 +699,15 @@ impl Parser<'_> {
                 }
                 self.next_item(json, Stage::First)
             }
-            Form::Array if starts_select(token, self.tokens.get(self.pos + 1)) => match token {
-                // M3a-5 built VALUES and TABLE: each is a `simple_select`
-                // as SELECT is (parser/sublink.rs reads them the same way).
-                Some(t)
-                    if is_keyword(t, PgToken::Select)
-                        || is_keyword(t, PgToken::Values)
-                        || is_keyword(t, PgToken::Table)
-                        || super::cte::is_with(t) =>
-                {
-                    // A level of `json_array(SELECT json_array(SELECT ...))`
-                    // costs more stack than one nesting level allows
-                    // (decision D-c, the module docs), so its `(` opens a
-                    // second one.
-                    self.enter(open)?;
-                    json.query_level = true;
-                    json.outer = (self.subquery, self.json_query);
-                    self.subquery = Some(self.depth);
-                    self.json_query = Some(self.depth);
-                    Ok(Some(Next::Select))
-                }
-                Some(t) => Err(self.unsupported(t, "subquery")),
-                None => Err(self.syntax(None)),
-            },
+            Form::Array if starts_select(token, self.tokens.get(self.pos + 1)) => {
+                // D-c: a query retains both the JSON and SELECT readers.
+                self.enter(open)?;
+                json.query_level = true;
+                json.outer = (self.subquery, self.json_query);
+                self.subquery = Some(self.depth);
+                self.json_query = self.subquery;
+                Ok(Some(Next::Select))
+            }
             Form::Array | Form::ArrayAgg | Form::Parse | Form::Serialize => {
                 self.next_item(json, Stage::Value)
             }
@@ -776,7 +763,7 @@ impl Parser<'_> {
                 match self.peek() {
                     Some(t) if t.kind == TokenKind::Colon => {}
                     Some(t) if is_keyword(t, PgToken::ValueP) => {
-                        if !self.key_is_c_expr(start) {
+                        if !self.expr_is_c_expr(start) {
                             return Err(self.syntax(Some(t)));
                         }
                     }
@@ -1182,6 +1169,37 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
+    fn continue_json_array_query(
+        &mut self,
+        json: &mut Json,
+        node: &mut Node,
+        height: usize,
+    ) -> Result<bool> {
+        let Some(tail) = self.peek().filter(|t| starts_select_tail(t)) else {
+            return Ok(false);
+        };
+        let Some((query, _)) = bare_select(node) else {
+            return Ok(false);
+        };
+        let Some(mut query) = query.take() else {
+            return Err(internal(tail.span.start, "a subquery without a SELECT"));
+        };
+        const QUERY_LEVELS: usize = 8;
+        self.enter_levels(tail, QUERY_LEVELS)?;
+        let outer = (self.subquery, self.json_query);
+        self.subquery = Some(self.depth);
+        self.json_query = self.subquery;
+        self.height = height.saturating_sub(1);
+        self.read_select_tail(&mut query)?;
+        (self.subquery, self.json_query) = outer;
+        self.depth -= QUERY_LEVELS;
+        json.tallest = json.tallest.max(self.height);
+        json.query = Some(query);
+        json.stage = Stage::Query;
+        Ok(true)
+    }
+
     /// The expression `node` of a `json_value_expr`, its `FORMAT JSON` if
     /// any, and where it goes in the form; then `,` and the next item, or
     /// the clauses.
@@ -1191,16 +1209,11 @@ impl Parser<'_> {
         mut node: Box<Node>,
         height: usize,
     ) -> Result<Option<Next>> {
-        // `json_array((select 1) union select 2)`: a select_no_parens that
-        // starts with a select_with_parens (M3).
-        if json.form == Form::Array && json.items.is_empty() {
-            if let Some(t) = self.peek().filter(|t| {
-                matches!(t.kind, TokenKind::Keyword { token: id, .. } if AFTER_INNER_SELECT.contains(&id))
-            }) {
-                if bare_select(&mut node).is_some() {
-                    return Err(self.unsupported(t, "a set operation or clause after a subquery"));
-                }
-            }
+        if json.form == Form::Array
+            && json.items.is_empty()
+            && self.continue_json_array_query(json, &mut node, height)?
+        {
+            return Ok(None);
         }
         let format = if self
             .peek()
@@ -1323,7 +1336,7 @@ impl Parser<'_> {
             // parser/typename.rs), and only the form's `)` follows the
             // clause: the oracle rejects `json_array(1 returning int(1))` at
             // the `(`.
-            t if json.output.is_some() => Err(self.syntax(t)),
+            t if json.query.is_some() || json.output.is_some() => Err(self.syntax(t)),
             t if json.sorted && !t.is_some_and(is_clause_keyword) => {
                 Err(self.after_sortby(&json.order, t))
             }
@@ -1371,7 +1384,8 @@ impl Parser<'_> {
                     return Ok(Next::Expr);
                 }
                 if is_keyword(t, PgToken::Over) {
-                    return Err(self.over_error(t));
+                    json.over = Some(self.read_over_clause()?);
+                    json.tallest = json.tallest.max(self.height + 1);
                 }
             }
         }
@@ -1468,30 +1482,6 @@ impl Parser<'_> {
         })
     }
 
-    /// Whether `key`, the `a_expr` read from token `start` on (the cursor
-    /// is right after it), is one `c_expr` (`json_name_and_value: c_expr
-    /// VALUE_P json_value_expr`), in O(1) from what its parse recorded.
-    ///
-    /// An operand of parser/operators.rs's loop is a `c_expr`, a `c_expr`
-    /// and `::` casts, or `DEFAULT` ([`Parser::parse_operand`]). So the
-    /// `a_expr` is one `c_expr` exactly when the operand the loop pushed
-    /// last spans it, from `start` to the cursor ([`Parser::last_operand`]:
-    /// no prefix operator before it, no operator, test, `COLLATE` or `AT`
-    /// after it), no `::` cast ends at the cursor ([`Parser::last_cast`]:
-    /// a cast inside a `c_expr` ends before its closing token), and it is
-    /// no `DEFAULT` (its first token; `(DEFAULT)` is a `c_expr`). The oracle rejects `a::int VALUE 1`, `-a`, `-1`,
-    /// `(a)+b`, `DEFAULT`, `(a) is null`, `not a`, `a collate c` and
-    /// `k AT LOCAL` at `VALUE`, and takes `(a+b) VALUE 1`, `nullif(a, b)`,
-    /// `(a is null)` and `((a)::int)`.
-    fn key_is_c_expr(&self, start: usize) -> bool {
-        self.last_operand == (start, self.pos)
-            && self.last_cast != self.pos
-            && !self
-                .tokens
-                .get(start)
-                .is_some_and(|t| is_keyword(t, PgToken::Default))
-    }
-
     /// The error for `token`, inside a SQL/JSON form, where it is none of
     /// the tokens the form takes there. A syntax error at it (the oracle):
     /// the end; `,` and `)` where the form takes neither
@@ -1549,7 +1539,9 @@ impl Parser<'_> {
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
             ) || (json.form.is_aggregate()
                 && self.windowless != Some(json.keyword)
-                && (is_keyword(next, PgToken::Within) || is_keyword(next, PgToken::Filter)))
+                && (is_keyword(next, PgToken::Within)
+                    || is_keyword(next, PgToken::Filter)
+                    || is_keyword(next, PgToken::Over)))
             {
                 return Err(self.syntax(Some(next)));
             }
@@ -1568,12 +1560,13 @@ fn json_node(json: &mut Json, location: i32) -> Result<Box<Node>> {
     let exprs = std::mem::take(&mut json.items);
     let output = json.output.take();
     let lost = |what: &str| internal(0, what);
+    let over = json.over.take();
     let constructor = |output, order: Vec<Node>, filter| {
         Some(Box::new(JsonAggConstructor {
             output,
             agg_filter: filter,
             agg_order: order,
-            over: None,
+            over,
             location,
         }))
     };
@@ -2547,48 +2540,32 @@ mod tests {
         }
     }
 
-    /// What the oracle accepts that is M3 (a window, a FROM, a set
-    /// operation, a TABLE, VALUES or WITH query): Unsupported, never Ok.
-    /// (M2e-12 built `IS JSON`, whose row `json_value(a IS JSON, '$')` was
-    /// here: see [`is_json_in_json_forms`].)
     #[test]
-    fn unbuilt_json_forms_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT json_objectagg(a : b) over ()", 29),
-            ("SELECT json_objectagg(a : b) over w", 29),
-            ("SELECT json_arrayagg(a) filter (where c) over ()", 41),
-            ("SELECT json_array(select 1 from t WINDOW w AS ())", 34),
-            ("SELECT json_array(select 1 union select 2)", 27),
+    fn json_windows_and_queries_parse() {
+        for sql in [
+            "SELECT json_objectagg(a : b) over ()",
+            "SELECT json_objectagg(a : b) over w",
+            "SELECT json_arrayagg(a) filter (where c) over ()",
+            "SELECT json_array(select 1 from t WINDOW w AS ())",
+            "SELECT json_array(select 1 union select 2)",
             // M3a-4 built `json_array(table t)` and `json_array(values
             // (1))`, which were here; a set operation after them is M3c-1.
-            ("SELECT json_array(table t union select 2)", 26),
-            ("SELECT json_array(values (1) union select 2)", 29),
-            ("SELECT json_array((select 1) union select 2)", 29),
-            ("SELECT json_array((select 1) order by 1)", 29),
+            "SELECT json_array(table t union select 2)",
+            "SELECT json_array(values (1) union select 2)",
+            "SELECT json_array(with x as (select 1) select 1)",
+            "SELECT json_array((select 1) union select 2)",
+            "SELECT json_array((select 1) order by 1)",
             // M2e-11 built JSON_QUERY, JSON_EXISTS and JSON_VALUE, which
             // were here; M3's FROM and OVER in each of their expressions
             // stay unbuilt.
-            ("SELECT json_value((select a from t WINDOW w AS ()), '$')", 35),
-            ("SELECT json_value(a, (select '$' from t WINDOW w AS ()))", 40),
-            (
-                "SELECT json_query(a, '$' PASSING (select 1 from t WINDOW w AS ()) AS x)",
-                50,
-            ),
-            (
-                "SELECT json_exists(a, '$' DEFAULT f(b) OVER () ON ERROR)",
-                39,
-            ),
-            (
-                "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t WINDOW w AS ()) ON EMPTY)",
-                64,
-            ),
-            ("SELECT a BETWEEN json_arrayagg(a) OVER () AND c", 34),
+            "SELECT json_value((select a from t WINDOW w AS ()), '$')",
+            "SELECT json_value(a, (select '$' from t WINDOW w AS ()))",
+            "SELECT json_query(a, '$' PASSING (select 1 from t WINDOW w AS ()) AS x)",
+            "SELECT json_exists(a, '$' DEFAULT f(b) OVER () ON ERROR)",
+            "SELECT json_value(a, '$' RETURNING int DEFAULT (select 1 from t WINDOW w AS ()) ON EMPTY)",
+            "SELECT a BETWEEN json_arrayagg(a) OVER () AND c",
         ] {
-            let result = parse(sql);
-            assert!(
-                matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
-                "{sql} must be Unsupported at {offset}: {result:?}"
-            );
+            assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql));
         }
         // Alone each keyword is a column, as before M2e-10.
         for sql in [
@@ -2644,7 +2621,7 @@ mod tests {
     }
 
     /// Whether a `VALUE` key is a `c_expr` is decided from what its parse
-    /// recorded, in O(1) a key ([`Parser::key_is_c_expr`]): twice the
+    /// recorded, in O(1) a key ([`Parser::expr_is_c_expr`]): twice the
     /// levels of nested keys take about twice the time, not four times, as
     /// a rescan of each key's tokens would (one scan a level, over all the
     /// levels inside it: 3.86 when it did, M2e-10). The depth bound is

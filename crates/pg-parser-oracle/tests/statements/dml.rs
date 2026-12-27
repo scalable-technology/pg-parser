@@ -99,7 +99,7 @@ fn m3b_dml_trees_match_at_original_byte_locations() {
 }
 
 #[test]
-fn unbuilt_clauses_inside_m3b_remain_unsupported() {
+fn query_clauses_and_merge_work_inside_m3b_statements() {
     for sql in [
         "WITH a AS (SELECT 1 UNION SELECT 2) TABLE a",
         "WITH a AS (SELECT 1 ORDER BY 1) TABLE a",
@@ -108,16 +108,11 @@ fn unbuilt_clauses_inside_m3b_remain_unsupported() {
         "INSERT INTO t SELECT 1 WINDOW w AS ()",
         "WITH a AS (MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE) TABLE a",
         "WITH a AS (SELECT 1) MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",
-        "CREATE TABLE t (x int)",
     ] {
-        pg_query::parse(sql).expect("PG17 fixture");
-        assert!(
-            matches!(
-                pg_parser::parse(sql),
-                Err(pg_parser::Error::Unsupported { .. })
-            ),
-            "{sql}"
-        );
+        let oracle = pg_query::parse(sql).expect("PG17 fixture");
+        let pure = pg_parser::parse(sql).expect("DML fixture");
+        pg_parser_oracle::compare_trees(&pure.protobuf, &oracle.protobuf)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
 

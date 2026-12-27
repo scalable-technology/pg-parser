@@ -8,41 +8,41 @@
 # cases parse.
 
 # Family alone: <row> and <row>; SELECT 1 = 2 cases per line.
-alone:merge-returning unsupported=2
-alone:merge-insert unsupported=2
-alone:merge-conditions unsupported=2
-alone:merge-subquery-source unsupported=2
-alone:merge-overriding unsupported=2
-alone:merge-with unsupported=2
-alone:merge-only unsupported=2
-alone:total unsupported=14
+alone:merge-returning unsupported=0
+alone:merge-insert unsupported=0
+alone:merge-conditions unsupported=0
+alone:merge-subquery-source unsupported=0
+alone:merge-overriding unsupported=0
+alone:merge-with unsupported=0
+alone:merge-only unsupported=0
+alone:total unsupported=0
 
 # Family context: the row in the 7 statement contexts = 7 cases per line.
-context:merge-returning unsupported=6
-context:merge-insert unsupported=6
-context:merge-conditions unsupported=6
-context:merge-subquery-source unsupported=6
-context:merge-overriding unsupported=6
-context:merge-with unsupported=7
-context:merge-only unsupported=6
-context:total unsupported=43
+context:merge-returning unsupported=1
+context:merge-insert unsupported=1
+context:merge-conditions unsupported=1
+context:merge-subquery-source unsupported=1
+context:merge-overriding unsupported=1
+context:merge-with unsupported=0
+context:merge-only unsupported=1
+context:total unsupported=6
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
-operand:merge-returning unsupported=4352
-operand:merge-insert unsupported=3182
-operand:merge-conditions unsupported=4352
-operand:merge-subquery-source unsupported=2192
-operand:merge-overriding unsupported=2176
-operand:merge-with unsupported=6528
+operand:merge-returning unsupported=160
+operand:merge-insert unsupported=82
+operand:merge-conditions unsupported=160
+operand:merge-subquery-source unsupported=80
+operand:merge-overriding unsupported=80
+operand:merge-with unsupported=289
 operand:merge-only unsupported=0
-operand:total unsupported=22782
+operand:total unsupported=851
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
-kw:merge-returning unsupported=1964
-kw:merge-insert unsupported=1964
-kw:merge-conditions unsupported=1964
-kw:merge-subquery-source unsupported=1964
-kw:merge-overriding unsupported=1964
-kw:merge-with unsupported=1964
-kw:merge-only unsupported=1964
-kw:total unsupported=13748
+kw:merge-returning unsupported=0
+kw:merge-insert unsupported=0
+kw:merge-conditions unsupported=0
+kw:merge-subquery-source unsupported=0
+kw:merge-overriding unsupported=0
+kw:merge-with unsupported=0
+kw:merge-only unsupported=0
+kw:total unsupported=0

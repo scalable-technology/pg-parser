@@ -46,7 +46,7 @@ impl<'a> Parser<'a> {
         match stmt_start(token) {
             Some(Start::Select) if !is_with(token) => self.read_query(),
             Some(Start::Dml) => self.parse_dml_stmt(token),
-            Some(Start::Merge) => self.parse_merge_stmt(token).map(Box::new),
+            Some(Start::Merge) => self.parse_merge_stmt(token),
             _ => Err(self.syntax(Some(token))),
         }
     }
@@ -274,6 +274,7 @@ impl<'a> Parser<'a> {
             Some(node::Node::InsertStmt(stmt)) => &mut stmt.with_clause,
             Some(node::Node::UpdateStmt(stmt)) => &mut stmt.with_clause,
             Some(node::Node::DeleteStmt(stmt)) => &mut stmt.with_clause,
+            Some(node::Node::MergeStmt(stmt)) => &mut stmt.with_clause,
             _ => return Err(self.syntax(Some(with))),
         };
         if field.is_some() {
@@ -298,10 +299,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     pub(super) fn read_query(&mut self) -> Result<Box<Node>> {
         let token = self.peek().ok_or_else(|| self.syntax(None))?;
-        if token.kind == TokenKind::LParen {
-            return self.read_parenthesized_query();
-        }
-        if starts_simple_select(token) || is_with(token) {
+        if token.kind == TokenKind::LParen || starts_simple_select(token) || is_with(token) {
             return self.read_query_node();
         }
         Err(self.syntax(Some(token)))

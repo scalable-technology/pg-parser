@@ -76,6 +76,19 @@ pub(super) struct SortList {
 }
 
 impl Parser<'_> {
+    #[inline(never)]
+    pub(super) fn read_sort_clause(&mut self) -> Result<Box<SortList>> {
+        let mut sort = Box::<SortList>::default();
+        self.open_sort_clause(&mut sort)?;
+        loop {
+            let item = self.parse_expr()?;
+            self.push_sortby(&mut sort, item);
+            if !self.sortby_step(&mut sort)? {
+                return Ok(sort);
+            }
+        }
+    }
+
     /// `ORDER BY` at the cursor (the caller saw the `ORDER`): move past
     /// both, ready for the first `sortby`. Anything but `BY` after `ORDER`
     /// is a syntax error at it (the oracle: `SELECT f(a ORDER a)` at the

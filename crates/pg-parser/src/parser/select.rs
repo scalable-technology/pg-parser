@@ -20,31 +20,12 @@
 //! `SELECT`, `VALUES`, `TABLE`, `WITH`, `WITH_LA` and `(` here
 //! ([`Parser::parse_select_stmt`]).
 //!
-//! **Built (M3a-1, M3a-2):** a `simple_select` with no WINDOW:
-//! `SELECT [ALL | DISTINCT | DISTINCT ON (expr_list)] [target_list]
-//! [INTO name] [FROM from_list] [WHERE a_expr] [GROUP BY [ALL | DISTINCT]
-//! group_by_list] [HAVING a_expr]`, in every context the parser reaches: a
-//! top-level statement, each subquery of parser/sublink.rs (scalar, EXISTS,
-//! ARRAY, IN, ANY), of `JSON_ARRAY(SELECT ...)` (parser/json.rs) and of a
-//! FROM item (parser/from.rs), all read by [`Parser::read_simple_select`].
-//!
-//! **Built (M3a-5):** the two other `simple_select` forms, in the same
-//! contexts but `JSON_ARRAY(...)`'s query (parser/json.rs reads only
-//! `SELECT` there): `values_clause`, `VALUES (expr_list) [, (expr_list)
-//! ...]` ([`Parser::values_row_start`], [`Parser::after_values_item`]),
-//! and `TABLE relation_expr` ([`Parser::read_table`]). Each is a whole
-//! `simple_select` ([`Stage::Whole`]): none of its clauses follows (the
-//! oracle: `VALUES (1) WHERE a`, `TABLE t WINDOW w AS ()` at the keyword),
-//! and what may (a set operation, ORDER BY, LIMIT, ... ) is M3c's, as
-//! after a SELECT. The `VALUES (` of a subquery's start, a FROM item's,
-//! IN's and ANY's reach it through parser/sublink.rs's
-//! `parse_subquery_operand` and `parse_sublink`.
-//! The FROM list is parser/from.rs's ([`Phase::From`]: its steps run in
-//! this loop, so a FROM item's subquery or TABLESAMPLE expression is one
-//! more call from it, [`Read`]). A clause keyword that is not built yet is
-//! Unsupported at the keyword ([`Parser::clause_keyword_error`]): `WINDOW`
-//! (parser/window.rs, M3c-3) in its module, the set operations (M3c-1), and
-//! `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `FOR` (M3c-2) here.
+//! A `simple_select` reads SELECT through WINDOW, VALUES, or TABLE.
+//! Query tails apply to the completed set expression. A parenthesized
+//! operand may have its own tails. UNION and EXCEPT associate left;
+//! INTERSECT folds into the current operand before either can reduce.
+//! WITH, ORDER BY, locking, LIMIT, and OFFSET attach to the root selected
+//! by those grammar rules.
 //!
 //! **The trees** (the oracle's dump): `distinctClause` is one empty node for
 //! plain `DISTINCT` (gram.y's `list_make1(NIL)`) and the `expr_list` for
@@ -113,7 +94,7 @@
 //! as its `)` does ([`Parser::closes_subquery`]). The rules and their
 //! oracle cases are on [`Parser::target_start_error`],
 //! [`Parser::is_bare_label`], [`Parser::after_target`],
-//! [`Parser::next_clause`], [`Parser::clause_keyword_error`],
+//! [`Parser::next_clause`],
 //! [`Parser::clause_expr_start_error`] and [`Parser::after_clause_expr`].
 
 use super::cte::is_with;
@@ -126,8 +107,9 @@ use super::{internal, is_keyword, offset_i32, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, AStar, ColumnRef, GroupingSet, GroupingSetKind, IntoClause, LimitOption, List, Node,
-    OnCommitAction, RangeVar, ResTarget, SelectStmt, SetOperation, Token as PgToken, WithClause,
+    a_const, node, AConst, AStar, ColumnRef, GroupingSet, GroupingSetKind, Integer, IntoClause,
+    LimitOption, List, LockClauseStrength, LockWaitPolicy, LockingClause, Node, OnCommitAction,
+    RangeVar, ResTarget, SelectStmt, SetOperation, Token as PgToken, WithClause,
 };
 
 /// Where [`Parser::read_simple_select`] is in its `simple_select`.
@@ -200,6 +182,7 @@ enum Stage {
     Where,
     Group,
     Having,
+    Window,
     /// A `values_clause` or `TABLE relation_expr`: a whole
     /// `simple_select`, which none of its clauses may follow.
     Whole,
@@ -228,7 +211,7 @@ struct OpenSet {
 /// The `simple_select` [`Parser::read_simple_select`] is reading: its
 /// target list and its clauses. On the heap: in a subquery the frame that
 /// holds it is on the recursion.
-pub(super) struct SimpleSelect {
+pub(super) struct SimpleSelect<'a> {
     phase: Phase,
     part: Part,
     stage: Stage,
@@ -240,7 +223,7 @@ pub(super) struct SimpleSelect {
     /// ended ([`Parser::after_clause_expr`] names the error after it).
     after_expr: bool,
     distinct: Option<Vec<Node>>,
-    with_clause: Option<WithClause>,
+    with_clause: Option<(&'a Token, WithClause, usize)>,
     parenthesized: Option<Box<Node>>,
     insert_source_outer: Option<usize>,
     list: Vec<Node>,
@@ -255,6 +238,7 @@ pub(super) struct SimpleSelect {
     group: Vec<Node>,
     group_distinct: bool,
     having: Option<Box<Node>>,
+    windows: Vec<Node>,
     /// The grouping sets open now, innermost last.
     sets: Vec<OpenSet>,
     /// A `values_clause`'s rows read so far, each a `List`.
@@ -273,7 +257,7 @@ pub(super) struct SimpleSelect {
     pub(super) error: Option<Error>,
 }
 
-impl SimpleSelect {
+impl SimpleSelect<'_> {
     /// The height of its `SelectStmt`: one higher than its tallest child, a
     /// leaf with none.
     pub(super) fn height(&self) -> usize {
@@ -293,7 +277,6 @@ pub(super) fn select_stmt(s: &mut SimpleSelect) -> Node {
         return *parenthesized;
     }
     let select = SelectStmt {
-        with_clause: s.with_clause.take(),
         distinct_clause: s.distinct.take().unwrap_or_default(),
         into_clause: s.into.take(),
         target_list: std::mem::take(&mut s.list),
@@ -302,6 +285,7 @@ pub(super) fn select_stmt(s: &mut SimpleSelect) -> Node {
         group_clause: std::mem::take(&mut s.group),
         group_distinct: s.group_distinct,
         having_clause: s.having.take(),
+        window_clause: std::mem::take(&mut s.windows),
         values_lists: std::mem::take(&mut s.values),
         limit_option: LimitOption::Default.into(),
         op: SetOperation::SetopNone.into(),
@@ -328,85 +312,444 @@ impl<'a> Parser<'a> {
     /// stay as they were: the 256 KiB measure of nested parentheses is
     /// unchanged.)
     pub(super) fn parse_select_stmt(&mut self, token: &'a Token) -> Result<Node> {
-        if !starts_simple_select(token) {
-            return self.parse_other_select_stmt(token);
+        let stmt = if starts_simple_select(token) {
+            self.read_query_node().map(|stmt| *stmt)?
+        } else {
+            self.parse_other_select_stmt(token)?
+        };
+        if self
+            .peek()
+            .is_some_and(|next| next.kind != TokenKind::Semicolon)
+        {
+            return Err(self.syntax(self.peek()));
         }
-        self.read_query_node().map(|stmt| *stmt)
+        Ok(stmt)
     }
 
-    /// A [`Parser::parse_select_stmt`] start that starts no
-    /// `simple_select`:
-    /// - `WITH` or `WITH_LA`: a `with_clause` before the statement
-    ///   (parser/cte.rs, [`Parser::parse_with_stmt`]);
-    /// - not built yet, so Unsupported at `token` as before M3a-0: `(`, a
-    ///   `select_with_parens` (M3c-1).
     #[inline(never)]
     fn parse_other_select_stmt(&mut self, token: &'a Token) -> Result<Node> {
         if is_with(token) {
             return self.parse_with_stmt(token).map(|stmt| *stmt);
         }
-        // An outer select_with_parens around WITH is part of M3b.
-        if token.kind == TokenKind::LParen
-            && self
-                .tokens
-                .iter()
-                .skip(self.pos)
-                .find(|t| t.kind != TokenKind::LParen)
-                .is_some_and(is_with)
-        {
-            return self.read_parenthesized_query().map(|stmt| *stmt);
-        }
-        Err(self.unsupported(token, "statement"))
+        self.read_query_node().map(|stmt| *stmt)
     }
 
     #[inline(never)]
     pub(super) fn read_query_node(&mut self) -> Result<Box<Node>> {
-        let mut s = self.read_simple_select();
-        if let Some(error) = s.error.take() {
-            return Err(error);
-        }
-        self.height = s.height();
-        Ok(Box::new(select_stmt(&mut s)))
-    }
-
-    #[inline(never)]
-    pub(super) fn read_parenthesized_query(&mut self) -> Result<Box<Node>> {
-        let open = self.peek().ok_or_else(|| self.syntax(None))?;
-        // WITH followed by a parenthesized query can nest through this
-        // reader without opening CTE bodies on the recursive path.
-        self.enter_levels(open, 3)?;
-        let stmt = self.parse_subquery_operand()?;
-        self.depth -= 3;
-        if self.ends_target_list(self.peek()) {
+        if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            let mut stmt = self.parse_subquery_operand()?;
+            self.read_select_tail(&mut stmt)?;
             return Ok(stmt);
         }
-        match self.peek() {
-            Some(t)
-                if matches!(t.kind, TokenKind::Keyword { token: id, .. }
-                if AFTER_INNER_SELECT.contains(&id)) =>
-            {
-                Err(self.clause_keyword_error(t, Stage::Whole))
+        let mut simple = self.read_simple_select();
+        self.finish_query(&mut simple)
+    }
+
+    /// Finish a select_no_parens after its first operand.
+    #[inline(never)]
+    pub(super) fn finish_query(&mut self, simple: &mut SimpleSelect<'_>) -> Result<Box<Node>> {
+        if let Some(error) = simple.error.take() {
+            return Err(error);
+        }
+        self.height = simple.height();
+        let mut stmt = Box::new(select_stmt(simple));
+        self.read_select_tail(&mut stmt)?;
+        if let Some((at, clause, height)) = simple.with_clause.take() {
+            self.attach_with(&mut stmt, clause, height, at)?;
+        }
+        Ok(stmt)
+    }
+
+    /// Extend a parenthesized operand, or a completed simple_select.
+    #[inline(never)]
+    pub(super) fn read_select_tail(&mut self, stmt: &mut Node) -> Result<()> {
+        let mut left = self.height;
+        if self.peek().and_then(set_operation).is_some() {
+            left = self.read_set_operations(stmt)?;
+        }
+        self.height = left;
+        self.read_select_options(stmt)
+    }
+
+    #[inline(never)]
+    fn read_set_operations(&mut self, node: &mut Node) -> Result<usize> {
+        let Some(node::Node::SelectStmt(mut left)) = node.node.take() else {
+            return Err(internal(self.sql.len(), "a set operation without a SELECT"));
+        };
+        let mut left_height = self.height;
+        // INTERSECT binds more tightly. Keep at most one UNION or EXCEPT
+        // pending, and fold INTERSECT into its right side before reducing it.
+        let mut pending = None;
+        while let Some(at) = self.peek() {
+            let Some(op) = set_operation(at) else { break };
+            if op != SetOperation::SetopIntersect {
+                (left, left_height) =
+                    self.reduce_set_operation(pending.take(), left, left_height)?;
             }
-            other => Err(self.syntax(other)),
+            self.bump();
+            let all = self.eat_keyword(PgToken::All);
+            if !all {
+                self.eat_keyword(PgToken::Distinct);
+            }
+            let right = self.read_set_operand(at)?;
+            let right_height = self.height;
+            let operation = SetOp {
+                at,
+                op,
+                all,
+                left,
+                height: left_height,
+            };
+            (left, left_height) = if op == SetOperation::SetopIntersect {
+                self.reduce_set_operation(Some(operation), right, right_height)?
+            } else {
+                pending = Some(operation);
+                (right, right_height)
+            };
+        }
+        let (stmt, height) = self.reduce_set_operation(pending, left, left_height)?;
+        node.node = Some(node::Node::SelectStmt(stmt));
+        Ok(height)
+    }
+
+    #[inline(never)]
+    fn read_set_operand(&mut self, op: &Token) -> Result<Box<SelectStmt>> {
+        let next = self.peek().ok_or_else(|| self.syntax(None))?;
+        // The right operand retains the set-operation reader. Release the
+        // budget on every iteration; the tree height bounds the flat chain.
+        const SET_OPERAND_LEVELS: usize = 12;
+        let depth = self.depth;
+        let outer = (self.subquery, self.json_query, self.insert_source);
+        self.enter_levels(next, SET_OPERAND_LEVELS)?;
+        self.move_query_boundary(depth);
+        let mut right = if next.kind == TokenKind::LParen {
+            self.parse_subquery_operand()?
+        } else if starts_simple_select(next) {
+            let mut simple = self.read_simple_select();
+            if let Some(error) = simple.error.take() {
+                return Err(error);
+            }
+            self.height = simple.height();
+            Box::new(select_stmt(&mut simple))
+        } else {
+            return Err(self.syntax(Some(next)));
+        };
+        (self.subquery, self.json_query, self.insert_source) = outer;
+        self.depth = depth;
+        match right.node.take() {
+            Some(node::Node::SelectStmt(stmt)) => Ok(stmt),
+            _ => Err(internal(op.span.start, "a set operand without a SELECT")),
         }
     }
 
     #[inline(never)]
-    fn start_with_query(&mut self, s: &mut SimpleSelect, with: &'a Token) -> Result<()> {
+    fn reduce_set_operation(
+        &self,
+        pending: Option<SetOp<'_>>,
+        right: Box<SelectStmt>,
+        right_height: usize,
+    ) -> Result<(Box<SelectStmt>, usize)> {
+        let Some(pending) = pending else {
+            return Ok((right, right_height));
+        };
+        let height = self.checked_height(pending.at, pending.height.max(right_height) + 1)?;
+        Ok((
+            Box::new(SelectStmt {
+                op: pending.op.into(),
+                all: pending.all,
+                larg: Some(pending.left),
+                rarg: Some(right),
+                limit_option: LimitOption::Default.into(),
+                ..Default::default()
+            }),
+            height,
+        ))
+    }
+
+    /// Read select_no_parens options. The grammar allows one contiguous
+    /// limit/offset group and one contiguous locking group, in either order.
+    #[inline(never)]
+    fn read_select_options(&mut self, node: &mut Node) -> Result<()> {
+        let Some(first) = self.peek().filter(|t| starts_select_tail(t)) else {
+            return Ok(());
+        };
+        let Some(node::Node::SelectStmt(stmt)) = node.node.as_mut() else {
+            return Err(internal(first.span.start, "query options without a SELECT"));
+        };
+        // Sorting and limit expressions keep the SELECT tail reader live
+        // across subqueries. A root query has no enclosing parser frame.
+        let depth = self.depth;
+        let outer = (self.subquery, self.json_query, self.insert_source);
+        if depth != 0 {
+            self.enter_levels(first, 12)?;
+            self.move_query_boundary(depth);
+        }
+        let mut tallest = self.height;
+        if is_keyword(first, PgToken::Order) {
+            let sort_at = self.tokens.get(self.pos + 2).unwrap_or(first);
+            let sort = self.read_sort_clause()?;
+            if !stmt.sort_clause.is_empty() {
+                return Err(duplicate_option("ORDER BY", sort_at));
+            }
+            stmt.sort_clause = sort.items;
+            tallest = tallest.max(sort.height + 1);
+        }
+        let locking_first = self.peek().is_some_and(|t| is_keyword(t, PgToken::For));
+        if locking_first {
+            tallest = tallest.max(self.read_locking_clause(&mut stmt.locking_clause)?);
+        }
+        let limits = self.read_select_limits()?;
+        if !locking_first && self.peek().is_some_and(|t| is_keyword(t, PgToken::For)) {
+            tallest = tallest.max(self.read_locking_clause(&mut stmt.locking_clause)?);
+        }
+        if let Some(limits) = limits {
+            tallest = tallest.max(self.attach_select_limits(stmt, *limits)?);
+        }
+        self.height = self.checked_height(first, tallest)?;
+        (self.subquery, self.json_query, self.insert_source) = outer;
+        self.depth = depth;
+        Ok(())
+    }
+
+    fn move_query_boundary(&mut self, from: usize) {
+        for boundary in [
+            &mut self.subquery,
+            &mut self.json_query,
+            &mut self.insert_source,
+        ] {
+            if *boundary == Some(from) {
+                *boundary = Some(self.depth);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn read_select_limits(&mut self) -> Result<Option<Box<SelectLimits<'a>>>> {
+        let Some(at) = self.peek().filter(|t| limit_keyword(t)) else {
+            return Ok(None);
+        };
+        let mut limits = Box::new(SelectLimits {
+            at,
+            count: None,
+            offset: None,
+            option: LimitOption::Count,
+            height: 0,
+        });
+        if self.eat_keyword(PgToken::Offset) {
+            self.read_select_offset(&mut limits)?;
+            if self.peek().is_some_and(count_keyword) {
+                self.read_select_count(&mut limits)?;
+            }
+        } else {
+            self.read_select_count(&mut limits)?;
+            if self.eat_keyword(PgToken::Offset) {
+                self.read_select_offset(&mut limits)?;
+            }
+        }
+        Ok(Some(limits))
+    }
+
+    #[inline(never)]
+    fn read_select_offset(&mut self, limits: &mut SelectLimits<'a>) -> Result<()> {
+        let at = self.peek().ok_or_else(|| self.syntax(None))?;
+        if let Some(err) = self.clause_expr_start_error() {
+            return Err(err);
+        }
+        let (value, simple) = self.parse_offset_expr()?;
+        if self.peek().is_some_and(row_keyword) {
+            if !simple {
+                return Err(self.syntax(self.peek()));
+            }
+            self.bump();
+        }
+        limits.offset = Some((value, at));
+        limits.height = limits.height.max(self.height + 1);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn read_select_count(&mut self, limits: &mut SelectLimits<'a>) -> Result<()> {
+        let limit = self.peek().ok_or_else(|| self.syntax(None))?;
+        self.bump();
+        let mut at = self.peek().ok_or_else(|| self.syntax(None))?;
+        let value = if is_keyword(limit, PgToken::Limit) {
+            let value = if self.eat_keyword(PgToken::All) {
+                self.height = 0;
+                select_const(None, offset_i32(at.span.start)?)
+            } else {
+                self.parse_expr()?
+            };
+            if self.eat_kind(TokenKind::Comma) {
+                if let Some(err) = self.clause_expr_start_error() {
+                    return Err(err);
+                }
+                let _ = self.parse_expr()?;
+                return Err(Error::Syntax {
+                    message: "LIMIT #,# syntax is not supported".into(),
+                    offset: limit.span.start,
+                });
+            }
+            value
+        } else {
+            if !self.eat_keyword(PgToken::FirstP) {
+                self.require_keyword(PgToken::Next)?;
+            }
+            at = self.peek().ok_or_else(|| self.syntax(None))?;
+            let omitted = row_keyword(at)
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| is_keyword(t, PgToken::Only) || is_keyword(t, PgToken::With));
+            let value = if omitted {
+                self.height = 0;
+                select_const(Some(1), -1)
+            } else {
+                if let Some(err) = self.clause_expr_start_error() {
+                    return Err(err);
+                }
+                self.parse_fetch_value()?
+            };
+            if !self.eat_keyword(PgToken::Row) {
+                self.require_keyword(PgToken::Rows)?;
+            }
+            if !self.eat_keyword(PgToken::Only) {
+                self.require_keyword(PgToken::With)?;
+                self.require_keyword(PgToken::Ties)?;
+                limits.option = LimitOption::WithTies;
+            }
+            value
+        };
+        limits.count = Some((value, at));
+        limits.height = limits.height.max(self.height + 1);
+        Ok(())
+    }
+
+    fn attach_select_limits(
+        &self,
+        stmt: &mut SelectStmt,
+        limits: SelectLimits<'_>,
+    ) -> Result<usize> {
+        if let Some((offset, at)) = limits.offset {
+            if stmt.limit_offset.is_some() {
+                return Err(duplicate_option("OFFSET", at));
+            }
+            stmt.limit_offset = Some(offset);
+        }
+        if let Some((count, at)) = limits.count {
+            if stmt.limit_count.is_some() {
+                return Err(duplicate_option("LIMIT", at));
+            }
+            stmt.limit_count = Some(count);
+        }
+        let error = if stmt.limit_option != i32::from(LimitOption::Default) {
+            Some("multiple limit options not allowed")
+        } else if limits.option != LimitOption::WithTies {
+            None
+        } else if stmt.sort_clause.is_empty() {
+            Some("WITH TIES cannot be specified without ORDER BY clause")
+        } else if stmt.locking_clause.iter().any(|lock| {
+            matches!(&lock.node, Some(node::Node::LockingClause(lock))
+                if lock.wait_policy == i32::from(LockWaitPolicy::LockWaitSkip))
+        }) {
+            Some("SKIP LOCKED and WITH TIES options cannot be used together")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            return Err(Error::Syntax {
+                message: message.into(),
+                offset: limits.at.span.start,
+            });
+        }
+        stmt.limit_option = limits.option.into();
+        Ok(limits.height)
+    }
+
+    #[inline(never)]
+    fn read_locking_clause(&mut self, locks: &mut Vec<Node>) -> Result<usize> {
+        self.require_keyword(PgToken::For)?;
+        if self.eat_keyword(PgToken::Read) {
+            self.require_keyword(PgToken::Only)?;
+            return Ok(0);
+        }
+        let mut height = 1;
+        loop {
+            let strength = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Keyword {
+                    token: PgToken::Update,
+                    ..
+                }) => {
+                    self.bump();
+                    LockClauseStrength::LcsForupdate
+                }
+                Some(TokenKind::Keyword {
+                    token: PgToken::No, ..
+                }) => {
+                    self.bump();
+                    self.require_keyword(PgToken::Key)?;
+                    self.require_keyword(PgToken::Update)?;
+                    LockClauseStrength::LcsFornokeyupdate
+                }
+                Some(TokenKind::Keyword {
+                    token: PgToken::Share,
+                    ..
+                }) => {
+                    self.bump();
+                    LockClauseStrength::LcsForshare
+                }
+                _ => {
+                    self.require_keyword(PgToken::Key)?;
+                    self.require_keyword(PgToken::Share)?;
+                    LockClauseStrength::LcsForkeyshare
+                }
+            };
+            let mut locked_rels = Vec::new();
+            if self.eat_keyword(PgToken::Of) {
+                loop {
+                    locked_rels.push(Node {
+                        node: Some(node::Node::RangeVar(self.qualified_name(false)?)),
+                    });
+                    if !self.eat_kind(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                height = 2;
+            }
+            let wait_policy = if self.eat_keyword(PgToken::Nowait) {
+                LockWaitPolicy::LockWaitError
+            } else if self.eat_keyword(PgToken::Skip) {
+                self.require_keyword(PgToken::Locked)?;
+                LockWaitPolicy::LockWaitSkip
+            } else {
+                LockWaitPolicy::LockWaitBlock
+            };
+            locks.push(Node {
+                node: Some(node::Node::LockingClause(LockingClause {
+                    locked_rels,
+                    strength: strength.into(),
+                    wait_policy: wait_policy.into(),
+                })),
+            });
+            if !self.eat_keyword(PgToken::For) {
+                return Ok(height);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn start_with_query(&mut self, s: &mut SimpleSelect<'a>, with: &'a Token) -> Result<()> {
         let (clause, height) = self.read_with_clause()?;
         let next = self.peek().ok_or_else(|| self.syntax(None))?;
         if next.kind == TokenKind::LParen {
-            let mut stmt = self.read_parenthesized_query()?;
-            self.attach_with(&mut stmt, clause, height, with)?;
+            self.enter_levels(next, 3)?;
+            s.parenthesized = Some(self.parse_subquery_operand()?);
+            self.depth -= 3;
             s.tallest = self.height.checked_sub(1);
-            s.parenthesized = Some(stmt);
             s.finished = true;
-        } else if starts_simple_select(next) {
-            s.child(height);
-            s.with_clause = Some(clause);
-        } else {
+        } else if !starts_simple_select(next) {
             return Err(self.syntax(Some(next)));
         }
+        s.with_clause = Some((with, clause, height));
         Ok(())
     }
 
@@ -431,7 +774,7 @@ impl<'a> Parser<'a> {
     /// [`Parser::parse_expr`] does; the work is in [`Parser::select_step`]
     /// and [`Parser::push_select_expr`], which are never on the recursion.
     #[inline(never)]
-    pub(super) fn read_simple_select(&mut self) -> Box<SimpleSelect> {
+    pub(super) fn read_simple_select(&mut self) -> Box<SimpleSelect<'a>> {
         let mut s = self.open_simple_select();
         while let Some(read) = self.select_step(&mut s) {
             match read {
@@ -446,7 +789,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn open_simple_select(&mut self) -> Box<SimpleSelect> {
+    fn open_simple_select(&mut self) -> Box<SimpleSelect<'a>> {
         let mut s = start_simple_select();
         if let Some(with) = self.peek().filter(|t| is_with(t)) {
             s.error = self.start_with_query(&mut s, with).err();
@@ -1153,7 +1496,7 @@ impl<'a> Parser<'a> {
     /// - `NULLS_LA` (`SELECT 1 nulls first`): gram.y has it only in
     ///   `opt_nulls_order`, after a sort key, never after a target;
     /// - `]` (`SELECT a]`): it closes only a `[`, and none is open;
-    /// - a clause keyword not built yet: [`Parser::clause_keyword_error`];
+    /// - a clause keyword where this target list does not allow one;
     /// - when the target is `complete` (it has a label, or is `*`), any
     ///   token but a clause keyword (`SELECT 1 abort abort`,
     ///   `SELECT 1 AS a not`, `SELECT * isnull`, `SELECT 1 a + 1`): a
@@ -1187,7 +1530,7 @@ impl<'a> Parser<'a> {
             return self.syntax(Some(token));
         }
         if is_select_clause(token) {
-            return self.clause_keyword_error(token, Stage::Targets);
+            return self.syntax(Some(token));
         }
         let never = matches!(token.kind, TokenKind::Keyword { token: id, .. }
             if NEVER_AFTER_TARGET.contains(&id));
@@ -1205,7 +1548,7 @@ impl<'a> Parser<'a> {
     /// [`Phase::From`]'s, which ends at the end of the `simple_select` or a
     /// clause keyword, so nothing else reaches here after it), `WHERE`,
     /// `GROUP BY` and `HAVING`, each at most once. Any other clause keyword is
-    /// [`Parser::clause_keyword_error`]'s; any other token after an
+    /// a syntax error; any other token after an
     /// expression [`Parser::after_clause_expr`]'s, and after an INTO name
     /// or a grouping set the oracle's syntax error at it (`SELECT a INTO x
     /// y`, `SELECT a INTO x and`, `SELECT a GROUP BY () a`,
@@ -1213,7 +1556,7 @@ impl<'a> Parser<'a> {
     /// continues a whole name or set.
     fn next_clause(&mut self, s: &mut SimpleSelect) -> Result<bool> {
         let token = self.peek();
-        if self.ends_target_list(token) {
+        if self.ends_target_list(token) || token.is_some_and(starts_select_tail) {
             s.finished = true;
             return Ok(false);
         }
@@ -1235,9 +1578,10 @@ impl<'a> Parser<'a> {
                 Ok(false)
             }
             Some(PgToken::From) if s.stage < Stage::From => {
+                self.bump();
                 s.stage = Stage::From;
                 s.after_expr = false;
-                s.from = Some(self.new_from_list());
+                s.from = Some(self.new_from_list(false));
                 s.phase = Phase::From;
                 Ok(false)
             }
@@ -1271,62 +1615,18 @@ impl<'a> Parser<'a> {
                 s.stage = Stage::Having;
                 self.clause_expr(s, Part::Having)
             }
-            _ if is_select_clause(token) => Err(self.clause_keyword_error(token, s.stage)),
+            Some(PgToken::Window) if s.stage < Stage::Window => {
+                self.bump();
+                s.stage = Stage::Window;
+                s.windows = self.read_window_clause()?;
+                s.child(self.height);
+                s.after_expr = false;
+                Ok(false)
+            }
+            _ if is_select_clause(token) => Err(self.syntax(Some(token))),
             _ if s.after_expr => Err(self.after_clause_expr(token)),
             _ => Err(self.syntax(Some(token))),
         }
-    }
-
-    /// The error for the clause keyword `token` (the cursor; one of
-    /// [`SELECT_CLAUSES`]) after the target list or the clause `stage`,
-    /// that [`Parser::next_clause`] does not read:
-    /// - a built clause that may not follow `stage` (gram.y's order, each
-    ///   clause once): a syntax error at the keyword (the oracle:
-    ///   `SELECT a HAVING b WHERE c`, `SELECT a WHERE b WHERE c`,
-    ///   `SELECT a WHERE b INTO x`, `SELECT a INTO x INTO y`,
-    ///   `SELECT a GROUP BY a GROUP BY b`, `SELECT a HAVING b GROUP BY a`,
-    ///   `SELECT a GROUP BY a INTO x`), and so `INTO` after `FROM` and
-    ///   `FROM` after `FROM`, `WHERE`, `GROUP BY` or `HAVING`
-    ///   (`SELECT a FROM t INTO x`, `SELECT a FROM t FROM u`,
-    ///   `SELECT a WHERE b FROM t`, `SELECT a FROM t HAVING b FROM u`);
-    /// - else a clause not built yet, which takes at least one more token:
-    ///   the end of input, `;` or a subquery's `)` right after it is a
-    ///   syntax error there (`SELECT a WHERE b union`,
-    ///   `SELECT a WHERE b window`, `SELECT a FROM t union`); otherwise
-    ///   Unsupported at the keyword: `WINDOW` ([`Parser::unbuilt_window_clause`],
-    ///   parser/window.rs, M3c-3) in its module; `UNION`, `INTERSECT` and
-    ///   `EXCEPT` (M3c-1), and `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `FOR`
-    ///   (M3c-2) here.
-    ///
-    /// After a VALUES list or TABLE ([`Stage::Whole`]) every clause of
-    /// `simple_select`, `WINDOW` too, is out of order: a syntax error at
-    /// the keyword (`VALUES (1) WINDOW w AS ()`, `TABLE t INTO x`).
-    fn clause_keyword_error(&self, token: &Token, stage: Stage) -> Error {
-        let out_of_order = match token.kind {
-            TokenKind::Keyword { token: id, .. } => match id {
-                PgToken::Into | PgToken::On | PgToken::Returning => true,
-                PgToken::From => stage >= Stage::From,
-                PgToken::Where => stage >= Stage::Where,
-                PgToken::GroupP => stage >= Stage::Group,
-                PgToken::Having => stage >= Stage::Having,
-                PgToken::Window => stage == Stage::Whole,
-                _ => false,
-            },
-            _ => false,
-        };
-        if out_of_order {
-            return self.syntax(Some(token));
-        }
-        match self.tokens.get(self.pos + 1) {
-            None => return self.syntax(None),
-            Some(next) if next.kind == TokenKind::Semicolon => return self.syntax(Some(next)),
-            Some(next) if self.closes_subquery(next) => return self.syntax(Some(next)),
-            Some(_) => {}
-        }
-        if is_keyword(token, PgToken::Window) {
-            return self.unbuilt_window_clause(token);
-        }
-        self.unsupported(token, "token after a target")
     }
 
     /// An `a_expr` of a clause starts at the cursor, for `part`: true, the
@@ -1700,7 +2000,7 @@ impl<'a> Parser<'a> {
 }
 
 /// The state of a `simple_select` right after its `SELECT`.
-fn start_simple_select() -> Box<SimpleSelect> {
+fn start_simple_select<'a>() -> Box<SimpleSelect<'a>> {
     Box::new(SimpleSelect {
         phase: Phase::Begin,
         part: Part::Target,
@@ -1721,6 +2021,7 @@ fn start_simple_select() -> Box<SimpleSelect> {
         group: Vec::new(),
         group_distinct: false,
         having: None,
+        windows: Vec::new(),
         sets: Vec::new(),
         values: Vec::new(),
         row: Vec::new(),
@@ -1796,21 +2097,78 @@ pub(super) fn is_select_clause(token: &Token) -> bool {
         if SELECT_CLAUSES.contains(&id) || matches!(id, PgToken::On | PgToken::Returning))
 }
 
-/// Whether `token` starts a clause that [`Parser::next_clause`] reads:
-/// `INTO`, `WHERE`, `GROUP` and `HAVING` (M3a-1), `FROM` (M3a-2). It ends
-/// a target list.
+/// A clause that can end an empty target list.
 fn is_built_clause(token: &Token) -> bool {
-    matches!(
-        token.kind,
+    is_select_clause(token)
+        && !is_keyword(token, PgToken::On)
+        && !is_keyword(token, PgToken::Returning)
+}
+
+struct SelectLimits<'a> {
+    at: &'a Token,
+    offset: Option<(Box<Node>, &'a Token)>,
+    count: Option<(Box<Node>, &'a Token)>,
+    option: LimitOption,
+    height: usize,
+}
+
+fn select_const(value: Option<i32>, location: i32) -> Box<Node> {
+    Box::new(Node {
+        node: Some(node::Node::AConst(AConst {
+            val: value.map(|ival| a_const::Val::Ival(Integer { ival })),
+            isnull: value.is_none(),
+            location,
+        })),
+    })
+}
+
+fn count_keyword(token: &Token) -> bool {
+    is_keyword(token, PgToken::Limit) || is_keyword(token, PgToken::Fetch)
+}
+
+fn limit_keyword(token: &Token) -> bool {
+    count_keyword(token) || is_keyword(token, PgToken::Offset)
+}
+
+fn row_keyword(token: &Token) -> bool {
+    is_keyword(token, PgToken::Row) || is_keyword(token, PgToken::Rows)
+}
+
+fn duplicate_option(name: &str, at: &Token) -> Error {
+    Error::Syntax {
+        message: format!("multiple {name} clauses not allowed"),
+        offset: at.span.start,
+    }
+}
+
+struct SetOp<'a> {
+    at: &'a Token,
+    op: SetOperation,
+    all: bool,
+    left: Box<SelectStmt>,
+    height: usize,
+}
+
+fn set_operation(token: &Token) -> Option<SetOperation> {
+    match token.kind {
         TokenKind::Keyword {
-            token: PgToken::Into
-                | PgToken::From
-                | PgToken::Where
-                | PgToken::GroupP
-                | PgToken::Having,
+            token: PgToken::Union,
             ..
-        }
-    )
+        } => Some(SetOperation::SetopUnion),
+        TokenKind::Keyword {
+            token: PgToken::Intersect,
+            ..
+        } => Some(SetOperation::SetopIntersect),
+        TokenKind::Keyword {
+            token: PgToken::Except,
+            ..
+        } => Some(SetOperation::SetopExcept),
+        _ => None,
+    }
+}
+
+pub(super) fn starts_select_tail(token: &Token) -> bool {
+    matches!(token.kind, TokenKind::Keyword { token: id, .. } if AFTER_INNER_SELECT.contains(&id))
 }
 
 /// The keywords that start a clause after a `SELECT` target list:
@@ -2248,27 +2606,10 @@ mod tests {
         }
     }
 
-    /// What a later slice builds stays Unsupported at its first token: a
-    /// subscript in an INTO name, WINDOW (M3c-3), a set operation (M3c-1)
-    /// and ORDER BY (M3c-2) after a built clause (a FROM list too).
+    /// Qualified-name indirection remains unsupported.
     #[test]
-    fn unbuilt_clauses_after_a_clause_are_unsupported() {
-        for (sql, offset) in [
-            ("SELECT a INTO x[1]", 15),
-            ("SELECT a INTO x FROM t WINDOW w AS ()", 23),
-            ("SELECT a WHERE b ORDER BY a", 17),
-            ("SELECT a WHERE b WINDOW w AS ()", 17),
-            ("SELECT a GROUP BY b UNION SELECT 1", 20),
-            ("SELECT (SELECT a WHERE b ORDER BY a)", 25),
-            // M3a-5: after a VALUES list or TABLE, as after a SELECT.
-            ("VALUES (1) ORDER BY 1", 11),
-            ("VALUES (1), (2) UNION SELECT 1", 16),
-            ("TABLE t UNION TABLE u", 8),
-            ("TABLE ONLY t LIMIT 1", 13),
-            ("SELECT (VALUES (1) LIMIT 1)", 19),
-            ("SELECT * FROM (TABLE t FOR UPDATE) s", 23),
-            ("TABLE t.*", 8),
-        ] {
+    fn unbuilt_qualified_names_are_unsupported() {
+        for (sql, offset) in [("SELECT a INTO x[1]", 15), ("TABLE t.*", 8)] {
             let result = parse(sql);
             assert!(
                 matches!(&result, Err(Error::Unsupported { offset: o, .. }) if *o == offset),
