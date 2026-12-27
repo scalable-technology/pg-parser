@@ -105,11 +105,11 @@ fn routine_negatives_are_syntax_errors_in_both() {
     }
 }
 
-/// Forms PostgreSQL accepts that this slice does not build: Unsupported,
-/// never Ok and never a syntax error. (Operators, casts, transforms and
-/// `CREATE LANGUAGE` are built since W3-b: tests/ddl_operator_cast.rs.)
+/// All previously unbuilt routine forms (operators, casts, transforms,
+/// `CREATE LANGUAGE`, aggregates, rules and `BEGIN ATOMIC` bodies) are built
+/// as of Wave 3 Batch A (W3-b + W3-d) and match the oracle exactly.
 #[test]
-fn unbuilt_routine_forms_are_unsupported() {
+fn formerly_unbuilt_routine_forms_match_the_oracle() {
     for sql in [
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
         "CREATE PROCEDURE p() BEGIN ATOMIC END",
@@ -117,14 +117,15 @@ fn unbuilt_routine_forms_are_unsupported() {
         "CREATE RULE r AS ON INSERT TO t DO NOTHING",
         "ALTER AGGREGATE a(int) RENAME TO b",
         "DROP AGGREGATE a(int)",
+        "CREATE OPERATOR + (procedure = f)",
+        "CREATE CAST (int AS text) WITH INOUT",
+        "CREATE LANGUAGE l",
+        "CREATE TRUSTED LANGUAGE l",
+        "CREATE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION f(internal))",
+        "DROP CAST (int AS text)",
+        "DROP TRANSFORM FOR int LANGUAGE l",
     ] {
-        let oracle = pg_query::parse(sql);
-        assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
-            "{sql:?}: must be Unsupported: {pure:?}"
-        );
+        assert_equal(sql);
     }
 }
 

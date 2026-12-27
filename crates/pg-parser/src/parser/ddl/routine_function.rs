@@ -1,6 +1,7 @@
 //! `CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` (`CreateFunctionStmt`,
-//! gram.y 8258), and the function options `ALTER FUNCTION` shares
-//! (`common_func_opt_item`, gram.y 8620).
+//! gram.y 8258) with a `RETURN` or `BEGIN ATOMIC ... END` body, and the
+//! function options `ALTER FUNCTION` shares (`common_func_opt_item`,
+//! gram.y 8620).
 //!
 //! The trees are the oracle's (`pg-parser-oracle dump-ast`): each option a
 //! `DefElem` at its first keyword, with gram.y's `defname` and argument
@@ -14,7 +15,7 @@
 //! and so does this.
 
 use crate::error::{Error, Result};
-use crate::lexer::TokenKind;
+use crate::lexer::{Token, TokenKind};
 use crate::parser::ddl::common::{
     boolean_node, def_elem_node, keyword_id, list_node, make_def_elem, string_node, type_name_node,
 };
@@ -26,6 +27,15 @@ use crate::protobuf::{
     node, CreateFunctionStmt, FunctionParameter, FunctionParameterMode, Node, ReturnStmt,
     Token as PgToken, TypeName,
 };
+
+/// The nesting levels a `CREATE FUNCTION` in a `BEGIN ATOMIC` body opens
+/// ([`Parser::body_stmt_start`]): as many as the `Node`s each nested body adds to the tree (the
+/// `CreateFunctionStmt`, its `sql_body` `List` and the statement `List`),
+/// so a body nested past `max_depth` is the oracle's deep tree too, and
+/// the readers that each nesting keeps on the stack fit in that many
+/// expression levels
+/// (the 256 KiB probe, crates/pg-parser-oracle/tests/ddl_agg_rule_atomic.rs).
+const ATOMIC_LEVELS: usize = 3;
 
 /// `TableFuncTypeName` (gram.y 19133): a `TABLE` function with one column
 /// returns `SETOF` that column's type, else `SETOF pg_catalog.record`;
@@ -92,13 +102,38 @@ impl<'a> Parser<'a> {
     /// arguments, its return type [`table_func_type_name`]'s. A procedure
     /// takes `RETURNS` only as that option (the oracle: `CREATE PROCEDURE
     /// p() RETURNS int` at `int`).
+    ///
+    /// The statement is built in place in a box ([`Parser::read_create_function`]),
+    /// so the frames under a `BEGIN ATOMIC` body hold no node by value
+    /// (parser/ddl/mod.rs, "Stack").
     pub(super) fn parse_create_function(&mut self, replace: bool) -> Result<Node> {
-        let is_procedure = self.at_keyword(PgToken::Procedure);
+        self.read_create_function(replace).map(function_node)
+    }
+
+    /// [`Parser::parse_create_function`]'s statement, boxed: the head
+    /// ([`Parser::read_function_head`]), the body, then the end of the
+    /// statement. A nested `BEGIN ATOMIC` body repeats this frame
+    /// ([`Parser::body_stmt_start`]).
+    #[inline(never)]
+    fn read_create_function(&mut self, replace: bool) -> Result<Box<CreateFunctionStmt>> {
+        let mut stmt = Box::<CreateFunctionStmt>::default();
+        stmt.replace = replace;
+        self.read_function_head(&mut stmt)?;
+        stmt.sql_body = self.parse_opt_routine_body()?;
+        self.finish_stmt()?;
+        Ok(stmt)
+    }
+
+    /// Everything of a `CreateFunctionStmt` before its body, the cursor at
+    /// `FUNCTION` or `PROCEDURE`: the name, the arguments, the return type
+    /// and the options.
+    #[inline(never)]
+    fn read_function_head(&mut self, stmt: &mut CreateFunctionStmt) -> Result<()> {
+        stmt.is_procedure = self.at_keyword(PgToken::Procedure);
         self.bump();
-        let funcname = self.parse_func_name()?;
-        let mut parameters = self.parse_func_args_with_defaults()?;
-        let mut return_type = None;
-        if !is_procedure
+        stmt.funcname = self.parse_func_name()?;
+        stmt.parameters = self.parse_func_args_with_defaults()?;
+        if !stmt.is_procedure
             && self.at_keyword(PgToken::Returns)
             && keyword_id(self.peek_nth(1)) != Some(PgToken::NullP)
         {
@@ -107,30 +142,16 @@ impl<'a> Parser<'a> {
                 Some(table) if is_keyword(table, PgToken::Table) => {
                     self.bump();
                     let columns = self.parse_table_func_columns()?;
-                    check_table_func_args(&parameters, table.span.start)?;
+                    check_table_func_args(&stmt.parameters, table.span.start)?;
                     let location = offset_i32(table.span.start)?;
-                    return_type = Some(table_func_type_name(&columns, location));
-                    parameters.extend(columns);
+                    stmt.return_type = Some(table_func_type_name(&columns, location));
+                    stmt.parameters.extend(columns);
                 }
-                _ => return_type = Some(self.parse_func_type()?),
+                _ => stmt.return_type = Some(self.parse_func_type()?),
             }
         }
-        let options = self.parse_createfunc_opt_list()?;
-        let sql_body = self.parse_opt_routine_body()?;
-        self.finish_stmt()?;
-        Ok(Node {
-            node: Some(node::Node::CreateFunctionStmt(Box::new(
-                CreateFunctionStmt {
-                    is_procedure,
-                    replace,
-                    funcname,
-                    parameters,
-                    return_type,
-                    options,
-                    sql_body,
-                },
-            ))),
-        })
+        stmt.options = self.parse_createfunc_opt_list()?;
+        Ok(())
     }
 
     /// `'(' table_func_column_list ')'` (gram.y 8794), `table_func_column:
@@ -342,57 +363,232 @@ impl<'a> Parser<'a> {
     ///   and the oracle reports each at the keyword after every operand
     ///   ending (`RETURN 1 LANGUAGE sql`, `RETURN NULL::char SET x`). `NOT`
     ///   is not one: `RETURN 1 NOT LIKE 'a'` continues the expression;
-    /// - `BEGIN_P ATOMIC routine_body_stmt_list END_P`: it holds
-    ///   statements (Wave 2), so Unsupported at `BEGIN`. `BEGIN` with no
-    ///   `ATOMIC` after it is a syntax error at the token after it;
+    /// - `BEGIN_P ATOMIC routine_body_stmt_list END_P`:
+    ///   [`Parser::parse_atomic_body`]. `BEGIN` with no `ATOMIC` after it
+    ///   is a syntax error at the token after it;
     /// - nothing: no body.
     fn parse_opt_routine_body(&mut self) -> Result<Option<Box<Node>>> {
         match self.peek() {
-            Some(t) if is_keyword(t, PgToken::Return) => {
-                self.bump();
-                let returnval = self.parse_expr()?;
-                if !self.at_stmt_end() {
-                    let next = self.peek();
-                    return Err(match keyword_id(next) {
-                        Some(
-                            PgToken::As
-                            | PgToken::BeginP
-                            | PgToken::Called
-                            | PgToken::Cost
-                            | PgToken::External
-                            | PgToken::Immutable
-                            | PgToken::Language
-                            | PgToken::Leakproof
-                            | PgToken::Parallel
-                            | PgToken::Reset
-                            | PgToken::Return
-                            | PgToken::Returns
-                            | PgToken::Rows
-                            | PgToken::Security
-                            | PgToken::Set
-                            | PgToken::Stable
-                            | PgToken::StrictP
-                            | PgToken::Support
-                            | PgToken::Transform
-                            | PgToken::Volatile
-                            | PgToken::Window,
-                        ) => self.syntax(next),
-                        _ => self.expr_follow_error(next),
-                    });
-                }
-                Ok(Some(Box::new(Node {
-                    node: Some(node::Node::ReturnStmt(Box::new(ReturnStmt {
-                        returnval: Some(returnval),
-                    }))),
-                })))
-            }
+            Some(t) if is_keyword(t, PgToken::Return) => self.parse_return_body().map(Some),
             Some(t) if is_keyword(t, PgToken::BeginP) => match self.peek_nth(1) {
                 Some(next) if is_keyword(next, PgToken::Atomic) => {
-                    Err(self.unsupported(t, "BEGIN ATOMIC routine body"))
+                    self.parse_atomic_body().map(Some)
                 }
                 next => Err(self.syntax(next)),
             },
             _ => Ok(None),
         }
     }
+
+    /// The `RETURN a_expr` body of [`Parser::parse_opt_routine_body`], the
+    /// cursor at `RETURN`.
+    #[inline(never)]
+    fn parse_return_body(&mut self) -> Result<Box<Node>> {
+        self.bump();
+        let returnval = self.parse_expr()?;
+        if !self.at_stmt_end() {
+            let next = self.peek();
+            return Err(match keyword_id(next) {
+                Some(
+                    PgToken::As
+                    | PgToken::BeginP
+                    | PgToken::Called
+                    | PgToken::Cost
+                    | PgToken::External
+                    | PgToken::Immutable
+                    | PgToken::Language
+                    | PgToken::Leakproof
+                    | PgToken::Parallel
+                    | PgToken::Reset
+                    | PgToken::Return
+                    | PgToken::Returns
+                    | PgToken::Rows
+                    | PgToken::Security
+                    | PgToken::Set
+                    | PgToken::Stable
+                    | PgToken::StrictP
+                    | PgToken::Support
+                    | PgToken::Transform
+                    | PgToken::Volatile
+                    | PgToken::Window,
+                ) => self.syntax(next),
+                _ => self.expr_follow_error(next),
+            });
+        }
+        Ok(Box::new(return_node(returnval)))
+    }
+
+    /// `BEGIN_P ATOMIC routine_body_stmt_list END_P` (gram.y 8736, 8754)
+    /// with the cursor at `BEGIN`: `list_make1` of the statements, so a
+    /// `List` holding a `List` of them, or a `NULL` item (`Node { node:
+    /// None }`) for an empty body.
+    ///
+    /// Each `routine_body_stmt` is a `stmt` ([`Parser::parse_stmt`]) or
+    /// `RETURN a_expr`, and is followed by `;`; empty statements are
+    /// dropped. `stmt` holds no `TransactionStmtLegacy` (gram.y 991), so
+    /// `END` at a statement's start ends the body and `BEGIN` there is a
+    /// syntax error (the oracle: `BEGIN ATOMIC BEGIN; END`); `COMMIT`,
+    /// `ABORT` and `START TRANSACTION` are statements.
+    ///
+    /// A body can hold a `CREATE FUNCTION` with a body: that is the only
+    /// way one body gets inside another, and [`Parser::body_stmt_start`]
+    /// opens [`ATOMIC_LEVELS`] nesting levels for it. The outermost body
+    /// opens none (its readers are a constant on top of the statement's).
+    #[inline(never)]
+    fn parse_atomic_body(&mut self) -> Result<Box<Node>> {
+        self.pos += 2;
+        let mut stmts: Vec<Node> = Vec::new();
+        while let Some(start) = self.body_stmt_start()? {
+            let stmt = match start {
+                BodyStmt::Routine { replace } => {
+                    self.read_create_function(replace).map(boxed_function_node)
+                }
+                BodyStmt::Other(t) => self.read_body_stmt(t),
+            };
+            self.end_body_stmt(stmt, start, &mut stmts)?;
+        }
+        Ok(atomic_body_node(stmts))
+    }
+
+    /// The next statement of a `BEGIN ATOMIC` body, past any empty ones
+    /// (`;`): `None` after the `END` that closes the body, a syntax error
+    /// at `BEGIN` (a `TransactionStmtLegacy`) or at the end of input.
+    ///
+    /// A `CREATE [OR REPLACE] FUNCTION|PROCEDURE` with no `OptTemp` is the
+    /// one statement that can hold another body. Its `CREATE` head is read
+    /// here and [`ATOMIC_LEVELS`] levels are opened for it, and
+    /// [`Parser::parse_atomic_body`] reads the rest with
+    /// [`Parser::read_create_function`]. The router would send it there
+    /// through [`Parser::parse_stmt`], `parse_ddl_stmt` and
+    /// `parse_routine_create`, with the same tree and the same end check
+    /// (`;` or the end of input), but their frames would repeat under every
+    /// nested body. On this path each nesting keeps only
+    /// [`Parser::parse_atomic_body`]'s frame,
+    /// [`Parser::read_create_function`]'s and
+    /// [`Parser::parse_opt_routine_body`]'s.
+    #[inline(never)]
+    fn body_stmt_start(&mut self) -> Result<Option<BodyStmt<'a>>> {
+        loop {
+            let Some(t) = self.peek() else {
+                return Err(self.syntax(None));
+            };
+            if t.kind == TokenKind::Semicolon {
+                self.bump();
+                continue;
+            }
+            return match keyword_id(Some(t)) {
+                Some(PgToken::EndP) => {
+                    self.bump();
+                    Ok(None)
+                }
+                Some(PgToken::BeginP) => Err(self.syntax(Some(t))),
+                Some(PgToken::Create) if self.at_nested_routine() => {
+                    self.enter_levels(t, ATOMIC_LEVELS)?;
+                    let head = self.read_create_head();
+                    Ok(Some(BodyStmt::Routine {
+                        replace: head.or_replace,
+                    }))
+                }
+                _ => Ok(Some(BodyStmt::Other(t))),
+            };
+        }
+    }
+
+    /// Whether the cursor (at `CREATE`) starts `CREATE [OR REPLACE]
+    /// FUNCTION|PROCEDURE` with no `OptTemp`. Peeks only.
+    fn at_nested_routine(&self) -> bool {
+        let head = self.create_head();
+        head.persistence.is_none()
+            && matches!(head.object, Some(PgToken::Function | PgToken::Procedure))
+    }
+
+    /// After a body statement that `start` began: keep it, close the
+    /// levels a nested routine opened, and take the `;` that must follow.
+    #[inline(never)]
+    fn end_body_stmt(
+        &mut self,
+        stmt: Result<Box<Node>>,
+        start: BodyStmt<'a>,
+        stmts: &mut Vec<Node>,
+    ) -> Result<()> {
+        stmts.push(*stmt?);
+        if let BodyStmt::Routine { .. } = start {
+            self.depth -= ATOMIC_LEVELS;
+        }
+        self.expect_token(TokenKind::Semicolon).map(|_| ())
+    }
+
+    /// One `stmt` of a body that is not a nested routine, the cursor at its
+    /// first token `t`, boxed.
+    #[inline(never)]
+    fn read_body_stmt(&mut self, t: &'a Token) -> Result<Box<Node>> {
+        match keyword_id(Some(t)) {
+            Some(PgToken::Return) => self.parse_body_return().map(Box::new),
+            _ => self.parse_stmt(t).map(Box::new),
+        }
+    }
+
+    /// `ReturnStmt: RETURN a_expr` (gram.y 8721) in a `BEGIN ATOMIC`
+    /// body, the cursor at `RETURN`: only the body's `;` may follow it.
+    /// `END` and `BEGIN` cannot go on with an `a_expr` (`END` closes only
+    /// a `CASE`, inside its `c_expr`), so they are syntax errors (the
+    /// oracle: `RETURN 1 END`); any other token is
+    /// [`Parser::expr_follow_error`]'s.
+    #[inline(never)]
+    fn parse_body_return(&mut self) -> Result<Node> {
+        self.bump();
+        let returnval = self.parse_expr()?;
+        let next = self.peek();
+        if !next.is_some_and(|t| t.kind == TokenKind::Semicolon) {
+            return Err(match keyword_id(next) {
+                Some(PgToken::EndP | PgToken::BeginP) => self.syntax(next),
+                _ => self.expr_follow_error(next),
+            });
+        }
+        Ok(return_node(returnval))
+    }
+}
+
+/// How [`Parser::parse_atomic_body`] reads the statement at the cursor.
+#[derive(Clone, Copy)]
+enum BodyStmt<'a> {
+    /// The rest of a `CREATE [OR REPLACE] FUNCTION|PROCEDURE`, at the
+    /// object keyword ([`Parser::read_create_function`]).
+    Routine { replace: bool },
+    /// [`Parser::read_body_stmt`], at this first token.
+    Other(&'a Token),
+}
+
+/// A `ReturnStmt` node of `returnval`.
+fn return_node(returnval: Box<Node>) -> Node {
+    Node {
+        node: Some(node::Node::ReturnStmt(Box::new(ReturnStmt {
+            returnval: Some(returnval),
+        }))),
+    }
+}
+
+/// A `CreateFunctionStmt` node.
+fn function_node(stmt: Box<CreateFunctionStmt>) -> Node {
+    Node {
+        node: Some(node::Node::CreateFunctionStmt(stmt)),
+    }
+}
+
+/// [`function_node`], boxed, in its own frame.
+#[inline(never)]
+fn boxed_function_node(stmt: Box<CreateFunctionStmt>) -> Box<Node> {
+    Box::new(function_node(stmt))
+}
+
+/// A `BEGIN ATOMIC` body's `sql_body`: `list_make1` of the statement
+/// list, which is a `NULL` item when it is empty (gram.y 8736).
+#[inline(never)]
+fn atomic_body_node(stmts: Vec<Node>) -> Box<Node> {
+    let body = if stmts.is_empty() {
+        Node { node: None }
+    } else {
+        list_node(stmts)
+    };
+    Box::new(list_node(vec![body]))
 }
