@@ -106,21 +106,16 @@ fn routine_negatives_are_syntax_errors_in_both() {
 }
 
 /// Forms PostgreSQL accepts that this slice does not build: Unsupported,
-/// never Ok and never a syntax error.
+/// never Ok and never a syntax error. (Aggregates, rules and `BEGIN
+/// ATOMIC` bodies are built since Wave 3 W3-d: tests/ddl_agg_rule_atomic.rs.)
 #[test]
 fn unbuilt_routine_forms_are_unsupported() {
     for sql in [
-        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
-        "CREATE PROCEDURE p() BEGIN ATOMIC END",
-        "CREATE AGGREGATE a(int) (sfunc = f, stype = int)",
         "CREATE OPERATOR + (procedure = f)",
         "CREATE CAST (int AS text) WITH INOUT",
         "CREATE LANGUAGE l",
         "CREATE TRUSTED LANGUAGE l",
         "CREATE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION f(internal))",
-        "CREATE RULE r AS ON INSERT TO t DO NOTHING",
-        "ALTER AGGREGATE a(int) RENAME TO b",
-        "DROP AGGREGATE a(int)",
         "DROP CAST (int AS text)",
         "DROP TRANSFORM FOR int LANGUAGE l",
     ] {

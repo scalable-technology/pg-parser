@@ -1,10 +1,15 @@
-//! Routine statements (M4a-5): functions, procedures and routines, and
-//! triggers.
+//! Routine statements (M4a-5, Wave 3 W3-d): functions, procedures and
+//! routines, aggregates, triggers and rules.
 //!
 //! Built whole:
 //! - `CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` (`CreateFunctionStmt`,
 //!   gram.y 8258), with every `createfunc_opt_item` and a `RETURN a_expr`
-//!   body (parser/ddl/routine_function.rs);
+//!   or `BEGIN ATOMIC ... END` body (parser/ddl/routine_function.rs);
+//! - `CREATE [OR REPLACE] AGGREGATE` in both styles (`DefineStmt`, gram.y
+//!   6235), `ALTER AGGREGATE` `RENAME TO`, `OWNER TO` and `SET SCHEMA`,
+//!   and `DROP AGGREGATE` (parser/ddl/routine_aggregate.rs);
+//! - `CREATE [OR REPLACE] RULE` (`RuleStmt`, gram.y 10864;
+//!   parser/ddl/routine_rule.rs);
 //! - `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` (`CreateTrigStmt`, gram.y
 //!   5900; parser/ddl/routine_trigger.rs);
 //! - `DROP FUNCTION|PROCEDURE|ROUTINE [IF EXISTS] ...` (`RemoveFuncStmt`,
@@ -21,21 +26,23 @@
 //!   `ALTER` and `DROP` forms of `[PROCEDURAL] LANGUAGE`
 //!   (parser/ddl/routine_event.rs).
 //!
-//! Not built (Unsupported at the statement's first token): aggregates,
-//! operators (and their classes and families), casts, transforms,
-//! `CREATE LANGUAGE`, `CREATE RULE`, and the `ALTER` and `DROP` forms of
-//! those not listed above; a `BEGIN ATOMIC` body (Unsupported at `BEGIN`:
-//! it holds statements, Wave 2).
+//! Not built (Unsupported at the statement's first token): operators (and
+//! their classes and families), casts, transforms, `CREATE LANGUAGE`, and
+//! the `ALTER` and `DROP` forms of those not listed above.
 //!
 //! No routine object takes `OptTemp`: `CREATE TEMP FUNCTION`, `CREATE
 //! UNLOGGED PROCEDURE`, `CREATE TEMP TRIGGER`, `CREATE TEMP AGGREGATE`,
 //! ... are the oracle's syntax errors at the object keyword, and so are
 //! `CREATE OR REPLACE OPERATOR`, `CAST` and `EVENT TRIGGER`.
 
+#[path = "routine_aggregate.rs"]
+mod aggregate;
 #[path = "routine_event.rs"]
 mod event;
 #[path = "routine_function.rs"]
 mod function;
+#[path = "routine_rule.rs"]
+mod rule;
 #[path = "routine_trigger.rs"]
 mod trigger;
 
@@ -88,6 +95,8 @@ impl<'a> Parser<'a> {
                 Err(self.syntax(Some(object)))
             }
             Some(PgToken::Event) => self.parse_create_event_trigger(),
+            Some(PgToken::Aggregate) => self.parse_create_aggregate(head.or_replace),
+            Some(PgToken::Rule) => self.parse_create_rule(head.or_replace),
             _ => Err(self.unsupported(first, "routine statement")),
         }
     }
@@ -113,6 +122,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Routine) => ObjectType::ObjectRoutine,
             Some(PgToken::Trigger) => return self.parse_drop_on_name(ObjectType::ObjectTrigger),
             Some(PgToken::Rule) => return self.parse_drop_on_name(ObjectType::ObjectRule),
+            Some(PgToken::Aggregate) => return self.parse_drop_aggregate(),
             Some(PgToken::Event | PgToken::Language | PgToken::Procedural) => {
                 return self.parse_drop_name_list()
             }
@@ -184,8 +194,9 @@ impl<'a> Parser<'a> {
     ///   (gram.y 8813), at least one `common_func_opt_item`, then
     ///   `RESTRICT` (ignored) or nothing.
     ///
-    /// `ALTER TRIGGER` and `ALTER RULE` are [`Parser::parse_alter_on_name`];
-    /// the other routine objects are not built.
+    /// `ALTER TRIGGER` and `ALTER RULE` are [`Parser::parse_alter_on_name`],
+    /// `ALTER AGGREGATE` [`Parser::parse_alter_aggregate`]; the other
+    /// routine objects are not built.
     fn parse_routine_alter(&mut self, first: &'a Token) -> Result<Node> {
         let objtype = match keyword_id(self.peek_nth(1)) {
             Some(PgToken::Function) => ObjectType::ObjectFunction,
@@ -193,6 +204,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Routine) => ObjectType::ObjectRoutine,
             Some(PgToken::Trigger) => return self.parse_alter_on_name(ObjectType::ObjectTrigger),
             Some(PgToken::Rule) => return self.parse_alter_on_name(ObjectType::ObjectRule),
+            Some(PgToken::Aggregate) => return self.parse_alter_aggregate(),
             Some(PgToken::Event) => return self.parse_alter_event_trigger(),
             Some(PgToken::Language | PgToken::Procedural) => return self.parse_alter_language(),
             _ => return Err(self.unsupported(first, "routine statement")),
