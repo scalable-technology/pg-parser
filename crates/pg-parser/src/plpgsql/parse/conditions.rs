@@ -4,6 +4,13 @@ pub(super) fn known(name: &str) -> bool {
     CONDITIONS.binary_search(&name).is_ok()
 }
 
+/// plpgsql_parse_err_condition emits one node for each matching SQLSTATE.
+/// The JSON omits SQLSTATE, but retains the duplicate condition names.
+pub(super) fn count(name: &str) -> usize {
+    CONDITIONS.partition_point(|&condition| condition <= name)
+        - CONDITIONS.partition_point(|&condition| condition < name)
+}
+
 const CONDITIONS: &[&str] = &[
     "active_sql_transaction",
     "admin_shutdown",
@@ -168,6 +175,7 @@ const CONDITIONS: &[&str] = &[
     "lock_file_exists",
     "lock_not_available",
     "modifying_sql_data_not_permitted",
+    "modifying_sql_data_not_permitted",
     "more_than_one_sql_json_item",
     "most_specific_type_mismatch",
     "name_too_long",
@@ -182,6 +190,7 @@ const CONDITIONS: &[&str] = &[
     "not_null_violation",
     "null_value_no_indicator_parameter",
     "null_value_not_allowed",
+    "null_value_not_allowed",
     "numeric_value_out_of_range",
     "object_in_use",
     "object_not_in_prerequisite_state",
@@ -190,10 +199,12 @@ const CONDITIONS: &[&str] = &[
     "plpgsql_error",
     "program_limit_exceeded",
     "prohibited_sql_statement_attempted",
+    "prohibited_sql_statement_attempted",
     "protocol_violation",
     "query_canceled",
     "raise_exception",
     "read_only_sql_transaction",
+    "reading_sql_data_not_permitted",
     "reading_sql_data_not_permitted",
     "reserved_name",
     "restrict_violation",

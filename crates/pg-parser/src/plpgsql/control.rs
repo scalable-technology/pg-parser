@@ -590,7 +590,7 @@ impl<'a> Parser<'a> {
         let mut conditions = Vec::new();
         loop {
             let mut name = self.name()?;
-            if name == "sqlstate" {
+            let count = if name == "sqlstate" {
                 name = self.sconst()?;
                 if name.len() != 5
                     || !name
@@ -599,13 +599,22 @@ impl<'a> Parser<'a> {
                 {
                     return Err(self.error("invalid SQLSTATE code"));
                 }
-            } else if name != "others" && !super::conditions::known(&name) {
-                return Err(self.error(format!("unknown exception condition {name}")));
+                1
+            } else if name == "others" {
+                1
+            } else {
+                let count = super::conditions::count(&name);
+                if count == 0 {
+                    return Err(self.error(format!("unknown exception condition {name}")));
+                }
+                count
+            };
+            for _ in 0..count {
+                conditions.push(
+                    self.tree
+                        .node("PLpgSQL_condition", [("condname", name.as_str().into())]),
+                );
             }
-            conditions.push(
-                self.tree
-                    .node("PLpgSQL_condition", [("condname", name.into())]),
-            );
             if !self.eat("or") {
                 break;
             }

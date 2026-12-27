@@ -209,3 +209,116 @@ fn nul_is_rejected_at_every_position() {
         assert!(pg_parser::parse_plpgsql_json(&input).is_err());
     }
 }
+
+fn regression_parity(cases: &[(&str, bool)]) {
+    let mut failures = Vec::new();
+    for &(sql, accepted) in cases {
+        assert_eq!(
+            pg_query::parse_plpgsql(sql).is_ok(),
+            accepted,
+            "oracle fixture: {sql}"
+        );
+        if let Err(error) = exact_parity(sql) {
+            failures.push(format!("{sql}\n{error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn regression_czm8wu_declaration_commas_fail_closed() {
+    regression_parity(&[
+        ("DO $$ DECLARE x int, y int; BEGIN END $$", false),
+        ("DO $$ DECLARE x int,; BEGIN END $$", false),
+        ("DO $$ DECLARE x ,; BEGIN END $$", false),
+        (
+            "CREATE FUNCTION f() RETURNS int AS $$ DECLARE x ,:=6; BEGIN END $$",
+            false,
+        ),
+        ("DO $$ DECLARE x numeric(6,2); BEGIN END $$", true),
+        ("DO $$ DECLARE x \"a,b\"; BEGIN END $$", true),
+        (
+            "DO $$ DECLARE c CURSOR (x numeric(6,2), y int) FOR SELECT x, y; BEGIN END $$",
+            true,
+        ),
+        ("DO $$ DECLARE x int :=; BEGIN END $$", false),
+        ("DO $$ DECLARE x int[1,2]; BEGIN END $$", false),
+    ]);
+}
+
+#[test]
+fn regression_r8smv4_repeated_exception_names() {
+    regression_parity(&[
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN modifying_sql_data_not_permitted THEN NULL; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN prohibited_sql_statement_attempted THEN NULL; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN reading_sql_data_not_permitted THEN NULL; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN null_value_not_allowed THEN NULL; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN reading_sql_data_not_permitted OR division_by_zero OR modifying_sql_data_not_permitted OR prohibited_sql_statement_attempted THEN NULL; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN SQLSTATE '38004' THEN NULL; END $$;", true),
+        ("DO $$ BEGIN RAISE reading_sql_data_not_permitted; END $$;", true),
+        ("DO $$ BEGIN NULL; EXCEPTION WHEN unknown_condition THEN NULL; END $$;", false),
+    ]);
+}
+
+#[test]
+fn regression_o9pvlr_parameter_type_identifier_quoting() {
+    regression_parity(&[
+        ("CREATE FUNCTION f(a int$x$) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", true),
+        ("CREATE FUNCTION f(a$x$) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", true),
+        ("CREATE FUNCTION f(a s$x$.t$x$) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", true),
+        ("CREATE FUNCTION f(a \"ab\"\"cd\", b \"Upper\", c \"雪\", d \"select\", e _t09, f varchar) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", true),
+        ("CREATE FUNCTION f(a \"\") RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", false),
+    ]);
+}
+
+#[test]
+fn regression_lrhpny_sql_envelopes() {
+    regression_parity(&[
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a; NOTIFY b);", true),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql SET role = x;", true),
+        ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS $$ SELECT x $$ RETURN x;", true),
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a; NOTIFY b); DO $$ BEGIN NULL; END $$;", true),
+        ("CREATE OR REPLACE RULE r AS ON UPDATE TO s.t WHERE old.x > 0 DO ALSO (; SELECT 1; INSERT INTO t VALUES (1); UPDATE t SET x = 1; DELETE FROM t; NOTIFY a, 'semi;colon';);", true),
+        ("CREATE RULE r AS ON DELETE TO t DO NOTHING;", true),
+        ("CREATE RULE r AS ON SELECT TO t DO ();", true),
+        ("CREATE RULE r AS ON INSERT TO t WHERE old.do = 1 DO NOTHING;", true),
+        ("CREATE RULE r AS ON INSERT TO t DO (SELECT 1) ORDER BY 1;", true),
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a;);", true),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql SET role TO x;", true),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql SET time = x SET session FROM CURRENT;", true),
+        ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$ RETURN x + 1;", true),
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY a; SELECT 1 +);", false),
+        ("CREATE RULE r AS ON INSERT TO t DO INSTEAD (DO $$ BEGIN END $$);", false),
+        ("CREATE RULE r AS ON NOTIFY TO t DO NOTHING;", false),
+        ("CREATE RULE r AS ON INSERT TO t DO NOTHING garbage;", false),
+        ("CREATE RULE r AS ON INSERT TO t WHERE * DO NOTHING;", false),
+        ("CREATE RULE r AS ON INSERT TO t WHERE true AS alias DO NOTHING;", false),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql SET role =;", false),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql RETURN;", false),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql RETURN 1 +;", false),
+        ("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql RETURN 1 LANGUAGE sql;", false),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$ RETURN *;", false),
+    ]);
+}
+
+#[test]
+fn regression_phgksm_pinned_compiler_acceptance() {
+    regression_parity(&[
+        ("DO $$ DECLARE x int; BEGIN x :=; END $$", true),
+        ("DO $$ DECLARE x int; BEGIN x = /* trailing comment */; END $$", true),
+        ("DO $$ DECLARE x int(6; BEGIN END $$", true),
+        ("DO $$ DECLARE x int(; BEGIN END $$", true),
+        ("DO $$ DECLARE x int(6,; BEGIN END $$", true),
+        ("DO $$ DECLARE x int( := 6; BEGIN END $$", true),
+        ("DO $$ DECLARE x int[]; BEGIN x[1] :=; END $$", true),
+        ("CREATE FUNCTION f(a int, a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", true),
+        ("CREATE FUNCTION f(a int, a text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN a :=; RETURN a; END $$", true),
+        ("CREATE FUNCTION f(a int, a int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x ALIAS FOR a; y ALIAS FOR $1; BEGIN x :=; y :=; RETURN a; END $$", true),
+        ("DO $$ DECLARE x CONSTANT int := 1; BEGIN x :=; END $$", false),
+        ("DO $$ DECLARE x int; BEGIN missing :=; END $$", false),
+        ("DO $$ DECLARE x int; BEGIN x := 1 +; END $$", false),
+        ("DO $$ DECLARE x int :=; BEGIN END $$", false),
+        ("DO $$ DECLARE x int); BEGIN END $$", false),
+        ("DO $$ DECLARE x int; x int; BEGIN END $$", false),
+    ]);
+}
