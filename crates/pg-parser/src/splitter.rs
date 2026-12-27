@@ -12,7 +12,7 @@ use crate::lexer::{tokenize, TokenKind};
 /// PostgreSQL 17 scans (`0x3ffffffd` bytes), as a Syntax error.
 ///
 /// Never use this function to decide whether SQL is valid or what it does.
-/// `split_with_parser` (planned for a later milestone) is the checked splitter.
+/// Use [`split_with_parser`] for checked statement splitting.
 pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
     crate::input::reject_nul(sql)?;
     crate::input::reject_oversized(sql)?;
@@ -50,6 +50,41 @@ pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
     // The scanner's EOF location includes all trailing whitespace and comments.
     if keyword_before_terminator && open_parens == 0 {
         statements.push(statement_text(stmt_start, sql.len())?);
+    }
+    Ok(statements)
+}
+
+/// Split SQL using the full PostgreSQL 17 parser, matching
+/// `pg_query::split_with_parser`.
+///
+/// Unlike [`split_with_scanner`], this parses the entire input and rejects
+/// syntax, lexer, NUL, oversized, and recursion-depth errors before returning
+/// the exact byte slices for each parsed `RawStmt`.
+pub fn split_with_parser(sql: &str) -> Result<Vec<&str>> {
+    let parsed = crate::parse(sql)?;
+    let mut statements = Vec::with_capacity(parsed.protobuf.stmts.len());
+    for raw in &parsed.protobuf.stmts {
+        let start = usize::try_from(raw.stmt_location).map_err(|_| Error::Syntax {
+            message: "invalid statement start offset".into(),
+            offset: 0,
+        })?;
+        let end = if raw.stmt_len == 0 {
+            sql.len()
+        } else {
+            let len = usize::try_from(raw.stmt_len).map_err(|_| Error::Syntax {
+                message: "invalid statement length".into(),
+                offset: start,
+            })?;
+            start.checked_add(len).ok_or_else(|| Error::Syntax {
+                message: "invalid statement byte range".into(),
+                offset: start,
+            })?
+        };
+        let slice = sql.get(start..end).ok_or_else(|| Error::Syntax {
+            message: "invalid statement byte range".into(),
+            offset: start,
+        })?;
+        statements.push(slice);
     }
     Ok(statements)
 }
