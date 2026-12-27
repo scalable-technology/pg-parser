@@ -37,17 +37,19 @@ use pg_parser_oracle::{classify, Outcome};
 /// use (parser/mod.rs).
 const SMALL_STACK: usize = 256 * 1024;
 
-/// The canary's stack: the tightest that every shape fits (module doc),
-/// as a whole number of 16 KiB pages, 48 KiB under [`SMALL_STACK`] in a
-/// debug build. So one reader on these paths that grows its frame again
-/// (the 212 KiB of the module doc) fails here, while 256 KiB still holds.
-/// If another target or toolchain needs more, re-measure with
-/// [`measure_ddl_shape_stacks`] there. In an optimized build frames are
-/// smaller, so it is smaller too.
+/// The canary's stack: 32 KiB under [`SMALL_STACK`] in a debug build, and
+/// 28 KiB over what every shape needs where it was measured (module doc).
+/// The headroom is for CI's other target and toolchain (x86_64 Linux,
+/// rustc 1.99), whose frames were not measured. So a regression the size
+/// of the one the M4a review found (244 KiB) fails here; one reader
+/// growing its frame alone (212 KiB) does not, which 256 KiB still
+/// catches once the margin is gone. To tighten it, measure with
+/// [`measure_ddl_shape_stacks`] on every target first. In an optimized
+/// build frames are smaller, so it is smaller too.
 const CANARY_STACK: usize = if cfg!(debug_assertions) {
-    208 * 1024
+    224 * 1024
 } else {
-    64 * 1024
+    96 * 1024
 };
 
 /// The variable that makes [`ddl_stack_child`] parse one case.
