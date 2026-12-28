@@ -8,7 +8,8 @@
 //! | Family | Files | Built (M4a) |
 //! | --- | --- | --- |
 //! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs`, `utility_copy.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT`, `COPY` |
-//! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`; not `SECURITY LABEL` or user mappings |
+//! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`; routes user mappings to foreign |
+//! | foreign | `foreign.rs` | foreign data wrappers, servers, user mappings, `IMPORT FOREIGN SCHEMA` (their `DROP`: schema_obj) |
 //! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs`, `schema_obj_publication.rs`, `schema_obj_statistics.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, publications, extended statistics, the other catalog objects, every generic `DROP` |
 //! | table | `table.rs`, `table_column.rs`, `table_alter.rs`, `view.rs` | tables, views, materialized views, `CREATE TABLE AS`, columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
 //! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs` | functions, procedures, triggers, event triggers, `ALTER`/`DROP` of routines, languages, triggers and rules; not aggregates, operators, casts, transforms, `CREATE LANGUAGE`, `CREATE RULE` |
@@ -71,6 +72,7 @@
 //! there first.
 
 mod common;
+mod foreign;
 mod routine;
 mod schema_obj;
 mod security;
@@ -103,6 +105,8 @@ enum Family {
     Table,
     /// `routine.rs`: [`Parser::parse_routine_stmt`].
     Routine,
+    /// `foreign.rs`: [`Parser::parse_foreign_stmt`].
+    Foreign,
 }
 
 impl<'a> Parser<'a> {
@@ -118,6 +122,7 @@ impl<'a> Parser<'a> {
             Some(Family::SchemaObj) => self.parse_schema_obj_stmt(),
             Some(Family::Table) => self.parse_table_stmt(),
             Some(Family::Routine) => self.parse_routine_stmt(),
+            Some(Family::Foreign) => self.parse_foreign_stmt(),
             None if keyword_at(Some(token)).is_none() => Err(self.syntax(Some(token))),
             None => Err(self.unsupported(token, "statement")),
         };
@@ -152,7 +157,8 @@ impl<'a> Parser<'a> {
             PgToken::Grant | PgToken::Revoke | PgToken::Reassign | PgToken::Security => {
                 Some(Family::Security)
             }
-            PgToken::ImportP | PgToken::Refresh => Some(Family::SchemaObj),
+            PgToken::ImportP => Some(Family::Foreign),
+            PgToken::Refresh => Some(Family::SchemaObj),
             PgToken::Copy
             | PgToken::Set
             | PgToken::Reset
@@ -208,7 +214,7 @@ fn create_family(object: Option<PgToken>, next: Option<PgToken>) -> Option<Famil
     Some(match object? {
         T::Table | T::View | T::Recursive | T::Materialized | T::Local | T::Global => Family::Table,
         T::Foreign if next == Some(T::Table) => Family::Table,
-        T::Foreign => Family::SchemaObj,
+        T::Foreign | T::Server => Family::Foreign,
         T::Function
         | T::Procedure
         | T::Aggregate
@@ -236,7 +242,6 @@ fn create_family(object: Option<PgToken>, next: Option<PgToken>) -> Option<Famil
         | T::TextP
         | T::Statistics
         | T::Access
-        | T::Server
         | T::Publication
         | T::Subscription
         | T::Tablespace
@@ -255,7 +260,7 @@ fn alter_family(object: PgToken, next: Option<PgToken>) -> Option<Family> {
     Some(match object {
         T::Table | T::Index | T::View | T::Materialized => Family::Table,
         T::Foreign if next == Some(T::Table) => Family::Table,
-        T::Foreign => Family::SchemaObj,
+        T::Foreign | T::Server => Family::Foreign,
         T::Role | T::User | T::GroupP | T::Policy | T::Default | T::Database => Family::Security,
         T::Function
         | T::Procedure
@@ -277,7 +282,6 @@ fn alter_family(object: PgToken, next: Option<PgToken>) -> Option<Family> {
         | T::ConversionP
         | T::TextP
         | T::Statistics
-        | T::Server
         | T::Publication
         | T::Subscription
         | T::Tablespace

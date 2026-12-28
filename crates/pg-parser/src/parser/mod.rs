@@ -1117,7 +1117,7 @@ mod tests {
     #[test]
     fn outside_the_seed_grammar_is_unsupported() {
         for (sql, offset) in [
-            ("CREATE FOREIGN DATA WRAPPER w", 0),
+            ("CREATE TABLESPACE ts LOCATION '/tmp'", 0),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
         ] {

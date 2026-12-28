@@ -1096,8 +1096,8 @@ mod tests {
     /// A grammar gap is Unsupported, and diff_parse reports it as a mismatch.
     #[test]
     fn oracle_parse_and_deparse_of_ddl_are_unsupported() {
-        let sql = "SECURITY LABEL ON TABLE t IS 'x'";
-        let oracle = pg_query::parse(sql).expect("oracle accepts the label");
+        let sql = "CREATE TABLESPACE ts LOCATION '/tmp'";
+        let oracle = pg_query::parse(sql).expect("oracle accepts the tablespace");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
@@ -1521,7 +1521,7 @@ mod tests {
 
     #[test]
     fn diff_parse_requires_a_syntax_verdict_on_both_sides() {
-        let diff = diff_parse("SECURITY LABEL");
+        let diff = diff_parse("CREATE TABLESPACE");
         assert_eq!(
             (diff.oracle_ok, diff.pure_ok, diff.matched),
             (false, false, false)
@@ -1714,7 +1714,7 @@ mod tests {
         );
         // A rejected block with an unbuilt statement still counts once.
         assert_eq!(
-            check_parse_block("SELECT 1; SECURITY LABEL"),
+            check_parse_block("SELECT 1; CREATE TABLESPACE"),
             vec![Outcome::Unsupported]
         );
     }

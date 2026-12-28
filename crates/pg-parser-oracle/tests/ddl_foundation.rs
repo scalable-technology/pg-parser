@@ -146,12 +146,7 @@ fn set_reset_discard_negatives_are_syntax_errors() {
 /// at the first token.
 #[test]
 fn unbuilt_statements_are_unsupported_at_the_first_token() {
-    for sql in [
-        "SECURITY LABEL ON TABLE a IS 'x'",
-        "CREATE USER MAPPING FOR a SERVER s",
-        "CREATE FOREIGN DATA WRAPPER w",
-        "IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t",
-    ] {
+    for sql in ["CREATE TABLESPACE ts LOCATION '/tmp'", "CREATE DATABASE db"] {
         let oracle = pg_query::parse(sql);
         assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
         let pure = pg_parser::parse(sql);

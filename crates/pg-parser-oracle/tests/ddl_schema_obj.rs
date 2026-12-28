@@ -175,10 +175,7 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("ALTER DOMAIN d SET NOT NULL", 15),
         ("ALTER EXTENSION a ADD TABLE t", 18),
         ("ALTER COLLATION c REFRESH VERSION", 18),
-        ("ALTER SERVER s OPTIONS (a 'b')", 15),
-        ("CREATE FOREIGN DATA WRAPPER w", 0),
         ("CREATE TABLESPACE t LOCATION 'x'", 0),
-        ("IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t", 0),
         ("ALTER TYPE a ALTER ATTRIBUTE x TYPE int", 13),
     ] {
         assert!(
