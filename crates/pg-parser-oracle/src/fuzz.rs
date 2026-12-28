@@ -32,16 +32,20 @@ pub enum Check {
     Parse,
     Plpgsql,
     Deparse,
+    Normalize,
+    Fingerprint,
 }
 
 impl Check {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Scan,
         Self::SplitScanner,
         Self::SplitParser,
         Self::Parse,
         Self::Plpgsql,
         Self::Deparse,
+        Self::Normalize,
+        Self::Fingerprint,
     ];
 
     pub fn name(self) -> &'static str {
@@ -52,6 +56,8 @@ impl Check {
             Self::Parse => "parse",
             Self::Plpgsql => "plpgsql",
             Self::Deparse => "deparse",
+            Self::Normalize => "normalize",
+            Self::Fingerprint => "fingerprint",
         }
     }
 }
@@ -65,6 +71,8 @@ pub enum Mode {
     Parse,
     Plpgsql,
     Deparse,
+    Normalize,
+    Fingerprint,
 }
 
 impl Mode {
@@ -76,6 +84,8 @@ impl Mode {
             "parse" => Self::Parse,
             "plpgsql" => Self::Plpgsql,
             "deparse" => Self::Deparse,
+            "normalize" => Self::Normalize,
+            "fingerprint" => Self::Fingerprint,
             _ => return None,
         })
     }
@@ -88,6 +98,8 @@ impl Mode {
             Self::Parse => &[Check::Parse],
             Self::Plpgsql => &[Check::Plpgsql],
             Self::Deparse => &[Check::Deparse],
+            Self::Normalize => &[Check::Normalize],
+            Self::Fingerprint => &[Check::Fingerprint],
         }
     }
 }
@@ -101,13 +113,15 @@ pub enum Bucket {
     /// Both reject. Kept apart from `Equal`, so a run whose accepted
     /// comparisons turn into mutual rejections shows it.
     Rejected,
-    /// Parse, split-parser and PL/pgSQL: pg-parser returned `Unsupported`, a grammar
-    /// gap (rule 2 of [`crate::classify`]).
+    /// Parse, split-parser, PL/pgSQL, normalize and fingerprint: pg-parser
+    /// returned `Unsupported`, a grammar gap (rule 2 of [`crate::classify`]).
     Unsupported,
-    /// Parse, split-parser and PL/pgSQL: pg-parser hit `max_depth` on proven deep input, or (see
-    /// [`depth_evidence`]) both reject and pg-parser, unbounded, rejects too.
+    /// Parse and the checks built on it: pg-parser hit `max_depth` on proven
+    /// deep input, or (see [`depth_evidence`]) both reject and pg-parser,
+    /// unbounded, rejects too.
     Depth,
-    /// Parse, split-parser and PL/pgSQL: the one known parity gap, report jtlkpl. The oracle accepts
+    /// Parse and the checks built on it: the one known parity gap, report
+    /// jtlkpl. The oracle accepts
     /// a shallow tree, pg-parser hits `max_depth`, pg-parser unbounded
     /// returns exactly the oracle's tree, and the input has the known shape:
     /// a run of more than `max_depth` prefix signs on a numeric constant
@@ -115,7 +129,8 @@ pub enum Bucket {
     /// constant. Any other premature depth limit is a `Mismatch`.
     KnownGap,
     /// Deparse only: the oracle rejects the input or it holds a statement
-    /// other than SELECT, so there is no tree in the deparser's scope.
+    /// other than SELECT, INSERT, UPDATE, DELETE or MERGE, so there is no
+    /// tree in the deparser's scope.
     NotCandidate,
     /// PL/pgSQL only: the input would abort the C reference (see
     /// [`aborts_oracle_plpgsql`]), so pg-parser is only checked for panics.
@@ -191,12 +206,15 @@ fn failure(check: Check, sql: &str, bucket: Bucket, detail: String) -> Failure {
 /// Callers must enforce [`MAX_INPUT_BYTES`] before sending arbitrary bytes.
 pub fn check(which: Check, sql: &str) -> Result<Bucket, Failure> {
     let result = std::panic::catch_unwind(|| match which {
-        Check::Parse | Check::SplitParser | Check::Plpgsql | Check::Deparse => {
-            crate::on_parse_stack(
-                || check_inner(which, sql),
-                |error| Err(failure(which, sql, Bucket::OracleError, error)),
-            )
-        }
+        Check::Parse
+        | Check::SplitParser
+        | Check::Plpgsql
+        | Check::Deparse
+        | Check::Normalize
+        | Check::Fingerprint => crate::on_parse_stack(
+            || check_inner(which, sql),
+            |error| Err(failure(which, sql, Bucket::OracleError, error)),
+        ),
         Check::Scan | Check::SplitScanner => check_inner(which, sql),
     });
     result.unwrap_or_else(|payload| {
@@ -230,6 +248,14 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
             detail => detail,
         },
         Check::SplitParser => return check_split_parser(sql),
+        Check::Normalize => {
+            return check_compat(which, sql, pg_query::normalize, pg_parser::normalize);
+        }
+        Check::Fingerprint => {
+            let oracle = |sql: &str| pg_query::fingerprint(sql).map(|fp| (fp.value, fp.hex));
+            let pure = |sql: &str| pg_parser::fingerprint(sql).map(|fp| (fp.value, fp.hex));
+            return check_compat(which, sql, oracle, pure);
+        }
         Check::Parse => {
             let oracle = oracle_parse(sql).map(|tree| tree.protobuf);
             let pure = pg_parser::parse(sql).map(|tree| tree.protobuf);
@@ -295,13 +321,20 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
                     return Err(failure(which, sql, Bucket::OracleError, e.to_string()));
                 }
             };
-            let selects = tree.stmts.iter().all(|raw| {
+            use pg_query::protobuf::node::Node;
+            let in_scope = tree.stmts.iter().all(|raw| {
                 matches!(
                     raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
-                    Some(pg_query::protobuf::node::Node::SelectStmt(_))
+                    Some(
+                        Node::SelectStmt(_)
+                            | Node::InsertStmt(_)
+                            | Node::UpdateStmt(_)
+                            | Node::DeleteStmt(_)
+                            | Node::MergeStmt(_)
+                    )
                 )
             });
-            if tree.stmts.is_empty() || !selects {
+            if tree.stmts.is_empty() || !in_scope {
                 return Ok(Bucket::NotCandidate);
             }
             crate::diff_deparse_tree(&tree).err()
@@ -310,6 +343,72 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
     match detail {
         Some(detail) => Err(failure(which, sql, Bucket::Mismatch, detail)),
         None => Ok(Bucket::Equal),
+    }
+}
+
+/// `normalize` and `fingerprint`: exact `Ok` equality, and parse's rules for
+/// the rest. The reference's verdict is its parse error or its refusal of a
+/// NUL byte; any other oracle error has no verdict. `Unsupported` is a counted
+/// gap, never a pass. A depth limit is no verdict of its own: parse of the
+/// same input must prove it (`Depth`, the known gap) or find a counted gap.
+///
+/// A NUL byte never reaches the oracle: C cannot take it, and
+/// `pg_query::normalize` 6.1.1 panics on it (`CString::new(..).unwrap()`)
+/// instead of returning its conversion error.
+fn check_compat<T: PartialEq + fmt::Debug>(
+    which: Check,
+    sql: &str,
+    oracle: impl FnOnce(&str) -> Result<T, pg_query::Error>,
+    pure: impl FnOnce(&str) -> pg_parser::Result<T>,
+) -> Result<Bucket, Failure> {
+    use pg_parser::Error as E;
+    let fail = |bucket, detail| Err(failure(which, sql, bucket, detail));
+    let oracle = if sql.contains('\0') {
+        Err("NUL byte rejected".to_owned())
+    } else {
+        match oracle(sql) {
+            Ok(value) => Ok(value),
+            Err(pg_query::Error::Parse(e)) => Err(e),
+            Err(e) => {
+                return fail(
+                    Bucket::OracleError,
+                    format!("oracle failed without a verdict: {e}"),
+                );
+            }
+        }
+    };
+    match (oracle, pure(sql)) {
+        (_, Err(E::Unsupported { .. })) => Ok(Bucket::Unsupported),
+        (oracle, Err(pe @ E::RecursionLimit { .. })) => match check_inner(Check::Parse, sql) {
+            Ok(bucket @ (Bucket::Depth | Bucket::KnownGap | Bucket::Unsupported)) => Ok(bucket),
+            Ok(bucket) => fail(
+                Bucket::Mismatch,
+                format!(
+                    "oracle {}, pg_parser hit {pe}, parse says {}",
+                    if oracle.is_ok() {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    },
+                    bucket.name()
+                ),
+            ),
+            Err(found) => fail(found.bucket, format!("parse: {}", found.detail)),
+        },
+        (Ok(oracle), Ok(pure)) if oracle == pure => Ok(Bucket::Equal),
+        (Ok(oracle), Ok(pure)) => fail(
+            Bucket::Mismatch,
+            format!("{}: oracle={oracle:?}, pure={pure:?}", which.name()),
+        ),
+        (Ok(_), Err(pe)) => fail(
+            Bucket::Mismatch,
+            format!("oracle accepted, pg_parser rejected: {pe}"),
+        ),
+        (Err(oe), Ok(pure)) => fail(
+            Bucket::FailOpen,
+            format!("FAIL-OPEN: oracle rejected ({oe}), pg_parser returned {pure:?}"),
+        ),
+        (Err(_), Err(_)) => Ok(Bucket::Rejected),
     }
 }
 
@@ -529,25 +628,25 @@ fn sign_run(sql: &str) -> usize {
 }
 
 /// Whether `pg_query::parse_plpgsql(sql)` would abort the process. The
-/// reference compiles every `CREATE FUNCTION` and `CREATE PROCEDURE`, of any
-/// language, and asserts it has an `AS` string (`proc_source != NULL` in
-/// `pg_query_parse_plpgsql.c`). A SQL-standard body (`RETURN 1`,
-/// `BEGIN ATOMIC ... END`) or no body at all fails that assertion. Decided on
-/// the oracle's own parse tree, so it matches exactly the statements that
-/// reach the assertion.
+/// reference compiles every `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO`, of
+/// any language, and asserts it has an `AS` string (`proc_source != NULL` in
+/// `pg_query_parse_plpgsql.c`, in both `compile_create_function_stmt` and
+/// `compile_do_stmt`). A SQL-standard body (`RETURN 1`, `BEGIN ATOMIC ...
+/// END`), a `DO` with only `LANGUAGE`, or no body at all fails that assertion.
+/// Decided on the oracle's own parse tree, so it matches exactly the
+/// statements that reach the assertion.
 pub fn aborts_oracle_plpgsql(sql: &str) -> bool {
     use pg_query::protobuf::node::Node;
     let Ok(tree) = pg_query::parse(sql) else {
         return false;
     };
     tree.protobuf.stmts.iter().any(|raw| {
-        let Some(Node::CreateFunctionStmt(create)) =
-            raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
-        else {
-            return false;
+        let options = match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
+            Some(Node::CreateFunctionStmt(create)) => &create.options,
+            Some(Node::DoStmt(block)) => &block.args,
+            _ => return false,
         };
-        !create
-            .options
+        !options
             .iter()
             .any(|option| matches!(&option.node, Some(Node::DefElem(def)) if def.defname == "as"))
     })
@@ -702,9 +801,12 @@ impl Generator {
         let which = checks[self.iteration % checks.len()];
         self.iteration += 1;
         let mut sql = match which {
-            // The deparser's scope is raw SELECT: half the cases are SELECT
-            // shapes, half mutated seeds the oracle may or may not accept.
-            Check::Deparse if self.rng.index(2) == 0 => self.select(),
+            // The deparser's scope is raw SELECT and DML: half the cases are
+            // those shapes, half mutated seeds the oracle may or may not accept.
+            Check::Deparse if self.rng.index(2) == 0 => self.statement(),
+            // Constants in every statement shape, for the parameters and
+            // literals that normalize and fingerprint treat specially.
+            Check::Normalize | Check::Fingerprint if self.rng.index(3) == 0 => self.statement(),
             Check::Plpgsql if self.rng.index(3) != 0 => self.procedure(),
             Check::Plpgsql => self.plpgsql[self.rng.index(self.plpgsql.len())].clone(),
             _ if self.rng.index(3) == 0 => self.structured(which),
@@ -714,6 +816,48 @@ impl Generator {
         Case {
             check: which,
             sql: capped(sql),
+        }
+    }
+
+    /// A SELECT or a DML shape, in equal shares.
+    fn statement(&mut self) -> String {
+        if self.rng.index(2) == 0 {
+            self.select()
+        } else {
+            self.dml()
+        }
+    }
+
+    fn dml(&mut self) -> String {
+        let a = self.rng.index(1000);
+        let b = self.rng.index(1000) + 1;
+        match self.rng.index(12) {
+            0 => format!("INSERT INTO t (a, b) VALUES ({a}, 'x'), ({b}, NULL) RETURNING a"),
+            1 => format!(
+                "INSERT INTO t SELECT {a} ON CONFLICT (a) DO UPDATE SET b = excluded.b + {b} WHERE t.a > 0"
+            ),
+            2 => format!("INSERT INTO t OVERRIDING SYSTEM VALUE VALUES ($1, {a}) ON CONFLICT DO NOTHING"),
+            3 => format!(
+                "UPDATE t SET a = a + {a}, b = DEFAULT FROM u WHERE t.id = u.id AND u.x < {b} RETURNING *"
+            ),
+            4 => format!("UPDATE ONLY t AS x SET (a, b) = (SELECT {a}, {b}) WHERE x.c = 'é'"),
+            5 => format!("UPDATE t SET a = $2 WHERE b = {a} AND c = 'x'::text AND d = -{b}.5"),
+            6 => format!(
+                "DELETE FROM ONLY t AS x USING u WHERE x.id = u.id AND u.v IN ({a}, {b}) RETURNING x.id"
+            ),
+            7 => format!("DELETE FROM t WHERE a = ANY(ARRAY[{a}, {b}]) AND d > DATE '2020-01-01'"),
+            8 => format!(
+                "WITH d AS (DELETE FROM t WHERE a = {a} RETURNING *) INSERT INTO log SELECT *, {b} FROM d"
+            ),
+            9 => format!(
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v > {a} THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, {b})"
+            ),
+            10 => format!(
+                "MERGE INTO t USING (SELECT {a} AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DO NOTHING RETURNING merge_action(), t.*"
+            ),
+            _ => format!(
+                "WITH s AS (SELECT {a} AS id) MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY TARGET THEN INSERT DEFAULT VALUES WHEN MATCHED THEN UPDATE SET v = {b}"
+            ),
         }
     }
 
@@ -736,10 +880,12 @@ impl Generator {
         }
     }
 
-    /// Deep and adversarial shapes. Parse nests past `max_depth`; the other
-    /// checks stay shallow, as they recurse in neither crate.
+    /// Deep and adversarial shapes. Parse, and the checks that parse first,
+    /// nest past `max_depth`; the other checks stay shallow, as they recurse
+    /// in neither crate.
     fn structured(&mut self, which: Check) -> String {
-        let n = 1 + self.rng.index(if which == Check::Parse { 384 } else { 12 });
+        let deep = matches!(which, Check::Parse | Check::Normalize | Check::Fingerprint);
+        let n = 1 + self.rng.index(if deep { 384 } else { 12 });
         match self.rng.index(12) {
             0 => format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
             1 => format!("SELECT {}1{}", "CAST(".repeat(n), " AS int)".repeat(n)),
@@ -943,8 +1089,7 @@ pub struct Options {
     pub mode: Mode,
 }
 
-pub const USAGE: &str =
-    "fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse]";
+pub const USAGE: &str = "fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse|normalize|fingerprint]";
 
 /// Parse the arguments after `fuzz`. Each option at most once.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {

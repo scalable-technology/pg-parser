@@ -5,7 +5,7 @@
 //!   pg-parser-oracle dump-ast <sql>
 //!   pg-parser-oracle dump-plpgsql <sql>
 //!   pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]
-//!   pg-parser-oracle fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse]
+//!   pg-parser-oracle fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse|normalize|fingerprint]
 //!   pg-parser-oracle bench [--iterations N] [--warmup W] [--mode <all|scan|split|parse|plpgsql|deparse>] [<file-or-dir> ...]
 //!
 //! `--mode parse` sorts every unit into a bucket (see
