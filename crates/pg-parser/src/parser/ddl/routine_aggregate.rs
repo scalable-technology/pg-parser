@@ -58,11 +58,13 @@ impl AggrArgs {
         vec![params, integer_node(self.ndirect)]
     }
 
-    /// `aggregate_with_argtypes` (gram.y 8588) of `objname`.
-    fn into_object(self, objname: Vec<Node>) -> ObjectWithArgs {
+    /// `aggregate_with_argtypes` (gram.y 8588) of `objname`, its
+    /// `objargs` taken from `copy`, a second read of the same arguments
+    /// (parser/ddl/signature.rs: a deep type is never cloned).
+    fn into_object(self, objname: Vec<Node>, copy: AggrArgs) -> ObjectWithArgs {
         ObjectWithArgs {
             objname,
-            objargs: extract_arg_types(&self.params),
+            objargs: extract_arg_types(copy.params),
             objfuncargs: self.params,
             args_unspecified: false,
         }
@@ -303,7 +305,8 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<ObjectWithArgs> {
         let objname = self.parse_func_name()?;
-        Ok(self.parse_aggr_args()?.into_object(objname))
+        let (args, copy) = self.read_twice(Self::parse_aggr_args)?;
+        Ok(args.into_object(objname, copy))
     }
 
     /// `DROP AGGREGATE [IF EXISTS] aggregate_with_argtypes_list

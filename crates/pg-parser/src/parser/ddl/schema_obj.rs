@@ -14,12 +14,17 @@
 //! - `CREATE [TEMP|UNLOGGED] SEQUENCE`, `ALTER SEQUENCE ... SeqOptList |
 //!   RENAME TO | SET SCHEMA` (parser/ddl/seqopt.rs) and `ALTER SEQUENCE
 //!   ... alter_table_cmds` (the table slice's command reader);
-//! - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE [TO v] | SET SCHEMA`;
+//! - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE [TO v] | SET SCHEMA |
+//!   ADD <object> | DROP <object>`;
 //! - `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION`, `DROP SUBSCRIPTION`;
 //! - publications, table/schema lists and row filters: schema_obj_publication.rs;
 //! - extended statistics and their expressions: schema_obj_statistics.rs;
-//! - `CREATE COLLATION`, `CREATE [DEFAULT] CONVERSION`, `CREATE TEXT
-//!   SEARCH ...`, `CREATE ACCESS METHOD`;
+//! - `CREATE COLLATION`, `ALTER COLLATION ... REFRESH VERSION`, `CREATE
+//!   [DEFAULT] CONVERSION`, `CREATE TEXT SEARCH ...`, `ALTER TEXT SEARCH
+//!   DICTIONARY ... (definition)`, `ALTER TEXT SEARCH CONFIGURATION ...
+//!   ADD | ALTER | DROP MAPPING`, `CREATE ACCESS METHOD`;
+//! - `CREATE DATABASE`, `ALTER LARGE OBJECT ... OWNER TO`;
+//! - tablespaces: parser/ddl/tablespace.rs;
 //! - `REFRESH MATERIALIZED VIEW`;
 //! - `RENAME TO`, `OWNER TO` and `SET SCHEMA` of the objects named by an
 //!   `any_name` or a `name` ([`AlterTarget`]);
@@ -49,11 +54,12 @@ use super::common::{
 };
 use super::seqopt::starts_seq_opt_elem;
 use crate::error::{Error, Result};
-use crate::lexer::Token;
+use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
-    node, AlterExtensionStmt, AlterObjectSchemaStmt, AlterSeqStmt, CreateExtensionStmt,
-    CreateSeqStmt, CreateSubscriptionStmt, Node, ObjectType, RangeVar, RefreshMatViewStmt,
-    RenameStmt, Token as PgToken,
+    node, AlterCollationStmt, AlterExtensionContentsStmt, AlterExtensionStmt,
+    AlterObjectSchemaStmt, AlterOwnerStmt, AlterSeqStmt, AlterTsConfigurationStmt,
+    AlterTsDictionaryStmt, CreateExtensionStmt, CreateSeqStmt, CreateSubscriptionStmt,
+    CreatedbStmt, Node, ObjectType, RangeVar, RefreshMatViewStmt, RenameStmt, Token as PgToken,
 };
 
 impl Parser<'_> {
@@ -99,6 +105,8 @@ impl Parser<'_> {
                     | PgToken::Default
                     | PgToken::TextP
                     | PgToken::Access
+                    | PgToken::Tablespace
+                    | PgToken::Database
             )
         );
         if !built {
@@ -121,6 +129,8 @@ impl Parser<'_> {
             Some(PgToken::Access) => self.parse_create_am(),
             Some(PgToken::Publication) => self.parse_create_publication(),
             Some(PgToken::Statistics) => self.parse_create_statistics(),
+            Some(PgToken::Tablespace) => self.parse_create_tablespace(),
+            Some(PgToken::Database) => self.parse_createdb(),
             _ => self.parse_create_subscription(),
         }
     }
@@ -176,6 +186,9 @@ impl Parser<'_> {
                     _ => ObjectType::ObjectConversion,
                 };
                 let names = self.parse_any_name_nodes()?;
+                if kind == ObjectType::ObjectCollation {
+                    return self.parse_alter_collation(names);
+                }
                 self.parse_alter_forms(kind, AlterTarget::AnyName(names), ALL_FORMS)
             }
             Some(T::TextP) => {
@@ -190,6 +203,20 @@ impl Parser<'_> {
                 };
                 self.bump();
                 let names = self.parse_any_name_nodes()?;
+                let next = self.peek();
+                match kind {
+                    ObjectType::ObjectTsdictionary
+                        if next.is_some_and(|t| t.kind == TokenKind::LParen) =>
+                    {
+                        return self.parse_alter_ts_dictionary(names);
+                    }
+                    ObjectType::ObjectTsconfiguration
+                        if matches!(keyword_id(next), Some(T::AddP | T::Alter | T::Drop)) =>
+                    {
+                        return self.parse_alter_ts_configuration(names);
+                    }
+                    _ => {}
+                }
                 self.parse_alter_forms(
                     kind,
                     AlterTarget::AnyName(names),
@@ -197,21 +224,27 @@ impl Parser<'_> {
                         rename: true,
                         owner,
                         set_schema: true,
-                        only: false,
+                        only: true,
                     },
                 )
             }
-            Some(T::Server | T::Subscription | T::Tablespace) => {
+            Some(T::Tablespace) => {
+                self.bump();
+                self.parse_alter_tablespace()
+            }
+            Some(T::LargeP) => {
+                self.bump();
+                self.parse_alter_large_object()
+            }
+            Some(T::Server | T::Subscription) => {
                 one(self);
                 let name = self.parse_col_id()?;
-                let (kind, target) = match object {
-                    Some(T::Server) => (ObjectType::ObjectForeignServer, AlterTarget::Name(name)),
-                    Some(T::Subscription) => return self.parse_alter_subscription(first, name),
-                    _ => (ObjectType::ObjectTablespace, AlterTarget::SubName(name)),
-                };
+                if object == Some(T::Subscription) {
+                    return self.parse_alter_subscription(first, name);
+                }
                 self.parse_alter_forms(
-                    kind,
-                    target,
+                    ObjectType::ObjectForeignServer,
+                    AlterTarget::Name(name),
                     AlterForms {
                         rename: true,
                         owner: true,
@@ -414,22 +447,30 @@ impl Parser<'_> {
 
     /// `ALTER EXTENSION name` (the cursor past `EXTENSION`) and `UPDATE
     /// alter_extension_opt_list` (gram.y 5166: `TO
-    /// NonReservedWord_or_Sconst`, each a `new_version` `DefElem` at `TO`)
-    /// or `SET SCHEMA name`. `ADD` and `DROP` of a member object
-    /// (`AlterExtensionContentsStmt`) are Unsupported.
+    /// NonReservedWord_or_Sconst`, each a `new_version` `DefElem` at `TO`),
+    /// `SET SCHEMA name`, or `ADD` / `DROP` of a member object
+    /// ([`Parser::parse_alter_extension_contents`]). These are all of
+    /// `ALTER EXTENSION`, so any other token is a syntax error.
     fn parse_alter_extension(&mut self) -> Result<Node> {
         let extname = self.parse_col_id()?;
-        if !self.at_keyword(PgToken::Update) {
-            return self.parse_alter_forms(
-                ObjectType::ObjectExtension,
-                AlterTarget::Name(extname),
-                AlterForms {
-                    rename: false,
-                    owner: false,
-                    set_schema: true,
-                    only: false,
-                },
-            );
+        match keyword_id(self.peek()) {
+            Some(PgToken::Update) => {}
+            Some(PgToken::AddP | PgToken::Drop) => {
+                return self.parse_alter_extension_contents(extname)
+            }
+            Some(PgToken::Set) => {
+                return self.parse_alter_forms(
+                    ObjectType::ObjectExtension,
+                    AlterTarget::Name(extname),
+                    AlterForms {
+                        rename: false,
+                        owner: false,
+                        set_schema: true,
+                        only: true,
+                    },
+                )
+            }
+            _ => return Err(self.syntax(self.peek())),
         }
         self.bump();
         let mut options = Vec::new();
@@ -449,6 +490,90 @@ impl Parser<'_> {
         Ok(node_of(node::Node::AlterExtensionStmt(
             AlterExtensionStmt { extname, options },
         )))
+    }
+
+    /// `AlterExtensionContentsStmt: ALTER EXTENSION name add_drop <object>`
+    /// (gram.y 5196), the cursor at `ADD` (`action` +1) or `DROP` (-1).
+    /// The objects are `COMMENT ON`'s, with the same `objtype` and
+    /// `object` nodes ([`Parser::parse_comment_object`]), but for the
+    /// kinds `COMMENT ON` takes and `ALTER EXTENSION` does not: `COLUMN`,
+    /// `CONSTRAINT`, `POLICY`, `RULE`, `TRIGGER` and `LARGE OBJECT`, a
+    /// syntax error at that keyword.
+    ///
+    /// An object can hold an expression (a type modifier of a
+    /// `Typename`), so this frame is its own (parser/ddl/mod.rs,
+    /// "Stack").
+    #[inline(never)]
+    fn parse_alter_extension_contents(&mut self, extname: String) -> Result<Node> {
+        let action = if self.eat_keyword(PgToken::AddP) {
+            1
+        } else {
+            self.expect_kw(PgToken::Drop)?;
+            -1
+        };
+        let kind = self.peek();
+        if matches!(
+            keyword_id(kind),
+            Some(
+                PgToken::Column
+                    | PgToken::Constraint
+                    | PgToken::Policy
+                    | PgToken::Rule
+                    | PgToken::Trigger
+                    | PgToken::LargeP
+            )
+        ) {
+            return Err(self.syntax(kind));
+        }
+        let (objtype, object) = self.parse_comment_object()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterExtensionContentsStmt(Box::new(
+            AlterExtensionContentsStmt {
+                extname,
+                action,
+                objtype: objtype.into(),
+                object: Some(Box::new(object)),
+            },
+        ))))
+    }
+
+    // ---- databases and large objects -------------------------------------
+
+    /// `CreatedbStmt: CREATE DATABASE name opt_with createdb_opt_list`
+    /// (gram.y 11276), the cursor at `DATABASE`: the list is `ALTER
+    /// DATABASE`'s ([`Parser::parse_createdb_opt_list`], parser/ddl/security.rs).
+    fn parse_createdb(&mut self) -> Result<Node> {
+        self.bump();
+        let dbname = self.parse_col_id()?;
+        self.parse_opt_with();
+        let options = self.parse_createdb_opt_list()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::CreatedbStmt(CreatedbStmt {
+            dbname,
+            options,
+        })))
+    }
+
+    /// `ALTER LARGE_P OBJECT_P NumericOnly OWNER TO RoleSpec` (gram.y
+    /// 10353), the cursor at `LARGE`: an `AlterOwnerStmt` of
+    /// `OBJECT_LARGEOBJECT` whose object is the `Integer` or `Float`. It is
+    /// the only `ALTER LARGE OBJECT`, so any other token is a syntax error.
+    fn parse_alter_large_object(&mut self) -> Result<Node> {
+        self.bump();
+        self.expect_kw(PgToken::ObjectP)?;
+        let (oid, _) = self.parse_numeric_only()?;
+        self.expect_kw(PgToken::Owner)?;
+        self.expect_kw(PgToken::To)?;
+        let newowner = self.parse_role_spec()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterOwnerStmt(Box::new(
+            AlterOwnerStmt {
+                object_type: ObjectType::ObjectLargeobject.into(),
+                relation: None,
+                object: Some(Box::new(oid.into_node())),
+                newowner: Some(newowner),
+            },
+        ))))
     }
 
     // ---- subscriptions -------------------------------------------------
@@ -610,6 +735,123 @@ impl Parser<'_> {
             definition,
             if_not_exists,
         ))
+    }
+
+    /// `ALTER COLLATION any_name` (the cursor past the name) and `REFRESH
+    /// VERSION_P` (`AlterCollationStmt`, gram.y 11468), `RENAME TO`,
+    /// `OWNER TO` or `SET SCHEMA`. These are all of `ALTER COLLATION`, so
+    /// any other token is a syntax error.
+    fn parse_alter_collation(&mut self, collname: Vec<Node>) -> Result<Node> {
+        if !self.eat_keyword(PgToken::Refresh) {
+            return self.parse_alter_forms(
+                ObjectType::ObjectCollation,
+                AlterTarget::AnyName(collname),
+                AlterForms {
+                    only: true,
+                    ..ALL_FORMS
+                },
+            );
+        }
+        self.expect_kw(PgToken::VersionP)?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterCollationStmt(
+            AlterCollationStmt { collname },
+        )))
+    }
+
+    /// `AlterTSDictionaryStmt: ALTER TEXT_P SEARCH DICTIONARY any_name
+    /// definition` (gram.y 11608), the cursor at the `(`. A `def_arg` can
+    /// hold an expression (a `func_type`'s type modifiers), so this frame
+    /// is its own (parser/ddl/mod.rs, "Stack").
+    #[inline(never)]
+    fn parse_alter_ts_dictionary(&mut self, dictname: Vec<Node>) -> Result<Node> {
+        let options = self.parse_definition()?;
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterTsdictionaryStmt(
+            AlterTsDictionaryStmt { dictname, options },
+        )))
+    }
+
+    /// `AlterTSConfigurationStmt` (gram.y 11619), the cursor at `ADD`,
+    /// `ALTER` or `DROP` after `ALTER TEXT SEARCH CONFIGURATION any_name`,
+    /// and then `MAPPING`:
+    /// - `ADD MAPPING FOR name_list any_with any_name_list`
+    ///   (`ALTER_TSCONFIG_ADD_MAPPING`);
+    /// - `ALTER MAPPING FOR name_list any_with any_name_list`
+    ///   (`ALTER_TSCONFIG_ALTER_MAPPING_FOR_TOKEN`, `override`);
+    /// - `ALTER MAPPING [FOR name_list] REPLACE any_name any_with any_name`
+    ///   (`ALTER_TSCONFIG_REPLACE_DICT[_FOR_TOKEN]`, `replace`): `dicts` is
+    ///   the two names, a `List` each;
+    /// - `DROP MAPPING [IF EXISTS] FOR name_list`
+    ///   (`ALTER_TSCONFIG_DROP_MAPPING`, `missing_ok` for `IF EXISTS`).
+    ///
+    /// `tokentype` is the `name_list`'s `String`s, `dicts` of an
+    /// `any_name_list` one `List` per name. `any_with` is `WITH` or
+    /// `WITH_LA` (`WITH time`).
+    fn parse_alter_ts_configuration(&mut self, cfgname: Vec<Node>) -> Result<Node> {
+        use crate::protobuf::AlterTsConfigType as K;
+        let action = keyword_id(self.peek());
+        self.bump();
+        self.expect_kw(PgToken::Mapping)?;
+        let mut stmt = AlterTsConfigurationStmt {
+            cfgname,
+            ..AlterTsConfigurationStmt::default()
+        };
+        let kind = match action {
+            Some(PgToken::AddP) => {
+                self.expect_kw(PgToken::For)?;
+                stmt.tokentype = self.parse_name_list()?;
+                self.expect_any_with()?;
+                stmt.dicts = self.parse_any_name_list()?;
+                K::AlterTsconfigAddMapping
+            }
+            Some(PgToken::Alter) => {
+                let for_token = !self.at_keyword(PgToken::Replace);
+                if for_token {
+                    self.expect_kw(PgToken::For)?;
+                    stmt.tokentype = self.parse_name_list()?;
+                }
+                if self.eat_keyword(PgToken::Replace) {
+                    let old = list_node(self.parse_any_name_nodes()?);
+                    self.expect_any_with()?;
+                    let new = list_node(self.parse_any_name_nodes()?);
+                    stmt.dicts = vec![old, new];
+                    stmt.replace = true;
+                    if for_token {
+                        K::AlterTsconfigReplaceDictForToken
+                    } else {
+                        K::AlterTsconfigReplaceDict
+                    }
+                } else {
+                    self.expect_any_with()?;
+                    stmt.dicts = self.parse_any_name_list()?;
+                    stmt.r#override = true;
+                    K::AlterTsconfigAlterMappingForToken
+                }
+            }
+            _ => {
+                if self.eat_keyword(PgToken::IfP) {
+                    self.expect_kw(PgToken::Exists)?;
+                    stmt.missing_ok = true;
+                }
+                self.expect_kw(PgToken::For)?;
+                stmt.tokentype = self.parse_name_list()?;
+                K::AlterTsconfigDropMapping
+            }
+        };
+        stmt.kind = kind.into();
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterTsconfigurationStmt(stmt)))
+    }
+
+    /// `any_with: WITH | WITH_LA` (gram.y 11691) at the cursor, and move
+    /// past it; else a syntax error there.
+    fn expect_any_with(&mut self) -> Result<()> {
+        if self.parse_opt_with() {
+            Ok(())
+        } else {
+            Err(self.syntax(self.peek()))
+        }
     }
 
     /// `CreateConversionStmt: CREATE opt_default CONVERSION any_name FOR

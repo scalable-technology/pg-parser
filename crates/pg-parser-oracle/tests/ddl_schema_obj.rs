@@ -168,9 +168,6 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("CREATE DOMAIN d int UNIQUE", 20),
         ("CREATE DOMAIN d AS int CONSTRAINT c PRIMARY KEY", 36),
         ("CREATE DOMAIN d int NOT NULL REFERENCES t", 29),
-        ("ALTER EXTENSION a ADD TABLE t", 18),
-        ("ALTER COLLATION c REFRESH VERSION", 18),
-        ("CREATE TABLESPACE t LOCATION 'x'", 0),
     ] {
         assert!(
             pg_query::parse(sql).is_ok(),

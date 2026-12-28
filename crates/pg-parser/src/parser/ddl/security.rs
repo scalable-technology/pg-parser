@@ -719,7 +719,7 @@ impl<'a> Parser<'a> {
     /// select`, `x $1`, `x - y` at `y`).
     ///
     /// `CREATE DATABASE` (parser/ddl/schema_obj.rs) uses the same list.
-    fn parse_createdb_opt_list(&mut self) -> Result<Vec<Node>> {
+    pub(in crate::parser::ddl) fn parse_createdb_opt_list(&mut self) -> Result<Vec<Node>> {
         let mut options = Vec::new();
         while let Some(token) = self.peek() {
             let location = offset_i32(token.span.start)?;

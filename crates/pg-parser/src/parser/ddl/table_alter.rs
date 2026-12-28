@@ -59,8 +59,9 @@ impl Parser<'_> {
     /// `ALTER {TABLE | FOREIGN TABLE | INDEX | VIEW | MATERIALIZED VIEW}
     /// [IF EXISTS] name ...` at the cursor (`ALTER`). `TABLE` and
     /// `FOREIGN TABLE` take a `relation_expr` (`ONLY`, `*`), the others a
-    /// `qualified_name`. `ALTER ... ALL IN TABLESPACE`
-    /// (`AlterTableMoveAllStmt`) is Unsupported. Then, by the next token:
+    /// `qualified_name`. `ALL` there is `ALTER ... ALL IN TABLESPACE`
+    /// (`AlterTableMoveAllStmt`, parser/ddl/tablespace.rs) for `TABLE`,
+    /// `INDEX` and `MATERIALIZED VIEW`. Then, by the next token:
     /// `RENAME` ([`Parser::parse_rename_tail`]), `SET SCHEMA`
     /// (`AlterObjectSchemaStmt`), `[NO] DEPENDS` (`AlterObjectDependsStmt`,
     /// `INDEX` and `MATERIALIZED VIEW` with no `IF EXISTS`), `ATTACH` or
@@ -97,7 +98,7 @@ impl Parser<'_> {
             if objtype == ObjectType::ObjectView || objtype == ObjectType::ObjectForeignTable {
                 return Err(self.syntax(Some(all)));
             }
-            return Err(self.unsupported(all, "ALTER ... ALL IN TABLESPACE"));
+            return self.parse_alter_table_move_all(objtype);
         }
         let missing_ok = self.parse_opt_if_exists();
         let relation = match objtype {

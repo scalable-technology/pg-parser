@@ -26,7 +26,8 @@
 //!   (parser/ddl/seqopt.rs). `ALTER SEQUENCE ... alter_table_cmds`
 //!   (parser/ddl/schema_obj.rs) reads its commands here too.
 //!
-//! **Unsupported** (fail closed): `ALTER ... ALL IN TABLESPACE`.
+//! `ALTER ... ALL IN TABLESPACE` (`AlterTableMoveAllStmt`) starts in
+//! table_alter.rs and is read by parser/ddl/tablespace.rs.
 
 #[path = "table_alter.rs"]
 mod table_alter;

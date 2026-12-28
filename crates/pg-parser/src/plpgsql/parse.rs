@@ -363,14 +363,69 @@ impl<'a> Parser<'a> {
             .find_map(|scope| scope.names.get(name).copied())
     }
 
-    fn qualified(&self, label: &str, name: &str) -> Option<usize> {
-        self.scope.iter().rev().find_map(|scope| {
-            if scope.label.as_deref() == Some(label) {
-                scope.names.get(name).copied()
-            } else {
-                None
+    /// `plpgsql_ns_lookup` (pl_funcs.c) of `name1`, `name1.name2` or
+    /// `name1.name2.name3`: the datum and how many names it used (1, or 2
+    /// for a block label and a name in that block). Blocks are searched
+    /// innermost first, and in each block an unqualified `name1` comes
+    /// before `name1` as the block's label. A scalar takes no field, so a
+    /// scalar `name1` is passed over when `name2` follows, and a scalar
+    /// `name2` when `name3` follows: in `FOR r IN 1..3`, whose `r` is a new
+    /// integer, `r.x` is still the field of an outer record `r` (report
+    /// f524g7).
+    pub(super) fn ns_lookup(
+        &self,
+        name1: &str,
+        name2: Option<&str>,
+        name3: Option<&str>,
+    ) -> Option<(usize, usize)> {
+        let takes = |id: usize, more: bool| {
+            !more
+                || self
+                    .datums
+                    .get(id)
+                    .is_some_and(|datum| datum.kind == Kind::Record)
+        };
+        for scope in self.scope.iter().rev() {
+            if let Some(&id) = scope.names.get(name1) {
+                if takes(id, name2.is_some()) {
+                    return Some((id, 1));
+                }
             }
-        })
+            if let Some(name2) = name2 {
+                if scope.label.as_deref() == Some(name1) {
+                    if let Some(&id) = scope.names.get(name2) {
+                        if takes(id, name3.is_some()) {
+                            return Some((id, 2));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The datum of `first.second` or `first.second.third`, as
+    /// `plpgsql_parse_dblword` and `plpgsql_parse_tripword` (pl_comp.c)
+    /// make it: a record's field (built here when it is new), or a
+    /// block-qualified variable; and how many names PostgreSQL keeps for it
+    /// (the field `r.x` of `r.x.y` keeps two). `None` if the names are no
+    /// datum (a `T_CWORD`).
+    fn dotted_datum(
+        &mut self,
+        first: &str,
+        second: String,
+        third: Option<String>,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some((id, used)) = self.ns_lookup(first, Some(&second), third.as_deref()) else {
+            return Ok(None);
+        };
+        // `ns_lookup` passes over scalars, so a field's parent is a record.
+        Ok(Some(match (used, third) {
+            (1, _) => (self.record_field(id, second)?, 2),
+            (_, Some(third)) => (self.record_field(id, third)?, 3),
+            // `label.name`: the variable itself, of any kind.
+            (_, None) => (id, 2),
+        }))
     }
 
     fn add(&mut self, datum: Datum) -> usize {
@@ -515,62 +570,53 @@ impl<'a> Parser<'a> {
             None
         };
         let consumed = if third.is_some() { 5 } else { 3 };
-        if let Some(id) = self.lookup(&first) {
-            if self.datum(id)?.kind == Kind::Record {
-                return Ok((Some(self.record_field(id, second)?), consumed));
-            }
-        }
-        if let Some(id) = self.qualified(&first, &second) {
-            if let Some(third) = third {
-                if matches!(&self.datum(id)?.kind, Kind::Record) {
-                    return Ok((Some(self.record_field(id, third)?), consumed));
-                }
-            } else {
-                return Ok((Some(id), consumed));
-            }
-        }
-        Ok((None, consumed))
+        let datum = self.dotted_datum(&first, second, third)?;
+        Ok((datum.map(|(id, _)| id), consumed))
     }
 
     fn var_target(&mut self) -> Result<usize> {
+        self.var_target_names().map(|(id, _)| id)
+    }
+
+    /// An assignable datum at the cursor, and how many names PostgreSQL
+    /// keeps for it (its assignment's `RAW_PARSE_PLPGSQL_ASSIGN` mode). As
+    /// PL/pgSQL's scanner, it takes `a`, `a.b` or `a.b.c` as one word
+    /// ([`Parser::dotted_datum`]); what follows, as `.d` or `[1]`, is the
+    /// caller's.
+    pub(super) fn var_target_names(&mut self) -> Result<(usize, usize)> {
         let first = self.name()?;
-        let (id, name) = if self.at(".") && self.scan.name(self.pos + 1).is_ok() {
+        let (id, names, name) = if self.at(".") && self.scan.name(self.pos + 1).is_ok() {
             self.bump()?;
             let second = self.name()?;
-            if let Some(id) = self.lookup(&first).filter(|id| {
-                self.datums
-                    .get(*id)
-                    .is_some_and(|datum| datum.kind == Kind::Record)
-            }) {
-                (
-                    self.record_field(id, second.clone())?,
-                    format!("{first}.{second}"),
-                )
-            } else if let Some(id) = self.qualified(&first, &second) {
-                if self.at(".") && self.scan.name(self.pos + 1).is_ok() {
-                    self.bump()?;
-                    let third = self.name()?;
-                    (
-                        self.record_field(id, third.clone())?,
-                        format!("{first}.{second}.{third}"),
-                    )
-                } else {
-                    (id, format!("{first}.{second}"))
-                }
+            let two = format!("{first}.{second}");
+            let third = if self.at(".") && self.scan.name(self.pos + 1).is_ok() {
+                self.bump()?;
+                Some(self.name()?)
             } else {
-                return Err(self.error(format!("unknown variable {first}.{second}")));
-            }
+                None
+            };
+            let three = third.as_ref().map(|third| format!("{two}.{third}"));
+            let Some((id, names)) = self.dotted_datum(&first, second, third)? else {
+                return Err(self.error(format!("unknown variable {}", three.unwrap_or(two))));
+            };
+            // The field `r.x` of `r.x.y` keeps its two names.
+            let name = if names == 3 {
+                three.unwrap_or(two)
+            } else {
+                two
+            };
+            (id, names, name)
         } else {
             let id = self
                 .lookup(&first)
                 .ok_or_else(|| self.error(format!("unknown variable {first}")))?;
-            (id, first)
+            (id, 1, first)
         };
         if self.datum(id)?.constant {
             return Err(self.error("cannot assign to a constant"));
         }
         self.last_target_name = Some(name);
-        Ok(id)
+        Ok((id, names))
     }
 
     fn record_field(&mut self, parent: usize, name: String) -> Result<usize> {
