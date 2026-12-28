@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 
-use crate::lexer::{tokenize_with_comments, Token, TokenKind};
+use crate::lexer::{tokenize, tokenize_with_comments, Token, TokenKind};
 use crate::nodes::{Context, NodeEnum, NodeRef};
 use crate::protobuf::{self, Node, ObjectType};
 use crate::{parse, Result};
@@ -807,8 +807,6 @@ pub struct Fingerprint {
 /// The format uses seeded XXH3 and omits source positions, scalar expression
 /// literals and parameter numbers. The generic node walk stops at depth 100.
 /// Some utility fields retain literal values.
-/// The raw tree stores absent and empty scalar strings alike. Presence can
-/// affect the result for optional empty strings in nested utility statements.
 ///
 /// # Errors
 ///
@@ -821,17 +819,24 @@ pub struct Fingerprint {
 /// ```
 pub fn fingerprint(sql: &str) -> Result<Fingerprint> {
     let parsed = parse(sql)?;
-    let jobs = parsed.protobuf.stmts.iter().rev().map(|raw| {
-        FingerprintJob::Visit(
-            FingerprintInput::Node(NodeRef::RawStmt(raw)),
-            FingerprintScope {
-                depth: 1, // The C parser has an implicit List at depth zero.
-                empty_fields: empty_string_fields(sql, raw),
-                ..FingerprintScope::default()
-            },
-        )
-    });
-    let value = fingerprint_jobs(jobs.collect());
+    let mut empty_strings = EmptyStrings::new();
+    let jobs = parsed
+        .protobuf
+        .stmts
+        .iter()
+        .rev()
+        .map(|raw| {
+            record_statement_empty_strings(sql, raw, &mut empty_strings);
+            FingerprintJob::Visit(
+                FingerprintInput::Node(NodeRef::RawStmt(raw)),
+                FingerprintScope {
+                    depth: 1, // The C parser has an implicit List at depth zero.
+                    ..FingerprintScope::default()
+                },
+            )
+        })
+        .collect();
+    let value = fingerprint_jobs(jobs, &empty_strings);
     Ok(Fingerprint {
         value,
         hex: format!("{value:016x}"),
@@ -839,13 +844,19 @@ pub fn fingerprint(sql: &str) -> Result<Fingerprint> {
 }
 
 fn fingerprint_node(node: NodeRef<'_>) -> u64 {
-    fingerprint_jobs(vec![FingerprintJob::Visit(
-        FingerprintInput::Node(node),
-        FingerprintScope::default(),
-    )])
+    fingerprint_jobs(
+        vec![FingerprintJob::Visit(
+            FingerprintInput::Node(node),
+            FingerprintScope::default(),
+        )],
+        &EmptyStrings::new(),
+    )
 }
 
 const FINGERPRINT_DEPTH: usize = 100;
+
+// Keyed by each statement's AST node so siblings keep independent presence.
+type EmptyStrings = HashMap<*const Node, [&'static str; 2]>;
 
 #[derive(Clone, Copy, Default)]
 struct FingerprintScope {
@@ -853,6 +864,18 @@ struct FingerprintScope {
     field: &'static str,
     parent_select: bool,
     empty_fields: [&'static str; 2],
+}
+
+impl FingerprintScope {
+    fn for_node(self, node: &Node, empty_strings: &EmptyStrings) -> Self {
+        Self {
+            empty_fields: empty_strings
+                .get(&std::ptr::from_ref(node))
+                .copied()
+                .unwrap_or_default(),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -880,21 +903,22 @@ enum FingerprintJob<'a> {
 fn ordered_items<'a>(
     items: impl DoubleEndedIterator<Item = &'a Node>,
     scope: FingerprintScope,
+    empty_strings: &EmptyStrings,
     work: &mut Vec<FingerprintJob<'a>>,
 ) {
     let item_scope = FingerprintScope {
         depth: scope.depth + 1,
         ..scope
     };
-    work.extend(
-        items
-            .rev()
-            .filter_map(node_ref)
-            .map(|node| FingerprintJob::Visit(FingerprintInput::Node(node), item_scope)),
-    );
+    work.extend(items.rev().filter_map(|item| {
+        Some(FingerprintJob::Visit(
+            FingerprintInput::Node(node_ref(item)?),
+            item_scope.for_node(item, empty_strings),
+        ))
+    }));
 }
 
-fn fingerprint_jobs(mut work: Vec<FingerprintJob<'_>>) -> u64 {
+fn fingerprint_jobs(mut work: Vec<FingerprintJob<'_>>, empty_strings: &EmptyStrings) -> u64 {
     use FingerprintInput::*;
     use FingerprintJob::*;
 
@@ -912,22 +936,29 @@ fn fingerprint_jobs(mut work: Vec<FingerprintJob<'_>>) -> u64 {
                         cast.arg.as_deref().and_then(node_ref),
                         Some(NodeRef::AConst(_) | NodeRef::ParamRef(_))
                     ) => {}
-                _ => fingerprint_fields(node, scope, true, &mut work),
+                _ => fingerprint_fields(node, scope, true, empty_strings, &mut work),
             },
-            Visit(Fields(node), scope) => fingerprint_fields(node, scope, false, &mut work),
+            Visit(Fields(node), scope) => {
+                fingerprint_fields(node, scope, false, empty_strings, &mut work);
+            }
             Visit(List(nodes), scope) if scope.depth < FINGERPRINT_DEPTH && !nodes.is_empty() => {
                 if matches!(
                     scope.field,
                     "fromClause" | "targetList" | "cols" | "rexpr" | "valuesLists" | "args"
                 ) {
                     if let Some(order) = sorted.get(&nodes.as_ptr()) {
-                        ordered_items(order.iter().map(|&i| &nodes[i]), scope, &mut work);
+                        ordered_items(
+                            order.iter().map(|&i| &nodes[i]),
+                            scope,
+                            empty_strings,
+                            &mut work,
+                        );
                     } else {
                         sorting.push(Vec::with_capacity(nodes.len()));
                         work.push(SortItem(nodes, scope, 0));
                     }
                 } else {
-                    ordered_items(nodes.iter(), scope, &mut work);
+                    ordered_items(nodes.iter(), scope, empty_strings, &mut work);
                 }
             }
             Visit(..) => {}
@@ -985,18 +1016,17 @@ fn fingerprint_jobs(mut work: Vec<FingerprintJob<'_>>) -> u64 {
                 if let Some(item) = nodes.get(i) {
                     checkpoints.push((std::mem::replace(&mut hash, Xxh3::new()), 0));
                     work.push(EndItem(nodes, scope, i));
-                    if let Some(node) = node_ref(item) {
-                        let scope = FingerprintScope {
-                            depth: scope.depth + 1,
-                            ..scope
-                        };
-                        work.push(Visit(Node(node), scope));
-                    }
+                    ordered_items(std::iter::once(item), scope, empty_strings, &mut work);
                 } else if let Some(mut items) = sorting.pop() {
                     reference_sort(&mut items, |&(digest, _)| digest);
                     items.dedup_by_key(|entry| entry.0);
                     let order: Vec<_> = items.into_iter().map(|(_, index)| index).collect();
-                    ordered_items(order.iter().map(|&i| &nodes[i]), scope, &mut work);
+                    ordered_items(
+                        order.iter().map(|&i| &nodes[i]),
+                        scope,
+                        empty_strings,
+                        &mut work,
+                    );
                     sorted.insert(nodes.as_ptr(), order);
                 }
             }
@@ -1278,6 +1308,7 @@ fn fingerprint_fields<'a>(
     node: NodeRef<'a>,
     scope: FingerprintScope,
     with_tag: bool,
+    empty_strings: &EmptyStrings,
     work: &mut Vec<FingerprintJob<'a>>,
 ) {
     use FingerprintInput::{Fields, List, Node};
@@ -1289,11 +1320,7 @@ fn fingerprint_fields<'a>(
         field,
         depth: scope.depth + 1,
         parent_select,
-        empty_fields: if matches!(node, NodeRef::RawStmt(_)) {
-            scope.empty_fields
-        } else {
-            ["", ""]
-        },
+        empty_fields: ["", ""],
     };
     macro_rules! text {
         ($name:expr, $value:expr) => {
@@ -1354,8 +1381,14 @@ fn fingerprint_fields<'a>(
             }
         };
         (node $n:ident.$f:ident, $name:expr) => {
-            if let Some(child) = $n.$f.as_ref().and_then(|node| node_ref(node)) {
-                work.push(BeginField(Node(child), child_scope($name), false));
+            if let Some(value) = $n.$f.as_deref() {
+                if let Some(child) = node_ref(value) {
+                    work.push(BeginField(
+                        Node(child),
+                        child_scope($name).for_node(value, empty_strings),
+                        false,
+                    ));
+                }
             }
         };
         (fields $n:ident.$f:ident, $name:expr) => {
@@ -3253,123 +3286,221 @@ fn reference_sort<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     }
 }
 
-// Protobuf uses the empty string for an absent scalar. For optional utility
-// strings that can be empty, recover presence from the original statement.
-fn empty_string_fields(sql: &str, raw: &protobuf::RawStmt) -> [&'static str; 2] {
-    use protobuf::Token as Pg;
-    use NodeEnum::*;
-    let Some(root) = raw.stmt.as_deref().and_then(|stmt| stmt.node.as_ref()) else {
-        return ["", ""];
+// Protobuf uses the empty string for an absent scalar. Recover presence
+// from the statement's tokens when a fingerprint can distinguish the two.
+fn record_statement_empty_strings(
+    sql: &str,
+    raw: &protobuf::RawStmt,
+    empty_strings: &mut EmptyStrings,
+) {
+    use NodeRef::*;
+    let Some(stmt) = raw.stmt.as_deref() else {
+        return;
     };
-    let (trailing, after) = match root {
-        CommentStmt(stmt) if stmt.comment.is_empty() => ("comment", [None, None]),
-        SecLabelStmt(stmt) if stmt.label.is_empty() => ("label", [None, None]),
-        NotifyStmt(stmt) if stmt.payload.is_empty() => ("payload", [None, None]),
-        CopyStmt(stmt) if stmt.filename.is_empty() => (
-            "",
-            [
-                Some((if stmt.is_from { Pg::From } else { Pg::To }, "filename")),
-                None,
-            ],
-        ),
-        CreateForeignServerStmt(stmt) => (
-            "",
-            [
-                stmt.servertype
-                    .is_empty()
-                    .then_some((Pg::TypeP, "servertype")),
-                stmt.version.is_empty().then_some((Pg::VersionP, "version")),
-            ],
-        ),
-        AlterForeignServerStmt(stmt) if stmt.version.is_empty() => {
-            ("", [Some((Pg::VersionP, "version")), None])
-        }
-        AlterEnumStmt(stmt) => (
-            "",
-            [
-                stmt.old_val.is_empty().then_some((Pg::Rename, "oldVal")),
-                stmt.new_val_neighbor
-                    .is_empty()
-                    .then_some((Pg::Before, "newValNeighbor")),
-            ],
-        ),
-        _ => return ["", ""],
+    let Some(root) = node_ref(stmt) else {
+        return;
     };
-    if trailing.is_empty() && after == [None, None] {
-        return ["", ""];
+    let needs_source = match root {
+        CommentStmt(stmt) => stmt.comment.is_empty(),
+        SecLabelStmt(stmt) => stmt.provider.is_empty() || stmt.label.is_empty(),
+        NotifyStmt(stmt) => stmt.payload.is_empty(),
+        CopyStmt(stmt) => stmt.filename.is_empty(),
+        CreateForeignServerStmt(stmt) => stmt.servertype.is_empty() || stmt.version.is_empty(),
+        AlterForeignServerStmt(stmt) => stmt.version.is_empty(),
+        AlterEnumStmt(stmt) => stmt.old_val.is_empty() || stmt.new_val_neighbor.is_empty(),
+        // NOTIFY is the only utility statement allowed in a rule action.
+        // EXPLAIN's utility children carry their literal options as nodes.
+        RuleStmt(stmt) => stmt.actions.iter().any(|action| {
+            matches!(node_ref(action), Some(NotifyStmt(notify)) if notify.payload.is_empty())
+        }),
+        _ => false,
+    };
+    if !needs_source {
+        return;
     }
     let start = raw.stmt_location as usize;
     let end = if raw.stmt_len > 0 {
-        start + raw.stmt_len as usize
+        start.saturating_add(raw.stmt_len as usize)
     } else {
         sql.len()
     };
     let Some(source) = sql.get(start..end) else {
-        return ["", ""];
+        return;
     };
-    let Ok(tokens) = tokenize_with_comments(source) else {
-        return ["", ""];
+    let Ok(tokens) = tokenize(source) else {
+        return;
     };
-    let mut nesting = 0usize;
-    let tokens = tokens
-        .into_iter()
-        .filter(|token| {
-            match token.kind {
-                TokenKind::LParen => nesting += 1,
-                TokenKind::RParen => nesting = nesting.saturating_sub(1),
-                TokenKind::SqlComment | TokenKind::CComment | TokenKind::Semicolon => return false,
-                _ => return nesting == 0,
-            }
-            false
-        })
-        .collect::<Vec<_>>();
-    let is_string = |token: &Token| {
-        matches!(
-            token.kind,
-            TokenKind::StringLiteral
-                | TokenKind::EscapeStringLiteral
-                | TokenKind::UnicodeStringLiteral
-                | TokenKind::DollarQuotedString
-        )
-    };
-    if !trailing.is_empty() {
-        return [
-            if tokens.last().is_some_and(is_string) {
-                trailing
-            } else {
-                ""
-            },
-            "",
-        ];
+    if let RuleStmt(rule) = root {
+        record_rule_action_empty_strings(&rule.actions, &tokens, empty_strings);
+    } else {
+        record_empty_strings(stmt, &tokens, empty_strings);
     }
-    after.map(|marker| {
-        let Some((marker, field)) = marker else {
-            return "";
-        };
-        let mut tokens = tokens.iter();
-        while let Some(token) = tokens.next() {
-            if let TokenKind::Keyword { token, .. } = token.kind {
-                if token == marker || (marker == Pg::Before && token == Pg::After) {
-                    let mut next = tokens.clone().next();
-                    if marker == Pg::Rename
-                        || next.is_some_and(|next| {
-                            matches!(
-                                next.kind,
-                                TokenKind::Keyword {
-                                    token: Pg::Program,
-                                    ..
-                                }
-                            )
-                        })
-                    {
-                        next = tokens.clone().nth(1);
-                    }
-                    if next.is_some_and(is_string) {
-                        return field;
-                    }
-                }
-            }
+}
+
+fn record_rule_action_empty_strings(
+    actions: &[Node],
+    tokens: &[Token],
+    empty_strings: &mut EmptyStrings,
+) {
+    use protobuf::Token as Pg;
+    let Some(i) = first_top_level_keyword(tokens, Pg::Do) else {
+        return;
+    };
+    let mut body = &tokens[i + 1..];
+    if matches!(body.first().and_then(keyword), Some(Pg::Also | Pg::Instead)) {
+        body = &body[1..];
+    }
+    let Some((first, rest)) = body.split_first() else {
+        return;
+    };
+    if first.kind != TokenKind::LParen {
+        if let Some(action) = actions.first() {
+            record_empty_strings(action, body, empty_strings);
         }
-        ""
+        return;
+    }
+
+    let mut actions = actions.iter();
+    let mut start = 0;
+    for (end, token) in top_level_tokens(rest) {
+        if matches!(token.kind, TokenKind::Semicolon | TokenKind::RParen) {
+            if end > start {
+                let Some(action) = actions.next() else {
+                    break;
+                };
+                record_empty_strings(action, &rest[start..end], empty_strings);
+            }
+            if token.kind == TokenKind::RParen {
+                break;
+            }
+            start = end + 1;
+        }
+    }
+}
+
+fn record_empty_strings(stmt: &Node, tokens: &[Token], empty_strings: &mut EmptyStrings) {
+    use protobuf::Token as Pg;
+    use NodeRef::*;
+    let trailing_string = || tokens.last().is_some_and(is_string);
+    let field = |present, name| if present { name } else { "" };
+    let fields = match node_ref(stmt) {
+        Some(CommentStmt(stmt)) => [
+            field(stmt.comment.is_empty() && trailing_string(), "comment"),
+            "",
+        ],
+        Some(SecLabelStmt(stmt)) => [
+            field(stmt.label.is_empty() && trailing_string(), "label"),
+            field(
+                stmt.provider.is_empty() && tokens.get(2).and_then(keyword) == Some(Pg::For),
+                "provider",
+            ),
+        ],
+        Some(NotifyStmt(stmt)) => [
+            field(stmt.payload.is_empty() && trailing_string(), "payload"),
+            "",
+        ],
+        Some(CopyStmt(stmt)) => [
+            field(
+                stmt.filename.is_empty() && copy_has_filename(stmt, tokens),
+                "filename",
+            ),
+            "",
+        ],
+        Some(CreateForeignServerStmt(stmt)) => [
+            field(
+                stmt.servertype.is_empty() && string_after(tokens, Pg::TypeP, 1),
+                "servertype",
+            ),
+            field(
+                stmt.version.is_empty() && string_after(tokens, Pg::VersionP, 1),
+                "version",
+            ),
+        ],
+        Some(AlterForeignServerStmt(stmt)) => [
+            field(
+                stmt.version.is_empty() && string_after(tokens, Pg::VersionP, 1),
+                "version",
+            ),
+            "",
+        ],
+        Some(AlterEnumStmt(stmt)) => [
+            field(
+                stmt.old_val.is_empty() && string_after(tokens, Pg::Rename, 2),
+                "oldVal",
+            ),
+            field(
+                stmt.new_val_neighbor.is_empty()
+                    && (string_after(tokens, Pg::Before, 1) || string_after(tokens, Pg::After, 1)),
+                "newValNeighbor",
+            ),
+        ],
+        _ => return,
+    };
+    if fields != ["", ""] {
+        empty_strings.insert(std::ptr::from_ref(stmt), fields);
+    }
+}
+
+fn copy_has_filename(stmt: &protobuf::CopyStmt, tokens: &[Token]) -> bool {
+    use protobuf::Token as Pg;
+    // The accepted COPY grammar puts its direction first at this level,
+    // after the relation and optional columns or the parenthesized query.
+    let direction = if stmt.is_from { Pg::From } else { Pg::To };
+    let Some(index) = first_top_level_keyword(tokens, direction) else {
+        return false;
+    };
+    let filename = index + if stmt.is_program { 2 } else { 1 };
+    tokens.get(filename).is_some_and(is_string)
+}
+
+fn first_top_level_keyword(tokens: &[Token], marker: protobuf::Token) -> Option<usize> {
+    top_level_tokens(tokens).find_map(|(index, token)| {
+        // A reserved word can also be part of a qualified name, such as s.from.
+        let previous = index.checked_sub(1).and_then(|index| tokens.get(index));
+        (keyword(token) == Some(marker)
+            && previous.is_none_or(|token| token.kind != TokenKind::Dot))
+        .then_some(index)
     })
+}
+
+fn string_after(tokens: &[Token], marker: protobuf::Token, skip: usize) -> bool {
+    top_level_tokens(tokens).any(|(index, token)| {
+        keyword(token) == Some(marker) && tokens.get(index + skip).is_some_and(is_string)
+    })
+}
+
+// An unmatched closing parenthesis ends a rule action list.
+fn top_level_tokens(tokens: &[Token]) -> impl Iterator<Item = (usize, &Token)> {
+    let mut depth = 0;
+    tokens
+        .iter()
+        .enumerate()
+        .filter(move |(_, token)| match token.kind {
+            TokenKind::LParen => {
+                depth += 1;
+                false
+            }
+            TokenKind::RParen if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            _ => depth == 0,
+        })
+}
+
+fn keyword(token: &Token) -> Option<protobuf::Token> {
+    match token.kind {
+        TokenKind::Keyword { token, .. } => Some(token),
+        _ => None,
+    }
+}
+
+fn is_string(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::StringLiteral
+            | TokenKind::EscapeStringLiteral
+            | TokenKind::UnicodeStringLiteral
+            | TokenKind::DollarQuotedString
+    )
 }

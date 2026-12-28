@@ -157,6 +157,100 @@ fn fingerprints_like_the_reference() {
 }
 
 #[test]
+fn fingerprint_copy_filename_presence() {
+    for sql in [
+        "COPY t FROM STDIN WHERE a IS DISTINCT FROM ''",
+        "COPY t FROM STDIN WHERE a IS NOT DISTINCT FROM 'x'",
+        "COPY t FROM STDIN WITH (FORMAT csv) WHERE a IS DISTINCT FROM ''",
+        "COPY (SELECT * FROM t WHERE a IS DISTINCT FROM '') TO STDOUT",
+        "COPY t FROM ''",
+        "COPY t FROM PROGRAM ''",
+        "COPY BINARY s.t (a) FROM /* filename */ E'' WHERE a IS DISTINCT FROM ''",
+        "COPY s.from (a) FROM ''",
+        "COPY U&\"t!0061\" UESCAPE '!' FROM ''",
+        "COPY (SELECT * FROM t) TO PROGRAM $$$$",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_security_label_presence() {
+    for sql in [
+        "SECURITY LABEL FOR '' ON TABLE t IS 'x'",
+        "SECURITY LABEL FOR '' ON TABLE t IS ''",
+        "SECURITY LABEL FOR '' ON TABLE t IS NULL",
+        "SECURITY LABEL ON TABLE t IS ''",
+        "SECURITY LABEL ON TABLE t IS NULL",
+        "SECURITY LABEL FOR provider ON TABLE t IS ''",
+        "SECURITY LABEL /* provider */ FOR U&'' UESCAPE '!' ON TABLE t IS E''",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_rule_action_payload_presence() {
+    for sql in [
+        "CREATE RULE r AS ON INSERT TO t DO NOTIFY ch, ''",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (NOTIFY ch, ''; NOTIFY ch)",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (NOTIFY ch; NOTIFY ch, '')",
+        "CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY ch)",
+        "CREATE RULE r AS ON INSERT TO t DO INSTEAD (NOTIFY ch, $$$$)",
+        "CREATE OR REPLACE RULE r AS ON UPDATE TO s.do WHERE new.do IS DISTINCT FROM 'DO' \
+         DO ALSO (; /* empty ; ) */; SELECT f(';)'); NOTIFY ch, ''; NOTIFY ch;); \
+         NOTIFY ch, ''; CREATE RULE r AS ON INSERT TO t DO NOTIFY ch",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (NOTIFY ch, ''; SELECT ');' UNION SELECT ';')",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO SELECT ''",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_other_empty_utility_fields() {
+    for sql in [
+        "EXPLAIN (FORMAT '') CREATE TABLE t WITH (fillfactor = '') AS SELECT ''",
+        "EXPLAIN (FORMAT '') DECLARE c CURSOR FOR SELECT ''",
+        "COMMENT ON TABLE t IS ''",
+        "COMMENT ON TABLE t IS NULL",
+        "CREATE ROLE r PASSWORD ''",
+        "CREATE ROLE r PASSWORD NULL",
+        "ALTER ROLE r PASSWORD ''",
+        "ALTER ROLE r PASSWORD NULL",
+        "ALTER SYSTEM SET search_path TO ''",
+        "CREATE SERVER s TYPE '' VERSION '' FOREIGN DATA WRAPPER wrapper",
+        "CREATE SERVER s FOREIGN DATA WRAPPER wrapper",
+        "CREATE SERVER version VERSION NULL FOREIGN DATA WRAPPER type OPTIONS (option_name '')",
+        "ALTER SERVER s VERSION ''",
+        "ALTER SERVER s VERSION NULL",
+        "CREATE EXTENSION ext VERSION ''",
+        "CREATE EXTENSION ext",
+        "ALTER EXTENSION ext UPDATE TO ''",
+        "ALTER EXTENSION ext UPDATE",
+        "ALTER TYPE e ADD VALUE '' BEFORE ''",
+        "ALTER TYPE e ADD VALUE '' AFTER ''",
+        "ALTER TYPE e ADD VALUE ''",
+        "ALTER TYPE e RENAME VALUE '' TO ''",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_rejects_invalid_utility_wrappers_like_the_reference() {
+    for sql in [
+        "CREATE RULE r AS ON INSERT TO t DO COPY t FROM ''",
+        "CREATE RULE r AS ON INSERT TO t DO COMMENT ON TABLE t IS ''",
+        "CREATE RULE r AS ON INSERT TO t DO SECURITY LABEL FOR '' ON TABLE t IS ''",
+        "EXPLAIN COPY t FROM ''",
+    ] {
+        assert!(pg_query::fingerprint(sql).is_err(), "{sql}");
+        assert!(fingerprint(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn fingerprint_hashes_short_and_long_inputs() {
     for length in 1..=63 {
         assert_fingerprint(&format!("SELECT \"{}\"", "x".repeat(length)));
