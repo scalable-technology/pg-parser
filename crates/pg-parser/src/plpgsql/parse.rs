@@ -114,6 +114,7 @@ struct Parser<'a> {
     last_target_name: Option<String>,
     out_param: i64,
     set_returning: bool,
+    inline: bool,
 }
 
 pub(super) fn function(routine: Routine) -> Result<PlPgSqlFunction> {
@@ -138,6 +139,7 @@ pub(super) fn function(routine: Routine) -> Result<PlPgSqlFunction> {
         last_target_name: None,
         out_param: -1,
         set_returning: routine.set_returning,
+        inline: routine.inline,
     };
     for (index, param) in routine.params.into_iter().enumerate() {
         let positional = format!("${}", index + 1);

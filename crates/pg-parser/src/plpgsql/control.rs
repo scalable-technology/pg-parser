@@ -435,13 +435,18 @@ impl<'a> Parser<'a> {
             } => {
                 self.end_label(label.as_deref())?;
                 self.scope.pop();
-                if let Some(statements) = statements {
+                // add_dummy_return puts the RETURN in a new outer block when
+                // the root block has an EXCEPTION section. A DO body compiles
+                // with pl_comp.c's add_dummy_return, where a root label does
+                // too, so that `EXIT label` cannot skip it (report 3at9he).
+                let wrap = root && (statements.is_some() || (self.inline && label.is_some()));
+                let block = if let Some(statements) = statements {
                     handlers.push(self.exception(current, body));
                     let handlers = self.tree.array(handlers);
                     let exceptions = self
                         .tree
                         .node("PLpgSQL_exception_block", [("exc_list", handlers)]);
-                    let block = self.tree.node(
+                    self.tree.node(
                         "PLpgSQL_stmt_block",
                         [
                             lineno,
@@ -449,16 +454,10 @@ impl<'a> Parser<'a> {
                             ("body", statements),
                             ("exceptions", exceptions),
                         ],
-                    );
-                    if root {
-                        let ret = self.tree.node("PLpgSQL_stmt_return", []);
-                        let body = self.tree.array(vec![block, ret]);
-                        self.tree.node("PLpgSQL_stmt_block", [("body", body)])
-                    } else {
-                        block
-                    }
+                    )
                 } else {
                     if root
+                        && !wrap
                         && !body
                             .last()
                             .is_some_and(|stmt| self.tree.has_tag(stmt, "PLpgSQL_stmt_return"))
@@ -470,6 +469,13 @@ impl<'a> Parser<'a> {
                         "PLpgSQL_stmt_block",
                         [lineno, ("label", label_field), ("body", body)],
                     )
+                };
+                if wrap {
+                    let ret = self.tree.node("PLpgSQL_stmt_return", []);
+                    let body = self.tree.array(vec![block, ret]);
+                    self.tree.node("PLpgSQL_stmt_block", [("body", body)])
+                } else {
+                    block
                 }
             }
             Form::Loop { tag, mut fields } => {
