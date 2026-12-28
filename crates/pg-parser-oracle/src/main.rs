@@ -6,6 +6,7 @@
 //!   pg-parser-oracle dump-plpgsql <sql>
 //!   pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]
 //!   pg-parser-oracle fuzz --seconds <N> [--seed <u64>] [--mode all|parse|scan|split|plpgsql|deparse]
+//!   pg-parser-oracle bench [--iterations N] [--warmup W] [--mode <all|scan|split|parse|plpgsql|deparse>] [<file-or-dir> ...]
 //!
 //! `--mode parse` sorts every unit into a bucket (see
 //! `pg_parser_oracle::classify`) and, with `--baseline`, requires the
@@ -99,8 +100,8 @@ impl ParseBuckets {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]\n  pg-parser-oracle {}",
-        pg_parser_oracle::fuzz::USAGE
+        "Usage:\n  pg-parser-oracle dump-scan <sql>\n  pg-parser-oracle dump-ast <sql>\n  pg-parser-oracle dump-plpgsql <sql>\n  pg-parser-oracle check --mode <scan|split|parse|plpgsql|deparse> [--baseline <file>] <file-or-dir> [...]\n  pg-parser-oracle {}\n  pg-parser-oracle bench --help",
+        pg_parser_oracle::fuzz::USAGE,
     );
     process::exit(2);
 }
@@ -300,6 +301,24 @@ fn main() {
             }
             if path_failed || read_failed || baseline_failed || total == 0 || passed != total {
                 process::exit(1);
+            }
+        }
+        "bench" => {
+            use pg_parser_oracle::bench;
+
+            match bench::parse_args(&args[1..]) {
+                Ok(None) => println!("{}", bench::HELP),
+                Ok(Some(options)) => match bench::run(&options) {
+                    Ok(report) => print!("{report}"),
+                    Err(e) => {
+                        eprintln!("ERR bench: {e}");
+                        process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("ERR bench: {e}\n\n{}", bench::HELP);
+                    process::exit(2);
+                }
             }
         }
         "fuzz" => {
