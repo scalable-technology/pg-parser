@@ -22,7 +22,7 @@ fn corpus(name: &str) -> PathBuf {
     fs::create_dir_all(&sql).expect("create corpus dir");
     fs::write(
         sql.join("two.sql"),
-        "SECURITY LABEL ON TABLE t IS 'x';\n-- c\nIMPORT FOREIGN SCHEMA s FROM SERVER v INTO t;\n",
+        "CREATE TABLESPACE ts LOCATION '/tmp';\n-- c\nCREATE DATABASE db;\n",
     )
     .expect("write");
     fs::write(sql.join("bad.sql"), "SELECT 'unterminated").expect("write");

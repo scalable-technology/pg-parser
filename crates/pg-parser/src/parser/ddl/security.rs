@@ -15,12 +15,16 @@
 //! a policy and a database, `CreatePolicyStmt`, `AlterPolicyStmt`, `DROP
 //! POLICY` (`DropStmt`), `ReassignOwnedStmt`, `DropOwnedStmt`,
 //! `AlterDatabaseSetStmt`, and `ALTER DATABASE`'s `SET TABLESPACE`,
-//! `OWNER TO`, `REFRESH COLLATION VERSION` and `[WITH] createdb_opt_list`. `GrantStmt`, `GrantRoleStmt` and `AlterDefaultPrivilegesStmt`
-//! are in parser/ddl/security_grant.rs.
+//! `OWNER TO`, `REFRESH COLLATION VERSION` and `[WITH] createdb_opt_list`,
+//! and `SecLabelStmt` (`SECURITY LABEL`, every object kind). `GrantStmt`,
+//! `GrantRoleStmt` and `AlterDefaultPrivilegesStmt` are in
+//! parser/ddl/security_grant.rs.
 //!
-//! Unsupported: `SECURITY LABEL`; `CREATE`/`ALTER`/`DROP USER MAPPING`
-//! (`USER MAPPING FOR` or `USER MAPPING IF`; `CREATE USER mapping` is a
-//! role); the special
+//! `CREATE`/`ALTER`/`DROP USER MAPPING` (`USER MAPPING FOR` or `USER
+//! MAPPING IF`; `CREATE USER mapping` is a role) are routed from here to
+//! parser/ddl/foreign.rs.
+//!
+//! Unsupported: the special
 //! `SET` forms of `SetResetClause` (parser/ddl/utility.rs); a policy
 //! expression that holds what the expression parser does not build yet
 //! (a subquery with `FROM`).
@@ -31,16 +35,17 @@ mod grant;
 use super::super::{offset_i32, Parser};
 use super::common::{
     boolean_node, def_elem_node, drop_stmt, integer_node, is_ident, is_op, keyword_id, list_node,
-    make_def_elem, rename_node, rename_stmt, role_spec_node, string_node,
+    make_def_elem, rename_node, rename_stmt, role_spec_node, string_node, type_name_node,
 };
 use super::set::follows_var_name_at;
+use super::signature::object_with_args_node;
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, AlterDatabaseRefreshCollStmt, AlterDatabaseSetStmt, AlterDatabaseStmt, AlterOwnerStmt,
     AlterPolicyStmt, AlterRoleSetStmt, AlterRoleStmt, CreatePolicyStmt, CreateRoleStmt,
     DropOwnedStmt, DropRoleStmt, Node, ObjectType, ParamRef, ReassignOwnedStmt, RenameStmt,
-    RoleSpec, RoleSpecType, RoleStmtType, Token as PgToken,
+    RoleSpec, RoleSpecType, RoleStmtType, SecLabelStmt, Token as PgToken,
 };
 
 /// The `DefElem` name and `Boolean` value of a role option written as an
@@ -97,7 +102,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Create) => self.parse_security_create(token),
             Some(PgToken::Alter) => self.parse_security_alter(token),
             Some(PgToken::Drop) => self.parse_security_drop(token),
-            // SECURITY LABEL (gram.y 7235).
+            Some(PgToken::Security) => self.parse_sec_label_stmt(),
             _ => Err(self.unsupported(token, "security statement")),
         }
     }
@@ -114,9 +119,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax(Some(object)));
         }
         match keyword_id(Some(object)) {
-            Some(PgToken::User) if at_user_mapping(self, 0) => {
-                Err(self.unsupported(first, "CREATE USER MAPPING"))
-            }
+            Some(PgToken::User) if at_user_mapping(self, 0) => self.parse_create_user_mapping(),
             Some(PgToken::Role) => self.parse_create_role(RoleStmtType::RolestmtRole),
             Some(PgToken::User) => self.parse_create_role(RoleStmtType::RolestmtUser),
             Some(PgToken::GroupP) => self.parse_create_role(RoleStmtType::RolestmtGroup),
@@ -127,10 +130,10 @@ impl<'a> Parser<'a> {
 
     /// `ALTER ROLE|USER|GROUP|POLICY|DEFAULT|DATABASE` at `ALTER` (`first`).
     fn parse_security_alter(&mut self, first: &Token) -> Result<Node> {
-        if at_user_mapping(self, 1) {
-            return Err(self.unsupported(first, "ALTER USER MAPPING"));
-        }
         self.bump();
+        if at_user_mapping(self, 0) {
+            return self.parse_alter_user_mapping();
+        }
         match keyword_id(self.peek()) {
             Some(PgToken::Role | PgToken::User) => self.parse_alter_role(),
             Some(PgToken::GroupP) => self.parse_alter_group(),
@@ -143,10 +146,10 @@ impl<'a> Parser<'a> {
 
     /// `DROP ROLE|USER|GROUP|OWNED|POLICY` at `DROP` (`first`).
     fn parse_security_drop(&mut self, first: &Token) -> Result<Node> {
-        if at_user_mapping(self, 1) {
-            return Err(self.unsupported(first, "DROP USER MAPPING"));
-        }
         self.bump();
+        if at_user_mapping(self, 0) {
+            return self.parse_drop_user_mapping();
+        }
         match keyword_id(self.peek()) {
             Some(PgToken::Role | PgToken::User | PgToken::GroupP) => self.parse_drop_role(),
             Some(PgToken::Owned) => self.parse_drop_owned(),
@@ -769,6 +772,133 @@ impl<'a> Parser<'a> {
         };
         self.bump();
         Ok(Some(string_node(word)))
+    }
+
+    // ---- SECURITY LABEL --------------------------------------------------
+
+    /// `SecLabelStmt` (gram.y 7234) at `SECURITY`, built whole: `SECURITY
+    /// LABEL opt_provider ON <object> IS security_label`. `opt_provider`
+    /// is `FOR NonReservedWord_or_Sconst` ("" when absent);
+    /// `security_label` is `Sconst` or `NULL_P` ("" in the tree, as the
+    /// oracle prints it).
+    fn parse_sec_label_stmt(&mut self) -> Result<Node> {
+        self.bump();
+        self.expect_kw(PgToken::Label)?;
+        let provider = if self.eat_keyword(PgToken::For) {
+            self.parse_non_reserved_word_or_sconst()?
+        } else {
+            String::new()
+        };
+        self.expect_kw(PgToken::On)?;
+        let (objtype, object) = self.parse_sec_label_object()?;
+        self.expect_kw(PgToken::Is)?;
+        let label = if self.eat_keyword(PgToken::NullP) {
+            String::new()
+        } else {
+            self.parse_sconst()?.0
+        };
+        self.finish_stmt()?;
+        Ok(Node {
+            node: Some(node::Node::SecLabelStmt(Box::new(SecLabelStmt {
+                objtype: objtype.into(),
+                object: Some(Box::new(object)),
+                provider,
+                label,
+            }))),
+        })
+    }
+
+    /// The object kind and `object` node after `SECURITY LABEL ... ON`
+    /// (gram.y 7234): a subset of `COMMENT ON`'s (parser/ddl/utility_comment.rs),
+    /// the same nodes:
+    /// - `object_type_any_name any_name` (gram.y 6950) and `COLUMN
+    ///   any_name`: a `List` of `String`s;
+    /// - `object_type_name name` (6972, with `drop_type_name`): a `String`;
+    /// - `TYPE_P Typename`, `DOMAIN_P Typename`: a `TypeName`;
+    /// - `AGGREGATE aggregate_with_argtypes`, `FUNCTION`, `PROCEDURE`,
+    ///   `ROUTINE function_with_argtypes`: an `ObjectWithArgs`;
+    /// - `LARGE_P OBJECT_P NumericOnly`: the `Integer` or `Float`.
+    ///
+    /// Any other token (`CONSTRAINT`, `POLICY`, `RULE`, `TRIGGER`, `CAST`,
+    /// `OPERATOR`, `TRANSFORM`, which `COMMENT ON` takes) is a syntax
+    /// error at it.
+    fn parse_sec_label_object(&mut self) -> Result<(ObjectType, Node)> {
+        use ObjectType as O;
+        use PgToken as T;
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        let kinds = (
+            keyword_id(Some(first)),
+            keyword_id(self.peek_nth(1)),
+            keyword_id(self.peek_nth(2)),
+        );
+        let any_name = match kinds {
+            (Some(T::Table), _, _) => Some((O::ObjectTable, 1)),
+            (Some(T::Sequence), _, _) => Some((O::ObjectSequence, 1)),
+            (Some(T::View), _, _) => Some((O::ObjectView, 1)),
+            (Some(T::Materialized), Some(T::View), _) => Some((O::ObjectMatview, 2)),
+            (Some(T::Index), _, _) => Some((O::ObjectIndex, 1)),
+            (Some(T::Foreign), Some(T::Table), _) => Some((O::ObjectForeignTable, 2)),
+            (Some(T::Collation), _, _) => Some((O::ObjectCollation, 1)),
+            (Some(T::ConversionP), _, _) => Some((O::ObjectConversion, 1)),
+            (Some(T::Statistics), _, _) => Some((O::ObjectStatisticExt, 1)),
+            (Some(T::TextP), Some(T::Search), Some(T::Parser)) => Some((O::ObjectTsparser, 3)),
+            (Some(T::TextP), Some(T::Search), Some(T::Dictionary)) => {
+                Some((O::ObjectTsdictionary, 3))
+            }
+            (Some(T::TextP), Some(T::Search), Some(T::Template)) => Some((O::ObjectTstemplate, 3)),
+            (Some(T::TextP), Some(T::Search), Some(T::Configuration)) => {
+                Some((O::ObjectTsconfiguration, 3))
+            }
+            (Some(T::Column), _, _) => Some((O::ObjectColumn, 1)),
+            _ => None,
+        };
+        if let Some((objtype, len)) = any_name {
+            self.pos += len;
+            return Ok((objtype, list_node(self.parse_any_name_nodes()?)));
+        }
+        let name = match kinds {
+            (Some(T::Access), Some(T::Method), _) => Some((O::ObjectAccessMethod, 2)),
+            (Some(T::Event), Some(T::Trigger), _) => Some((O::ObjectEventTrigger, 2)),
+            (Some(T::Extension), _, _) => Some((O::ObjectExtension, 1)),
+            (Some(T::Foreign), Some(T::DataP), Some(T::Wrapper)) => Some((O::ObjectFdw, 3)),
+            (Some(T::Language), _, _) => Some((O::ObjectLanguage, 1)),
+            (Some(T::Procedural), Some(T::Language), _) => Some((O::ObjectLanguage, 2)),
+            (Some(T::Publication), _, _) => Some((O::ObjectPublication, 1)),
+            (Some(T::Schema), _, _) => Some((O::ObjectSchema, 1)),
+            (Some(T::Server), _, _) => Some((O::ObjectForeignServer, 1)),
+            (Some(T::Database), _, _) => Some((O::ObjectDatabase, 1)),
+            (Some(T::Role), _, _) => Some((O::ObjectRole, 1)),
+            (Some(T::Subscription), _, _) => Some((O::ObjectSubscription, 1)),
+            (Some(T::Tablespace), _, _) => Some((O::ObjectTablespace, 1)),
+            _ => None,
+        };
+        if let Some((objtype, len)) = name {
+            self.pos += len;
+            return Ok((objtype, string_node(self.parse_col_id()?)));
+        }
+        let objtype = match kinds.0 {
+            Some(T::TypeP) => O::ObjectType,
+            Some(T::DomainP) => O::ObjectDomain,
+            Some(T::Aggregate) => O::ObjectAggregate,
+            Some(T::Function) => O::ObjectFunction,
+            Some(T::Procedure) => O::ObjectProcedure,
+            Some(T::Routine) => O::ObjectRoutine,
+            Some(T::LargeP) => O::ObjectLargeobject,
+            _ => return Err(self.syntax(Some(first))),
+        };
+        self.bump();
+        let object = match objtype {
+            O::ObjectType | O::ObjectDomain => type_name_node(self.parse_typename()?),
+            O::ObjectAggregate => object_with_args_node(self.parse_aggregate_with_argtypes()?),
+            O::ObjectLargeobject => {
+                self.expect_kw(T::ObjectP)?;
+                self.parse_numeric_only()?.0.into_node()
+            }
+            _ => object_with_args_node(self.parse_function_with_argtypes()?),
+        };
+        Ok((objtype, object))
     }
 }
 

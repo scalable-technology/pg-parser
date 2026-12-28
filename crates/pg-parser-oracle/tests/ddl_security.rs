@@ -211,10 +211,11 @@ fn security_trees_match_the_oracle() {
     }
 }
 
-/// Valid PostgreSQL that this slice does not build: Unsupported, never Ok
-/// and never Syntax.
+/// `SECURITY LABEL` and the user mappings, Unsupported until W3-e
+/// (parser/ddl/security.rs, parser/ddl/foreign.rs): the oracle's trees.
+/// crates/pg-parser-oracle/tests/ddl_foreign.rs covers them in full.
 #[test]
-fn unbuilt_security_forms_are_unsupported() {
+fn formerly_unbuilt_security_forms_match_the_oracle() {
     for sql in [
         "SECURITY LABEL ON TABLE t IS 'x'",
         "SECURITY LABEL FOR p ON ROLE a IS NULL",
@@ -224,13 +225,7 @@ fn unbuilt_security_forms_are_unsupported() {
         "DROP USER MAPPING FOR a SERVER s",
         "DROP USER MAPPING IF EXISTS FOR a SERVER s",
     ] {
-        let oracle = pg_query::parse(sql);
-        assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
-            "{sql:?}: must be Unsupported: {pure:?}"
-        );
+        assert_equal_tree(sql, 1);
     }
 }
 
