@@ -1119,8 +1119,17 @@ impl<'a> Parser<'a> {
     /// Not on any recursion: each type modifier is a [`Parser::parse_expr`]
     /// from this frame, which bounds its own nesting.
     pub(in crate::parser) fn parse_typename(&mut self) -> Result<TypeName> {
+        self.parse_typename_with_modifier_charge(1)
+    }
+
+    /// [`Parser::parse_typename`], charging `modifier_levels` (instead of 1)
+    /// when `(` type modifiers are actually present.
+    pub(in crate::parser) fn parse_typename_with_modifier_charge(
+        &mut self,
+        modifier_levels: usize,
+    ) -> Result<TypeName> {
         let (mut type_name, modifiers) = self.parse_type_name()?;
-        self.parse_type_modifiers(&mut type_name, modifiers)?;
+        self.parse_type_modifiers_with_charge(&mut type_name, modifiers, modifier_levels)?;
         type_name.array_bounds = self.parse_array_bounds()?;
         Ok(*type_name)
     }
@@ -1132,6 +1141,17 @@ impl<'a> Parser<'a> {
     /// one `.attr_name`: the oracle rejects `a%type` at the `%`, which the
     /// caller sees after the `Typename` `a`.
     pub(in crate::parser) fn parse_func_type(&mut self) -> Result<TypeName> {
+        self.parse_func_type_with_modifier_charge(1)
+    }
+
+    /// [`Parser::parse_func_type`], charging `modifier_levels` only when
+    /// `(` type modifiers are actually present so modifier-free types
+    /// (such as `RETURNS void` in nested `BEGIN ATOMIC` bodies) spend no
+    /// extra nesting budget.
+    pub(in crate::parser) fn parse_func_type_with_modifier_charge(
+        &mut self,
+        modifier_levels: usize,
+    ) -> Result<TypeName> {
         let setof = usize::from(self.at_keyword(PgToken::Setof));
         if let Some(end) = self.pct_type_end(setof) {
             let Some(first) = self.peek_nth(setof) else {
@@ -1156,7 +1176,7 @@ impl<'a> Parser<'a> {
                 ..TypeName::default()
             });
         }
-        self.parse_typename()
+        self.parse_typename_with_modifier_charge(modifier_levels)
     }
 
     /// The token index of the `%` of a `type_function_name attrs '%'
@@ -1452,31 +1472,43 @@ impl Parser<'_> {
         type_name: &mut TypeName,
         modifiers: bool,
     ) -> Result<()> {
+        self.parse_type_modifiers_with_charge(type_name, modifiers, 1)
+    }
+
+    fn parse_type_modifiers_with_charge(
+        &mut self,
+        type_name: &mut TypeName,
+        modifiers: bool,
+        levels: usize,
+    ) -> Result<()> {
         let Some(open) = self
             .peek()
             .filter(|t| modifiers && t.kind == TokenKind::LParen)
         else {
             return Ok(());
         };
-        self.enter(open)?;
+        self.enter_levels(open, levels)?;
         self.bump();
-        loop {
-            let item = self.parse_expr()?;
+        let result = loop {
+            let item = match self.parse_expr() {
+                Ok(item) => item,
+                Err(err) => break Err(err),
+            };
             type_name.typmods.push(*item);
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
                     self.bump();
-                    break;
+                    break Ok(());
                 }
                 // An `expr_list`: no `ORDER BY` (the oracle:
                 // `SELECT 1::t(a ORDER BY b)`).
-                Some(t) if is_keyword(t, PgToken::Order) => return Err(self.syntax(Some(t))),
-                t => return Err(self.after_type_modifier(t, false)),
+                Some(t) if is_keyword(t, PgToken::Order) => break Err(self.syntax(Some(t))),
+                t => break Err(self.after_type_modifier(t, false)),
             }
-        }
-        self.leave();
-        Ok(())
+        };
+        self.depth -= levels;
+        result
     }
 
     /// `ConstraintAttributeSpec` (gram.y 6098): `ConstraintAttributeElem`s
