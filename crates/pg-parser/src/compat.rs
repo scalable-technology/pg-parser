@@ -3293,31 +3293,12 @@ fn record_statement_empty_strings(
     raw: &protobuf::RawStmt,
     empty_strings: &mut EmptyStrings,
 ) {
-    use NodeRef::*;
     let Some(stmt) = raw.stmt.as_deref() else {
         return;
     };
-    let Some(root) = node_ref(stmt) else {
+    let Some(root) = node_ref(stmt).filter(|&node| needs_empty_string_source(node)) else {
         return;
     };
-    let needs_source = match root {
-        CommentStmt(stmt) => stmt.comment.is_empty(),
-        SecLabelStmt(stmt) => stmt.provider.is_empty() || stmt.label.is_empty(),
-        NotifyStmt(stmt) => stmt.payload.is_empty(),
-        CopyStmt(stmt) => stmt.filename.is_empty(),
-        CreateForeignServerStmt(stmt) => stmt.servertype.is_empty() || stmt.version.is_empty(),
-        AlterForeignServerStmt(stmt) => stmt.version.is_empty(),
-        AlterEnumStmt(stmt) => stmt.old_val.is_empty() || stmt.new_val_neighbor.is_empty(),
-        // NOTIFY is the only utility statement allowed in a rule action.
-        // EXPLAIN's utility children carry their literal options as nodes.
-        RuleStmt(stmt) => stmt.actions.iter().any(|action| {
-            matches!(node_ref(action), Some(NotifyStmt(notify)) if notify.payload.is_empty())
-        }),
-        _ => false,
-    };
-    if !needs_source {
-        return;
-    }
     let start = raw.stmt_location as usize;
     let end = if raw.stmt_len > 0 {
         start.saturating_add(raw.stmt_len as usize)
@@ -3327,20 +3308,145 @@ fn record_statement_empty_strings(
     let Some(source) = sql.get(start..end) else {
         return;
     };
-    let Ok(tokens) = tokenize(source) else {
-        return;
-    };
-    if let RuleStmt(rule) = root {
-        record_rule_action_empty_strings(&rule.actions, &tokens, empty_strings);
+    let (source, mut atomic_bodies) = if matches!(root, NodeRef::CreateFunctionStmt(_)) {
+        let Ok(tokens) = tokenize(source) else {
+            return;
+        };
+        let Some(first) = tokens.first() else {
+            return;
+        };
+        let bodies = atomic_statement_sources(source, &tokens);
+        let Some(source) = source.get(first.span.start..) else {
+            return;
+        };
+        (source, bodies)
     } else {
-        record_empty_strings(stmt, &tokens, empty_strings);
+        (source, HashMap::new())
+    };
+
+    let mut work: Vec<(&Node, &str)> = vec![(stmt, source)];
+    while let Some((stmt, source)) = work.pop() {
+        let Some(node) = node_ref(stmt).filter(|&node| needs_empty_string_source(node)) else {
+            continue;
+        };
+        if let NodeRef::CreateFunctionStmt(routine) = node {
+            if let (Some(stmts), Some(sources)) = (
+                atomic_statements(routine),
+                atomic_bodies.remove(&source.as_ptr()),
+            ) {
+                work.extend(stmts.iter().zip(sources));
+            }
+        } else if let Ok(tokens) = tokenize(source) {
+            if let NodeRef::RuleStmt(rule) = node {
+                push_rule_actions(&rule.actions, source, &tokens, &mut work);
+            } else {
+                record_empty_strings(stmt, &tokens, empty_strings);
+            }
+        }
     }
 }
 
-fn record_rule_action_empty_strings(
-    actions: &[Node],
+fn needs_empty_string_source(node: NodeRef<'_>) -> bool {
+    use NodeRef::*;
+    match node {
+        CommentStmt(stmt) => stmt.comment.is_empty(),
+        SecLabelStmt(stmt) => stmt.provider.is_empty() || stmt.label.is_empty(),
+        NotifyStmt(stmt) => stmt.payload.is_empty(),
+        CopyStmt(stmt) => stmt.filename.is_empty(),
+        CreateForeignServerStmt(stmt) => stmt.servertype.is_empty() || stmt.version.is_empty(),
+        AlterForeignServerStmt(stmt) => stmt.version.is_empty(),
+        AlterEnumStmt(stmt) => stmt.old_val.is_empty() || stmt.new_val_neighbor.is_empty(),
+        CreateFunctionStmt(stmt) => atomic_statements(stmt).is_some(),
+        // NOTIFY is the only utility statement allowed in a rule action.
+        RuleStmt(stmt) => stmt.actions.iter().any(|action| {
+            matches!(node_ref(action), Some(NotifyStmt(notify)) if notify.payload.is_empty())
+        }),
+        // EXPLAIN and the six CREATE SCHEMA element types represent empty
+        // literal options and arguments as nodes with their own presence.
+        _ => false,
+    }
+}
+
+fn atomic_statements(routine: &protobuf::CreateFunctionStmt) -> Option<&[Node]> {
+    // BEGIN ATOMIC has a List containing the statement List (or a null
+    // item for an empty body). The single-expression body is a ReturnStmt.
+    let NodeRef::List(body) = node_ref(routine.sql_body.as_deref()?)? else {
+        return None;
+    };
+    let NodeRef::List(stmts) = node_ref(body.items.first()?)? else {
+        return None;
+    };
+    Some(&stmts.items)
+}
+
+// Scan the routine once, including nested bodies. Each entry is keyed by
+// the start of its CREATE token and holds only that body's direct children.
+fn atomic_statement_sources<'a>(
+    source: &'a str,
     tokens: &[Token],
-    empty_strings: &mut EmptyStrings,
+) -> HashMap<*const u8, Vec<&'a str>> {
+    use protobuf::Token as Pg;
+    let mut bodies = HashMap::new();
+    let mut open: Vec<(usize, Vec<&str>)> = Vec::new();
+    let mut start = 0;
+    let mut routine_head = false;
+    let mut level = top_level_tokens(tokens);
+    while let Some((index, token)) = level.next() {
+        let word = keyword(token);
+        if index == start {
+            // The routine grammar accepts END only here as a body closer.
+            // CASE ... END and names such as `AS end` are inside a statement.
+            if word == Some(Pg::EndP) {
+                let Some((head, statements)) = open.pop() else {
+                    break;
+                };
+                bodies.insert(tokens[head].text(source).as_ptr(), statements);
+                start = head;
+                routine_head = false;
+                continue;
+            }
+            routine_head = starts_create_routine(&tokens[index..]);
+        }
+        if token.kind == TokenKind::Semicolon {
+            if let Some((_, statements)) = open.last_mut() {
+                if index > start {
+                    if let Some(statement) = source.get(tokens[start].span.start..token.span.start)
+                    {
+                        statements.push(statement);
+                    }
+                }
+            }
+            // Empty statements have no AST node.
+            start = index + 1;
+        } else if routine_head
+            && word == Some(Pg::BeginP)
+            && tokens.get(index + 1).and_then(keyword) == Some(Pg::Atomic)
+        {
+            open.push((start, Vec::new()));
+            level.next(); // ATOMIC
+            start = index + 2;
+            routine_head = false;
+        }
+    }
+    bodies
+}
+
+fn starts_create_routine(tokens: &[Token]) -> bool {
+    use protobuf::Token as Pg;
+    let at = |index| tokens.get(index).and_then(keyword);
+    let object = if at(1) == Some(Pg::Or) && at(2) == Some(Pg::Replace) {
+        at(3)
+    } else {
+        at(1)
+    };
+    at(0) == Some(Pg::Create) && matches!(object, Some(Pg::Function | Pg::Procedure))
+}
+
+fn push_rule_actions<'a>(
+    actions: &'a [Node],
+    source: &'a str,
+    tokens: &[Token],
+    work: &mut Vec<(&'a Node, &'a str)>,
 ) {
     use protobuf::Token as Pg;
     let Some(i) = first_top_level_keyword(tokens, Pg::Do) else {
@@ -3354,8 +3460,8 @@ fn record_rule_action_empty_strings(
         return;
     };
     if first.kind != TokenKind::LParen {
-        if let Some(action) = actions.first() {
-            record_empty_strings(action, body, empty_strings);
+        if let (Some(action), Some(source)) = (actions.first(), source.get(first.span.start..)) {
+            work.push((action, source));
         }
         return;
     }
@@ -3368,7 +3474,9 @@ fn record_rule_action_empty_strings(
                 let Some(action) = actions.next() else {
                     break;
                 };
-                record_empty_strings(action, &rest[start..end], empty_strings);
+                if let Some(source) = source.get(rest[start].span.start..token.span.start) {
+                    work.push((action, source));
+                }
             }
             if token.kind == TokenKind::RParen {
                 break;
@@ -3469,7 +3577,8 @@ fn string_after(tokens: &[Token], marker: protobuf::Token, skip: usize) -> bool 
     })
 }
 
-// An unmatched closing parenthesis ends a rule action list.
+// Yield outer opening parentheses as statement starts. An unmatched
+// closing parenthesis ends a rule action list.
 fn top_level_tokens(tokens: &[Token]) -> impl Iterator<Item = (usize, &Token)> {
     let mut depth = 0;
     tokens
@@ -3478,7 +3587,7 @@ fn top_level_tokens(tokens: &[Token]) -> impl Iterator<Item = (usize, &Token)> {
         .filter(move |(_, token)| match token.kind {
             TokenKind::LParen => {
                 depth += 1;
-                false
+                depth == 1
             }
             TokenKind::RParen if depth > 0 => {
                 depth -= 1;

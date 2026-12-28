@@ -208,6 +208,92 @@ fn fingerprint_rule_action_payload_presence() {
 }
 
 #[test]
+fn fingerprint_atomic_body_empty_utility_fields() {
+    let empty = "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC NOTIFY ch, ''; END";
+    let absent = "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC NOTIFY ch; END";
+    for sql in [
+        empty,
+        absent,
+        "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC NOTIFY ch, ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC COMMENT ON TABLE t IS ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC COPY t FROM ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         SECURITY LABEL FOR '' ON TABLE t IS ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         ALTER TYPE e ADD VALUE '' BEFORE ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         CREATE RULE r AS ON INSERT TO t DO NOTIFY ch, ''; END",
+        "CREATE FUNCTION outer_f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         CREATE FUNCTION inner_f() RETURNS void LANGUAGE sql BEGIN ATOMIC NOTIFY ch, ''; END; END",
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC \
+         CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         CREATE RULE r AS ON INSERT TO t DO ALSO (NOTIFY ch; NOTIFY ch, ''); END; NOTIFY ch; END",
+    ] {
+        assert_fingerprint(sql);
+    }
+    assert_ne!(fingerprint(empty).unwrap(), fingerprint(absent).unwrap());
+}
+
+#[test]
+fn fingerprint_atomic_body_statement_boundaries() {
+    for sql in [
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC ; NOTIFY ch, ''; ; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         SELECT CASE WHEN true THEN 1 END; NOTIFY ch, ''; END",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC \
+         SELECT begin atomic, 1 AS case, 2 end, t.end, CASE WHEN true THEN \
+         CASE WHEN true THEN 1 END END FROM t; NOTIFY ch, ''; END",
+        "SELECT 'é'; /* leading ; END */ CREATE PROCEDURE p() BEGIN ATOMIC \
+         (SELECT CASE WHEN true THEN 1 END); NOTIFY ch, ''; END; SELECT 2",
+        "CREATE PROCEDURE p() BEGIN /* ; END */ ATOMIC \
+         CREATE FUNCTION f() RETURNS text RETURN 'BEGIN ATOMIC; END'; \
+         CREATE FUNCTION g() RETURNS void BEGIN ATOMIC ; ; END; \
+         CREATE RULE r AS ON INSERT TO t DO (; SELECT CASE WHEN true THEN ');' END; \
+         NOTIFY ch, $$$$; NOTIFY ch); NOTIFY ch; NOTIFY ch, ''; END; NOTIFY ch",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_inline_schema_elements() {
+    for sql in [
+        "CREATE SCHEMA s CREATE TABLE t (v text DEFAULT '') CREATE VIEW v AS SELECT ''",
+        "CREATE SCHEMA s CREATE SEQUENCE seq CREATE INDEX i ON t (v) WITH (fillfactor = '') \
+         CREATE TRIGGER tr BEFORE INSERT ON t EXECUTE FUNCTION f('') GRANT SELECT ON t TO r",
+        "CREATE PROCEDURE p() BEGIN ATOMIC CREATE SCHEMA s \
+         CREATE TABLE t (v text DEFAULT '') CREATE VIEW v AS SELECT '' AS end; NOTIFY ch, ''; END",
+    ] {
+        assert_fingerprint(sql);
+    }
+}
+
+#[test]
+fn fingerprint_nested_atomic_bodies_on_a_256_kib_stack() {
+    for depth in [24, 85] {
+        let sql = format!(
+            "{}NOTIFY ch, '';{} END",
+            "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC ".repeat(depth),
+            " END;".repeat(depth - 1),
+        );
+        let expected = pg_query::fingerprint(&sql).unwrap();
+        if depth == 24 {
+            let absent = pg_query::fingerprint(&sql.replace("NOTIFY ch, ''", "NOTIFY ch")).unwrap();
+            assert_ne!(expected.value, absent.value);
+        }
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let actual = fingerprint(&sql).unwrap();
+                assert_eq!((actual.value, actual.hex), (expected.value, expected.hex));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
 fn fingerprint_other_empty_utility_fields() {
     for sql in [
         "EXPLAIN (FORMAT '') CREATE TABLE t WITH (fillfactor = '') AS SELECT ''",
