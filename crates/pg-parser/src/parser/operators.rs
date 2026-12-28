@@ -6063,10 +6063,12 @@ mod tests {
             ("SELECT a SIMILAR TO ALL (b)", 20),
             ("SELECT a AND ALL (b)", 13),
             ("SELECT a IN ((values) (1))", 22),
-            ("SELECT a IN (1, values (1))", 23),
         ] {
             unsupported_at(sql, offset);
         }
+        // `values` here is a column, a col_name keyword: no `func_name`, so
+        // the oracle rejects the `(` (parser/expr.rs, report to83i4).
+        syntax_at("SELECT a IN (1, values (1))", 23);
     }
 
     /// `makeNode(CollateClause)`: `arg`, `collname` (one `String` a name),

@@ -1,9 +1,12 @@
 //! Function and aggregate signatures whose argument type holds a deep
-//! type modifier, on a small stack (report jzzpd2).
+//! type modifier, on a small stack (reports jzzpd2 and n3hjks).
 //!
 //! `function_with_argtypes` and `aggregate_with_argtypes` keep each
 //! argument's `TypeName` twice: in `objfuncargs` (the `FunctionParameter`)
-//! and in `objargs` (`extractArgTypes`, gram.y 18785). A type's modifiers
+//! and in `objargs` (`extractArgTypes`, gram.y 18785). A `TABLE` function
+//! with one column keeps that column's type twice too: in its
+//! `FunctionParameter` and as the `SETOF` return type
+//! (`TableFuncTypeName`, gram.y 19133). A type's modifiers
 //! are an `expr_list` (`opt_type_modifiers`, gram.y 14156), so
 //! `f(t(g(g(...))))` is a type whose modifier is a call nested `n` deep,
 //! and the second copy of it is as deep as the first.
@@ -28,6 +31,12 @@
 //! function and aggregate signature here. The fix reads the arguments
 //! twice instead (parser/ddl/signature.rs), and each argument's type
 //! charges `ARG_TYPE_LEVELS` for the readers it nests under.
+//!
+//! Report n3hjks (same machine, 2026-12-28): `RETURNS TABLE (a t(...))`
+//! cloned the one column's type the same way, and on 256 KiB died at 5
+//! `(SELECT` levels, `CASE` 7, `JSON_ARRAY` 8, `f`, `ROW`, `ARRAY` and
+//! `XMLSERIALIZE` 15, a cast, `+` and `JSON_SCALAR` 16. The columns are
+//! read twice now too (parser/ddl/routine_function.rs).
 
 use pg_parser_oracle::{classify, Outcome};
 
@@ -83,6 +92,22 @@ const SHAPES: &[(&str, &str)] = &[
         "create_function",
         "CREATE FUNCTION fn(a t({x})) RETURNS int AS 'x'",
     ),
+    // A `TABLE` function with one column returns `SETOF` its type: the
+    // type is in the tree twice (report n3hjks). With two columns it
+    // returns `SETOF pg_catalog.record`, and each type is there once.
+    (
+        "returns_table",
+        "CREATE FUNCTION fn() RETURNS TABLE (a t({x})) AS 'x'",
+    ),
+    (
+        "returns_table_two",
+        "CREATE FUNCTION fn() RETURNS TABLE (a t({x}), b t({x})) AS 'x'",
+    ),
+    ("returns_type", "CREATE FUNCTION fn() RETURNS t({x}) AS 'x'"),
+    (
+        "returns_table_args",
+        "CREATE OR REPLACE FUNCTION fn(a t({x})) RETURNS TABLE (b t({x})) AS 'x'",
+    ),
     // An `OUT` argument's type is in `objfuncargs` only.
     (
         "comment_function_out",
@@ -92,6 +117,10 @@ const SHAPES: &[(&str, &str)] = &[
     (
         "nested_comment_aggregate",
         "{a}COMMENT ON AGGREGATE ag(t({x})) IS NULL{z}",
+    ),
+    (
+        "nested_returns_table",
+        "{a}CREATE FUNCTION fn() RETURNS TABLE (a t({x})) AS 'x'{z}",
     ),
 ];
 
@@ -327,6 +356,13 @@ const REPLAY_CASES: &[&str] = &[
     "COMMENT ON AGGREGATE ag(VARIADIC t(1) ORDER BY VARIADIC t(1)) IS NULL",
     "ALTER AGGREGATE ag(a t(1), u(2)) OWNER TO r",
     "CREATE FUNCTION g() RETURNS int BEGIN ATOMIC DROP FUNCTION fn(t(1::int)); END",
+    // `RETURNS TABLE`: the columns are read twice (report n3hjks).
+    "CREATE FUNCTION fn() RETURNS TABLE (a t(1::int)) AS 'x'",
+    "CREATE FUNCTION fn(a int, VARIADIC b t(2)) RETURNS TABLE (c u(json_object('a' : 1))) AS 'x'",
+    "CREATE FUNCTION fn() RETURNS TABLE (a numeric(10, 2)[], b t((SELECT 1 OFFSET 1 ROWS))) AS 'x'",
+    "CREATE OR REPLACE FUNCTION fn() RETURNS TABLE (a pg_catalog.varchar(3)) LANGUAGE sql RETURN 1",
+    "CREATE FUNCTION fn() RETURNS TABLE (a t(a.b::c), b int, c text[]) STRICT AS 'x'",
+    "CREATE FUNCTION g() RETURNS int BEGIN ATOMIC CREATE FUNCTION fn() RETURNS TABLE (a t(1::int)) AS 'x'; END",
 ];
 
 #[test]

@@ -27,6 +27,7 @@ use crate::error::Result;
 use crate::lexer::{Token, TokenKind};
 use crate::protobuf::{
     node, FunctionParameter, FunctionParameterMode, Node, ObjectWithArgs, Token as PgToken,
+    TypeName,
 };
 
 /// A `FunctionParameter` node.
@@ -136,24 +137,31 @@ impl<'a> Parser<'a> {
     /// `f(a in)`, `f(out)` and `f(inout)` are syntax errors at the `)`,
     /// `f(in in int)` at the second `in`.
     ///
-    /// The `func_type` charges [`ARG_TYPE_LEVELS`] for the readers its type
-    /// modifiers nest under.
+    /// The `func_type` is [`Parser::parse_arg_type`]'s.
     pub(in crate::parser) fn parse_func_arg(&mut self) -> Result<FunctionParameter> {
         let (name, mode) = self.read_func_arg_head()?;
+        let arg_type = self.parse_arg_type()?;
+        Ok(FunctionParameter {
+            name,
+            arg_type: Some(arg_type),
+            mode: mode
+                .unwrap_or(FunctionParameterMode::FuncParamDefault)
+                .into(),
+            defexpr: None,
+        })
+    }
+
+    /// A parameter's `func_type`: a `func_arg`'s or a `table_func_column`'s
+    /// (parser/ddl/routine_function.rs). It charges [`ARG_TYPE_LEVELS`] for
+    /// the readers its type modifiers nest under.
+    pub(in crate::parser) fn parse_arg_type(&mut self) -> Result<TypeName> {
         let Some(at) = self.peek() else {
             return Err(self.syntax(None));
         };
         self.enter_levels(at, ARG_TYPE_LEVELS)?;
         let arg_type = self.parse_func_type();
         self.depth -= ARG_TYPE_LEVELS;
-        Ok(FunctionParameter {
-            name,
-            arg_type: Some(arg_type?),
-            mode: mode
-                .unwrap_or(FunctionParameterMode::FuncParamDefault)
-                .into(),
-            defexpr: None,
-        })
+        arg_type
     }
 
     /// The `arg_class` and `param_name` of a `func_arg`, before its
@@ -309,9 +317,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The levels a `func_arg`'s type charges ([`Parser::parse_func_arg`]),
+/// The levels a parameter's type charges ([`Parser::parse_arg_type`]),
 /// for the readers its type modifiers nest under: the statement's, the
-/// signature's (two reads, [`Parser::read_twice`]) and the argument's.
+/// signature's or the `TABLE` columns' (two reads, [`Parser::read_twice`])
+/// and the parameter's.
 /// Measured (aarch64 macOS, debug, 2026-12-28) with `JSON_ARRAY`, the
 /// heaviest operand per level here: under `COMMENT ON AGGREGATE`, the
 /// heaviest caller, a type modifier fits 210 levels on the 224 KiB
