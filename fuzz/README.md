@@ -30,7 +30,7 @@ cargo run --release -p pg-parser-oracle -- fuzz --seconds 60 --mode parse --seed
   Every distinct failure is listed with its seed, iteration, input and a
   deletion-reduced input. Exit 2: bad options.
 
-`cargo test -p pg-parser-oracle --test fuzz_diff` runs a fixed-seed 5,004-case
+`cargo test -p pg-parser-oracle --test fuzz_diff` runs a fixed-seed 5,008-case
 campaign plus the exhaustive anti-DoS families on every test run.
 
 ## 2. Nightly: libFuzzer with coverage (`cargo-fuzz`)

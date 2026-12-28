@@ -1,8 +1,8 @@
 //! PostgreSQL 17 SQL parser entry points.
 //!
 //! [`parse`] returns [`ParseResult`], whose `protobuf` field is the
-//! `pg_query.proto` tree, as `pg_query::parse` returns it. The grammar is being rebuilt on these types one
-//! slice at a time. The supported statement grammar includes:
+//! `pg_query.proto` tree, as `pg_query::parse` returns it. The parser covers
+//! PostgreSQL 17.4 SQL (queries, DML, DDL, and utility statements), including:
 //!
 //! - `SELECT [target [, target]*]`, where a target is `*` (a `ColumnRef`
 //!   with one `A_Star`, M2c-9) or an expression with an optional
