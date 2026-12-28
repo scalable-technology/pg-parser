@@ -196,16 +196,8 @@ fn table_negatives_are_syntax_errors_in_both() {
 #[test]
 fn unbuilt_table_shapes_are_unsupported() {
     for sql in [
-        // EXCLUDE constraints.
-        "CREATE TABLE t (a int, EXCLUDE USING gist (a WITH =))",
-        "CREATE TABLE t (EXCLUDE (a WITH =))",
-        "ALTER TABLE t ADD EXCLUDE USING gist (a WITH &&)",
-        "ALTER TABLE t ADD CONSTRAINT x EXCLUDE (a WITH =)",
-        // A function call as a partition key.
-        "CREATE TABLE t (a text) PARTITION BY LIST (lower(a))",
-        "CREATE TABLE t (a text) PARTITION BY LIST (s.f(a))",
-        "CREATE TABLE t (a text) PARTITION BY RANGE (left(a, 1))",
-        // ALTER ... ALL IN TABLESPACE.
+        // ALTER ... ALL IN TABLESPACE. (EXCLUDE and partition key
+        // expressions are built: tests/ddl_table_gaps.rs.)
         "ALTER TABLE ALL IN TABLESPACE a SET TABLESPACE b",
         "ALTER INDEX ALL IN TABLESPACE a OWNED BY r SET TABLESPACE b NOWAIT",
         "ALTER MATERIALIZED VIEW ALL IN TABLESPACE a SET TABLESPACE b",
