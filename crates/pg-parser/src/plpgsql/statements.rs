@@ -143,11 +143,10 @@ impl<'a> Parser<'a> {
 
     fn simple_assignment(&mut self, lineno: i64) -> Result<J> {
         let start = self.offset();
-        let initial = self.pos;
-        let varno = self.var_target()?;
         // r.f.g denotes field r.f plus SQL indirection .g. The scanner
         // reports two names in that datum, so use assignment mode 4.
-        let names = self.pos.saturating_sub(initial).div_ceil(2) as i64;
+        let (varno, names) = self.var_target_names()?;
+        let names = names as i64;
         loop {
             if self.eat("[") {
                 self.read(&["]"])?;
