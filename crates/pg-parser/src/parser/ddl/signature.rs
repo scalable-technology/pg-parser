@@ -9,6 +9,16 @@
 //! when no `arg_class` is given, and an `ObjectWithArgs` whose `objargs`
 //! are the argument types of every parameter that is not `OUT` or
 //! `TABLE` (`extractArgTypes`, gram.y 18785).
+//!
+//! Each of those types is in the tree twice, and a type's modifiers are an
+//! `expr_list` (gram.y 14156), so either copy can be as deep as an
+//! expression. The derived `Clone` of a deep `Node` needs about 20 KiB of
+//! a debug build's stack per level (report jzzpd2: `COMMENT ON FUNCTION
+//! f(t(f(f(...))))` overflowed 256 KiB at 13 levels). So the second copy
+//! is never cloned: [`Parser::read_twice`] reads the arguments again from
+//! the same tokens and the same parser state, as parser/dml.rs replays a
+//! multi-column assignment's source, and the replay needs only the stack
+//! the first read needed (crates/pg-parser-oracle/tests/ddl_signature_stack.rs).
 
 use super::super::names::{is_col_id, is_type_function_name};
 use super::super::Parser;
@@ -77,7 +87,7 @@ impl<'a> Parser<'a> {
                 param.defexpr = Some(self.parse_expr()?);
                 after_expr = true;
             }
-            args.push(function_parameter_node(param));
+            push_param(&mut args, param);
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
@@ -125,7 +135,32 @@ impl<'a> Parser<'a> {
     /// syntax error at `c`; `f(a in out int)` is `a` `INOUT`; `f(in)`,
     /// `f(a in)`, `f(out)` and `f(inout)` are syntax errors at the `)`,
     /// `f(in in int)` at the second `in`.
+    ///
+    /// The `func_type` charges [`ARG_TYPE_LEVELS`] for the readers its type
+    /// modifiers nest under.
     pub(in crate::parser) fn parse_func_arg(&mut self) -> Result<FunctionParameter> {
+        let (name, mode) = self.read_func_arg_head()?;
+        let Some(at) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        self.enter_levels(at, ARG_TYPE_LEVELS)?;
+        let arg_type = self.parse_func_type();
+        self.depth -= ARG_TYPE_LEVELS;
+        Ok(FunctionParameter {
+            name,
+            arg_type: Some(arg_type?),
+            mode: mode
+                .unwrap_or(FunctionParameterMode::FuncParamDefault)
+                .into(),
+            defexpr: None,
+        })
+    }
+
+    /// The `arg_class` and `param_name` of a `func_arg`, before its
+    /// `func_type` ([`Parser::parse_func_arg`]): its own frame, so it is
+    /// not under the type's modifiers.
+    #[inline(never)]
+    fn read_func_arg_head(&mut self) -> Result<(String, Option<FunctionParameterMode>)> {
         let mut mode = self.read_arg_class();
         let mut name = String::new();
         if let Some(t) = self.peek() {
@@ -139,15 +174,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let arg_type = self.parse_func_type()?;
-        Ok(FunctionParameter {
-            name,
-            arg_type: Some(arg_type),
-            mode: mode
-                .unwrap_or(FunctionParameterMode::FuncParamDefault)
-                .into(),
-            defexpr: None,
-        })
+        Ok((name, mode))
     }
 
     /// `function_with_argtypes` (gram.y 8338): `func_name func_args`, or a
@@ -159,6 +186,35 @@ impl<'a> Parser<'a> {
     /// no `(` (`int(int)` is a syntax error at the `(`), and `a.b.c(int)`
     /// does.
     pub(in crate::parser) fn parse_function_with_argtypes(&mut self) -> Result<ObjectWithArgs> {
+        let (objname, takes_args) = self.read_function_name_with_argtypes()?;
+        match self.peek() {
+            Some(t) if t.kind == TokenKind::LParen => {
+                if !takes_args {
+                    return Err(self.syntax(Some(t)));
+                }
+                let (objfuncargs, copy) = self.read_twice(Self::parse_func_args)?;
+                Ok(ObjectWithArgs {
+                    objname,
+                    objargs: extract_arg_types(copy),
+                    objfuncargs,
+                    args_unspecified: false,
+                })
+            }
+            _ => Ok(ObjectWithArgs {
+                objname,
+                objargs: Vec::new(),
+                objfuncargs: Vec::new(),
+                args_unspecified: true,
+            }),
+        }
+    }
+
+    /// The name of a `function_with_argtypes`
+    /// ([`Parser::parse_function_with_argtypes`]), and whether a `(` may
+    /// follow it (a col_name keyword alone takes none). Its own frame, so
+    /// it is not under the argument types.
+    #[inline(never)]
+    fn read_function_name_with_argtypes(&mut self) -> Result<(Vec<Node>, bool)> {
         let Some(first) = self.peek() else {
             return Err(self.syntax(None));
         };
@@ -187,25 +243,7 @@ impl<'a> Parser<'a> {
         }
         match self.peek() {
             Some(t) if t.kind == TokenKind::LBracket => Err(self.syntax(Some(t))),
-            Some(t) if t.kind == TokenKind::LParen => {
-                if !(type_func || dotted) {
-                    return Err(self.syntax(Some(t)));
-                }
-                let objfuncargs = self.parse_func_args()?;
-                let objargs = extract_arg_types(&objfuncargs);
-                Ok(ObjectWithArgs {
-                    objname,
-                    objargs,
-                    objfuncargs,
-                    args_unspecified: false,
-                })
-            }
-            _ => Ok(ObjectWithArgs {
-                objname,
-                objargs: Vec::new(),
-                objfuncargs: Vec::new(),
-                args_unspecified: true,
-            }),
+            _ => Ok((objname, type_func || dotted)),
         }
     }
 
@@ -241,6 +279,25 @@ impl<'a> Parser<'a> {
         Ok(names)
     }
 
+    /// Run `read` at the cursor, then again from the same tokens and the
+    /// same parser state: two equal results, the second a copy of the
+    /// first that no `Clone` made (module doc). The cursor ends where the
+    /// first read left it. The tokens are read twice, never more: what
+    /// `read` reads (argument types) holds no signature, so these replays
+    /// never nest.
+    pub(in crate::parser) fn read_twice<T>(
+        &mut self,
+        read: impl Fn(&mut Self) -> Result<T>,
+    ) -> Result<(T, T)> {
+        let before = ReplayState::of(self);
+        let first = read(self)?;
+        let after = ReplayState::of(self);
+        before.restore(self);
+        let second = read(self)?;
+        after.restore(self);
+        Ok((first, second))
+    }
+
     /// `function_with_argtypes_list` (gram.y 8332): `ObjectWithArgs` nodes.
     pub(in crate::parser) fn parse_function_with_argtypes_list(&mut self) -> Result<Vec<Node>> {
         let mut list = vec![object_with_args_node(self.parse_function_with_argtypes()?)];
@@ -252,17 +309,69 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The levels a `func_arg`'s type charges ([`Parser::parse_func_arg`]),
+/// for the readers its type modifiers nest under: the statement's, the
+/// signature's (two reads, [`Parser::read_twice`]) and the argument's.
+/// Measured (aarch64 macOS, debug, 2026-12-28) with `JSON_ARRAY`, the
+/// heaviest operand per level here: under `COMMENT ON AGGREGATE`, the
+/// heaviest caller, a type modifier fits 210 levels on the 224 KiB
+/// canary (`COMMENT ON FUNCTION` 213), so 50 levels
+/// keep 4 to spare at `max_depth`
+/// (crates/pg-parser-oracle/tests/ddl_signature_stack.rs).
+pub(super) const ARG_TYPE_LEVELS: usize = 50;
+
+/// Push a `FunctionParameter` onto `out`, in its own frame: its `Node` is
+/// not under the next argument's type ([`Parser::parse_func_arg`]).
+#[inline(never)]
+fn push_param(out: &mut Vec<Node>, param: FunctionParameter) {
+    out.push(function_parameter_node(param));
+}
+
+/// The parser state a read leaves behind that a later read can see: what
+/// [`Parser::read_twice`] puts back before the replay and after it. The
+/// other fields are the depth and the context of the reader the cursor is
+/// in, which a read that returns has put back itself.
+struct ReplayState {
+    pos: usize,
+    height: usize,
+    assignment_copies: usize,
+    last_operand: (usize, usize),
+    last_cast: usize,
+}
+
+impl ReplayState {
+    fn of(parser: &Parser<'_>) -> Self {
+        Self {
+            pos: parser.pos,
+            height: parser.height,
+            assignment_copies: parser.assignment_copies,
+            last_operand: parser.last_operand,
+            last_cast: parser.last_cast,
+        }
+    }
+
+    fn restore(&self, parser: &mut Parser<'_>) {
+        parser.pos = self.pos;
+        parser.height = self.height;
+        parser.assignment_copies = self.assignment_copies;
+        parser.last_operand = self.last_operand;
+        parser.last_cast = self.last_cast;
+    }
+}
+
 /// `extractArgTypes` (gram.y 18785): the `argType` of every parameter
-/// whose mode is not `OUT` or `TABLE`, as `TypeName` nodes.
-pub(in crate::parser) fn extract_arg_types(params: &[Node]) -> Vec<Node> {
+/// whose mode is not `OUT` or `TABLE`, as `TypeName` nodes. It takes the
+/// parameters by value, a copy from [`Parser::read_twice`], and moves the
+/// types out of them: a deep type is never cloned (module doc).
+pub(in crate::parser) fn extract_arg_types(params: Vec<Node>) -> Vec<Node> {
     params
-        .iter()
-        .filter_map(|p| match &p.node {
+        .into_iter()
+        .filter_map(|p| match p.node {
             Some(node::Node::FunctionParameter(param))
                 if param.mode != i32::from(FunctionParameterMode::FuncParamOut)
                     && param.mode != i32::from(FunctionParameterMode::FuncParamTable) =>
             {
-                param.arg_type.clone().map(type_name_node)
+                param.arg_type.map(type_name_node)
             }
             _ => None,
         })

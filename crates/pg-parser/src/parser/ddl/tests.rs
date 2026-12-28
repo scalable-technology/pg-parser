@@ -991,11 +991,15 @@ fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// A deeply nested expression in a DDL context (a function argument's
 /// `DEFAULT`, a type modifier, a reloption's type) fails closed: Ok at
 /// `max_depth`, RecursionLimit past it, never a stack overflow, on a
-/// 256 KiB thread in a debug build.
+/// 256 KiB thread in a debug build. A function argument's type charges
+/// [`ARG_TYPE_LEVELS`] (parser/ddl/signature.rs), so its modifier's bound
+/// is that much lower.
 #[test]
 fn deep_expressions_in_ddl_fail_closed_on_a_small_stack() {
+    use super::signature::ARG_TYPE_LEVELS;
     let nest = |depth: usize| format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
-    for depth in [255, 256, 257, 100_000] {
+    let typmod_bound = 255 - ARG_TYPE_LEVELS;
+    for depth in [typmod_bound, typmod_bound + 1, 255, 256, 257, 100_000] {
         let default = format!("CREATE FUNCTION f(a int DEFAULT {})", nest(depth));
         let typmod = format!("DROP FUNCTION f(a t({}))", nest(depth));
         let reloption = format!("ALTER TABLE a SET (a = t({}))", nest(depth));
@@ -1010,9 +1014,10 @@ fn deep_expressions_in_ddl_fail_closed_on_a_small_stack() {
             [a, b, c]
         });
         for (i, result) in results.iter().enumerate() {
-            match (depth <= 255, result) {
+            let bound = if i == 1 { typmod_bound } else { 255 };
+            match (depth <= bound, result) {
                 (true, Ok(())) => {}
-                (_, Err(Error::RecursionLimit { limit: 256, .. })) if depth >= 256 => {}
+                (false, Err(Error::RecursionLimit { limit: 256, .. })) => {}
                 // The DEFAULT opens no level of its own, so 256 still fits.
                 (false, Ok(())) if depth == 256 && i == 0 => {}
                 _ => panic!("depth {depth}, case {i}: {result:?}"),
