@@ -16,7 +16,9 @@
 //!   `ON COMMIT`, `TABLESPACE`;
 //! - `CreateForeignTableStmt` (gram.y 5555): all four forms;
 //! - every `TableElement`, `TypedTableElement`, `ColConstraint` and
-//!   `TableConstraint` but `EXCLUDE`;
+//!   `TableConstraint`, `EXCLUDE` included;
+//! - every `part_elem` of a `PARTITION BY`: a column, a
+//!   `func_expr_windowless` and `'(' a_expr ')'`;
 //! - `AlterTableStmt` (gram.y 2081) with every `alter_table_cmd`,
 //!   `partition_cmd` and `index_partition_cmd`, and the `RenameStmt`,
 //!   `AlterObjectSchemaStmt` and `AlterObjectDependsStmt` forms of the
@@ -24,8 +26,7 @@
 //!   (parser/ddl/seqopt.rs). `ALTER SEQUENCE ... alter_table_cmds`
 //!   (parser/ddl/schema_obj.rs) reads its commands here too.
 //!
-//! **Unsupported** (fail closed): `EXCLUDE` constraints; a `PARTITION BY` element that is a function call
-//! (`func_expr_windowless`); `ALTER ... ALL IN TABLESPACE`.
+//! **Unsupported** (fail closed): `ALTER ... ALL IN TABLESPACE`.
 
 #[path = "table_alter.rs"]
 mod table_alter;
@@ -35,7 +36,6 @@ mod table_column;
 #[path = "table_tests.rs"]
 mod table_tests;
 
-use super::super::expr::starts_no_expression;
 use super::super::names::{is_col_id, is_non_reserved_word};
 use super::super::{is_keyword, offset_i32, Parser};
 use super::common::{keyword_id, node_of, range_var_node};
@@ -325,10 +325,11 @@ impl Parser<'_> {
                 })
             }
         };
-        self.expect_token(TokenKind::LParen)?;
+        let open = self.require_kind(TokenKind::LParen)?;
+        self.enter_levels(open, PARTITION_KEY_LEVELS)?;
         let mut part_params = Vec::new();
         loop {
-            part_params.push(self.table_part_elem()?);
+            self.table_part_elem(&mut part_params)?;
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
@@ -338,6 +339,7 @@ impl Parser<'_> {
                 t => return Err(self.syntax(t)),
             }
         }
+        self.depth -= PARTITION_KEY_LEVELS;
         Ok(Some(PartitionSpec {
             strategy: strategy.into(),
             part_params,
@@ -345,44 +347,25 @@ impl Parser<'_> {
         }))
     }
 
-    /// `part_elem` (gram.y 4513): `ColId opt_collate opt_qualified_name`
-    /// (`name`) or `'(' a_expr ')' opt_collate opt_qualified_name`
-    /// (`expr`, at the `(`). The third form, `func_expr_windowless
-    /// opt_collate opt_qualified_name`, is Unsupported: a `ColId` followed
-    /// by `(` or `.`, and every token that is neither a `ColId` nor `(`
-    /// (a function-like keyword such as `left` or `current_date`), but
-    /// what starts no expression at all (`,`, `)`, the end), the oracle's
-    /// syntax error there.
-    fn table_part_elem(&mut self) -> Result<Node> {
-        let Some(token) = self.peek() else {
-            return Err(self.syntax(None));
-        };
-        let location = offset_i32(token.span.start)?;
-        let mut elem = PartitionElem {
-            location,
-            ..PartitionElem::default()
-        };
-        if token.kind == TokenKind::LParen {
-            elem.expr = Some(self.parse_paren_a_expr()?);
-        } else if is_col_id(&token.kind)
-            && !self
-                .peek_nth(1)
-                .is_some_and(|t| matches!(t.kind, TokenKind::LParen | TokenKind::Dot))
-        {
-            elem.name = self.take_name(token)?;
-        } else if starts_no_expression(Some(token)) {
-            // `,`, `)` and the like start no `part_elem` form.
-            return Err(self.syntax(Some(token)));
-        } else {
-            return Err(self.unsupported(token, "partition key expression"));
-        }
+    /// `part_elem` (gram.y 4513) onto `out`: `ColId`,
+    /// `func_expr_windowless` or `'(' a_expr ')'`
+    /// ([`Parser::table_key_head`]: the `name`, or the `expr`), then
+    /// `opt_collate opt_qualified_name` (the operator class), at its first
+    /// token. Built on the heap and made a `Node` in [`push_part_elem`]:
+    /// this frame is under the key's expression (parser/ddl/mod.rs,
+    /// "Stack").
+    fn table_part_elem(&mut self, out: &mut Vec<Node>) -> Result<()> {
+        let mut elem = Box::<PartitionElem>::default();
+        elem.location = self.cursor_location()?;
+        self.table_key_head(&mut elem.name, &mut elem.expr)?;
         if self.eat_keyword(PgToken::Collate) {
             elem.collation = self.parse_any_name_nodes()?;
         }
         if self.peek().is_some_and(|t| is_col_id(&t.kind)) {
             elem.opclass = self.parse_any_name_nodes()?;
         }
-        Ok(node_of(node::Node::PartitionElem(Box::new(elem))))
+        push_part_elem(out, elem);
+        Ok(())
     }
 
     /// `PartitionBoundSpec` (gram.y 3103) at the cursor:
@@ -502,9 +485,23 @@ impl Parser<'_> {
     }
 }
 
+/// The levels a `PARTITION BY` key list charges at its `(`, for the
+/// `CREATE TABLE` readers its expressions nest under. Measured (aarch64
+/// macOS, debug, 2026-12-28) with `JSON_SCALAR`, the heaviest operand per
+/// level (about 845 bytes): a key expression fits 249 levels on the
+/// 224 KiB canary, so 11 levels keep 4 to spare at `max_depth`.
+const PARTITION_KEY_LEVELS: usize = 11;
+
 #[inline(never)]
 fn create_table_node(stmt: Box<CreateStmt>) -> Node {
     node_of(node::Node::CreateStmt(*stmt))
+}
+
+/// Push a `PartitionElem` onto `out`, in its own frame (see
+/// [`Parser::table_part_elem`]).
+#[inline(never)]
+fn push_part_elem(out: &mut Vec<Node>, elem: Box<PartitionElem>) {
+    out.push(node_of(node::Node::PartitionElem(elem)));
 }
 
 /// A tree location back to a byte offset (for an error at it).
