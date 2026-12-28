@@ -151,9 +151,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// A parameter's `func_type`: a `func_arg`'s or a `table_func_column`'s
-    /// (parser/ddl/routine_function.rs). It charges [`ARG_TYPE_LEVELS`] for
-    /// the readers its type modifiers nest under.
+    /// A routine's `func_type`: a `func_arg`'s, a `table_func_column`'s, or a
+    /// `RETURNS` return type's (parser/ddl/routine_function.rs). It charges
+    /// [`ARG_TYPE_LEVELS`] for the readers its type modifiers nest under.
     pub(in crate::parser) fn parse_arg_type(&mut self) -> Result<TypeName> {
         let Some(at) = self.peek() else {
             return Err(self.syntax(None));

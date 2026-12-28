@@ -154,7 +154,7 @@ impl<'a> Parser<'a> {
                     stmt.return_type = Some(table_func_type_name(copy, location));
                     stmt.parameters.extend(columns);
                 }
-                _ => stmt.return_type = Some(self.parse_func_type()?),
+                _ => stmt.return_type = Some(self.parse_arg_type()?),
             }
         }
         stmt.options = self.parse_createfunc_opt_list()?;
