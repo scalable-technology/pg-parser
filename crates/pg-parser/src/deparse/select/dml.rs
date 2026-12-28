@@ -1,4 +1,4 @@
-//! Writes can appear as CTE bodies in a raw SELECT.
+//! Raw INSERT, UPDATE, DELETE, and MERGE statements, including CTE bodies.
 
 use super::{ident, node_ref, unsupported, Render};
 use crate::error::Result;

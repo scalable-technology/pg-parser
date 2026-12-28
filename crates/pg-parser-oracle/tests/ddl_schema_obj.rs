@@ -165,8 +165,6 @@ fn schema_obj_trees_match_the_oracle() {
 #[test]
 fn unbuilt_schema_obj_forms_are_unsupported() {
     for (sql, offset) in [
-        ("CREATE SCHEMA a CREATE TABLE t (a int)", 16),
-        ("CREATE SCHEMA a GRANT SELECT ON t TO r", 16),
         ("CREATE DOMAIN d int UNIQUE", 20),
         ("CREATE DOMAIN d AS int CONSTRAINT c PRIMARY KEY", 36),
         ("CREATE DOMAIN d int NOT NULL REFERENCES t", 29),

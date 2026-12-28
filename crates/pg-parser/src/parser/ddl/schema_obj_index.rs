@@ -101,6 +101,12 @@ impl Parser<'_> {
     /// `IndexStmt` (gram.y 8093) after `CREATE` (the cursor at `UNIQUE` or
     /// `INDEX`; the caller checked the `CREATE` head).
     pub(in crate::parser) fn parse_index_stmt(&mut self) -> Result<Node> {
+        let stmt = self.parse_index_stmt_inner();
+        self.finished(stmt)
+    }
+
+    /// `IndexStmt` without consuming a schema element that follows it.
+    pub(in crate::parser::ddl) fn parse_index_stmt_inner(&mut self) -> Result<Node> {
         let unique = self.eat_keyword(PgToken::Unique);
         self.expect_kw(PgToken::Index)?;
         let concurrent = self.eat_keyword(PgToken::Concurrently);
@@ -136,14 +142,13 @@ impl Parser<'_> {
         };
         let where_clause = if self.eat_keyword(PgToken::Where) {
             let expr = self.parse_expr()?;
-            if !self.at_stmt_end() {
+            if !self.at_stmt_end() && !self.at_schema_element_start() {
                 return Err(self.expr_follow_error(self.peek()));
             }
             Some(expr)
         } else {
             None
         };
-        self.finish_stmt()?;
         Ok(node_of(node::Node::IndexStmt(Box::new(IndexStmt {
             idxname,
             relation: Some(relation),

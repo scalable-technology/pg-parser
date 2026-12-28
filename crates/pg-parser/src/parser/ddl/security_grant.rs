@@ -63,9 +63,15 @@ impl<'a> Parser<'a> {
     /// takes a drop behavior (the oracle: `GRANT SELECT ON t TO b CASCADE`
     /// at `CASCADE`).
     pub(in crate::parser) fn parse_grant_stmt(&mut self) -> Result<Node> {
+        let stmt = self.parse_grant_stmt_inner(false);
+        self.finished(stmt)
+    }
+
+    /// In `schema_stmt`, only privileges are allowed, never role membership.
+    pub(in crate::parser::ddl) fn parse_grant_stmt_inner(&mut self, schema: bool) -> Result<Node> {
         self.bump();
         let (privileges, all) = self.parse_privileges()?;
-        if !all && self.eat_keyword(PgToken::To) {
+        if !schema && !all && self.eat_keyword(PgToken::To) {
             let grantee_roles = self.parse_role_list()?;
             let opt = if self.eat_keyword(PgToken::With) {
                 self.parse_grant_role_opt_list()?
@@ -73,7 +79,6 @@ impl<'a> Parser<'a> {
                 Vec::new()
             };
             let grantor = self.parse_opt_granted_by()?;
-            self.finish_stmt()?;
             return Ok(grant_role_node(GrantRoleStmt {
                 granted_roles: privileges,
                 grantee_roles,
@@ -89,7 +94,6 @@ impl<'a> Parser<'a> {
         let grantees = self.parse_grantee_list()?;
         let grant_option = self.parse_opt_grant_grant_option()?;
         let grantor = self.parse_opt_granted_by()?;
-        self.finish_stmt()?;
         Ok(grant_node(grant_stmt(
             true,
             privileges,

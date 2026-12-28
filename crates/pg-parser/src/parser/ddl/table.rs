@@ -93,13 +93,26 @@ impl Parser<'_> {
         self.expect_kw(PgToken::Table)?;
         let (relation, if_not_exists) = self.read_table_target(head.persistence.unwrap_or("p"))?;
         if self.at_regular_table_body() {
-            return self
+            let stmt = self
                 .table_create_stmt(relation, if_not_exists)
                 .map(create_table_node);
+            return self.finished(stmt);
         }
         let stmt = self.read_create_table_as(relation, if_not_exists)?;
         self.finish_stmt()?;
         Ok(*stmt)
+    }
+
+    /// Only `CreateStmt`, without CTAS or a statement-end check.
+    #[inline(never)]
+    pub(in crate::parser::ddl) fn parse_create_table_inner(
+        &mut self,
+        persistence: &str,
+    ) -> Result<Node> {
+        self.expect_kw(PgToken::Table)?;
+        let (relation, if_not_exists) = self.read_table_target(persistence)?;
+        self.table_create_stmt(relation, if_not_exists)
+            .map(create_table_node)
     }
 
     /// `CreateStmt` (gram.y 3568) after `CREATE OptTemp TABLE`, with
@@ -158,7 +171,7 @@ impl Parser<'_> {
 
     /// `OptPartitionSpec table_access_method_clause OptWith
     /// OnCommitOption OptTableSpace` after a `CreateStmt`'s elements, into
-    /// `stmt`, then the end of the statement.
+    /// `stmt`. The caller checks what may follow it.
     #[inline(never)]
     fn table_create_stmt_tail(&mut self, stmt: &mut CreateStmt) -> Result<()> {
         stmt.partspec = self.table_opt_partition_spec()?;
@@ -168,7 +181,7 @@ impl Parser<'_> {
         if self.eat_keyword(PgToken::Tablespace) {
             stmt.tablespacename = self.parse_col_id()?;
         }
-        self.finish_stmt()
+        Ok(())
     }
 
     /// A regular table starts with `OF`, `PARTITION OF`, or a list of table

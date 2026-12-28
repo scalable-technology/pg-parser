@@ -1,4 +1,4 @@
-//! Render raw PostgreSQL 17 SELECT statements, expressions, and type names.
+//! Render raw PostgreSQL 17 SELECT and DML statements, expressions, and type names.
 
 #[path = "select/dml.rs"]
 mod dml;
@@ -16,7 +16,7 @@ use crate::{NodeEnum, NodeRef};
 // work stack lets us accept deep trees supplied by the PG17 oracle as well.
 const MAX_DEPTH: usize = 1024;
 
-/// Render a sequence of raw SELECT statements as PostgreSQL SQL.
+/// Render raw SELECT, INSERT, UPDATE, DELETE, and MERGE statements as PostgreSQL SQL.
 ///
 /// # Errors
 ///
@@ -30,7 +30,14 @@ pub fn deparse(protobuf: &ParseResult) -> Result<String> {
             .as_deref()
             .ok_or_else(|| unsupported("missing raw statement"))?;
         let root = node_ref(node)?;
-        if !matches!(root, NodeRef::SelectStmt(_)) {
+        if !matches!(
+            root,
+            NodeRef::SelectStmt(_)
+                | NodeRef::InsertStmt(_)
+                | NodeRef::UpdateStmt(_)
+                | NodeRef::DeleteStmt(_)
+                | NodeRef::MergeStmt(_)
+        ) {
             return Err(unsupported("deparse statement kind"));
         }
         if !sql.is_empty() {
@@ -56,7 +63,7 @@ impl ParseResult {
 }
 
 impl Node {
-    /// Render this raw SELECT, expression, or type name as PostgreSQL SQL.
+    /// Render this raw SELECT, DML statement, expression, or type name as PostgreSQL SQL.
     pub fn deparse(&self) -> Result<String> {
         self.node
             .as_ref()
@@ -66,14 +73,8 @@ impl Node {
 }
 
 impl NodeEnum {
-    /// Render this raw SELECT, expression, or type name as PostgreSQL SQL.
+    /// Render this raw SELECT, DML statement, expression, or type name as PostgreSQL SQL.
     pub fn deparse(&self) -> Result<String> {
-        if matches!(
-            self,
-            Self::InsertStmt(_) | Self::UpdateStmt(_) | Self::DeleteStmt(_) | Self::MergeStmt(_)
-        ) {
-            return Err(unsupported("write statement outside a SELECT CTE"));
-        }
         let mut sql = String::new();
         render(self.to_ref(), MAX_DEPTH, &mut sql)?;
         Ok(sql)
@@ -262,7 +263,19 @@ impl<'a> Render<'a> {
                 r.reference(group.to_ref());
                 Ok(())
             } else {
-                r.value(node)
+                // At group-item level, a bare CUBE/ROLLUP call is a grouping
+                // set. Parenthesize ordinary calls and compound expressions.
+                let grouping_call = matches!(node_ref(node)?, NodeRef::FuncCall(call)
+                    if matches!(call.funcname.as_slice(), [Node { node: Some(NodeEnum::String(name)) }]
+                        if matches!(name.sval.as_str(), "cube" | "rollup")));
+                if grouping_call {
+                    r.text("(");
+                }
+                r.expr(node)?;
+                if grouping_call {
+                    r.text(")");
+                }
+                Ok(())
             }
         })
     }
@@ -312,6 +325,16 @@ impl<'a> Render<'a> {
     fn ident(&mut self, name: &str) -> Result<()> {
         self.owned(ident::quote_identifier(name)?);
         Ok(())
+    }
+
+    fn window_reference(&mut self, name: &str) -> Result<()> {
+        // These unreserved words start clauses inside a window specification.
+        if matches!(name, "partition" | "range" | "rows" | "groups") {
+            self.owned(format!("\"{name}\""));
+            Ok(())
+        } else {
+            self.ident(name)
+        }
     }
 
     fn literal(&mut self, value: &str) -> Result<()> {

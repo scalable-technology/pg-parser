@@ -5,7 +5,7 @@
 //! `UNLISTEN`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, `TRUNCATE`, `LOCK`,
 //! `VACUUM`, `ANALYZE`, `COMMENT ON`, `DEALLOCATE`, `CLOSE`, `FETCH`,
 //! `MOVE`, `REINDEX`, `CLUSTER`, `ALTER SYSTEM`, `EXPLAIN`, `PREPARE`,
-//! and `EXECUTE`.
+//! `EXECUTE`, and `DECLARE CURSOR`.
 //!
 //! Built (M4a-0): `DISCARD` (gram.y 2033), `RESET` (gram.y 1890) and the
 //! generic `SET` (gram.y 1617, parser/ddl/set.rs). Built (M4a-1): every
@@ -19,6 +19,8 @@
 
 #[path = "utility_comment.rs"]
 mod comment;
+#[path = "utility_cursor.rs"]
+mod cursor;
 #[path = "utility_maint.rs"]
 mod maint;
 #[path = "utility_misc.rs"]
@@ -85,6 +87,7 @@ impl<'a> Parser<'a> {
             Some(PgToken::Show) => self.parse_variable_show_stmt(),
             Some(PgToken::Alter) => self.parse_alter_system_stmt(),
             Some(PgToken::Explain) => self.parse_explain_stmt(),
+            Some(PgToken::Declare) => self.parse_declare_cursor_stmt(),
             Some(PgToken::Execute) => self.parse_execute_stmt(),
             Some(PgToken::Prepare)
                 if keyword_id(self.peek_nth(1)) != Some(PgToken::Transaction)

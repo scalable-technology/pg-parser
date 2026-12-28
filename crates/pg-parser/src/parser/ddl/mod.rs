@@ -186,6 +186,7 @@ impl<'a> Parser<'a> {
             | PgToken::Reindex
             | PgToken::Cluster
             | PgToken::Explain
+            | PgToken::Declare
             | PgToken::Prepare
             | PgToken::Execute => Some(Family::Utility),
             _ => None,
