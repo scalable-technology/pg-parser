@@ -114,6 +114,7 @@ use self::select::SELECT_CLAUSES;
 use crate::error::{Error, Result};
 use crate::lexer::{tokenize_with_comments, Token, TokenKind};
 use crate::lookahead;
+use crate::nodes::Context;
 use crate::protobuf::{self, Node, RawStmt, Token as PgToken};
 use crate::values::{escapes, strings, unicode};
 use crate::PG_VERSION_NUM;
@@ -125,9 +126,8 @@ use crate::PG_VERSION_NUM;
 /// the same as with pg_query. Render it back to SQL with
 /// [`deparse`](Self::deparse) (Unsupported until Milestone 6).
 ///
-/// The struct is `#[non_exhaustive]`: fields such as pg_query's table and
-/// function lists are added later without a breaking change. So code outside
-/// this crate reads the fields but cannot build the struct with a literal:
+/// Use [`ParseResult::new`] to wrap an existing tree. Code outside this crate
+/// cannot build the non-exhaustive struct with a literal:
 ///
 /// ```compile_fail,E0639
 /// let _ = pg_parser::ParseResult {
@@ -135,10 +135,123 @@ use crate::PG_VERSION_NUM;
 /// };
 /// ```
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ParseResult {
     /// The `pg_query.proto` parse tree.
     pub protobuf: protobuf::ParseResult,
+}
+
+impl ParseResult {
+    /// Wrap an existing raw parse tree.
+    ///
+    /// The second argument accepts the stderr string used by pg_query 6.1.1.
+    /// This wrapper keeps only the tree.
+    ///
+    /// ```
+    /// let tree = pg_parser::parse("SELECT 1")?.protobuf;
+    /// let result = pg_parser::ParseResult::new(tree, String::new());
+    /// assert_eq!(result.protobuf.stmts.len(), 1);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn new(protobuf: protobuf::ParseResult, _stderr: String) -> Self {
+        Self { protobuf }
+    }
+
+    /// Return the distinct table names reported by pg_query 6.1.1, in sorted order.
+    ///
+    /// The reference walk visits a subset of the tree and skips names matching a
+    /// common table expression it has already visited.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("SELECT * FROM public.items")?;
+    /// assert_eq!(result.tables(), ["public.items"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn tables(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).tables(None)
+    }
+
+    /// Return the distinct tables read in the reference walker’s SELECT context, in sorted order.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("UPDATE dst SET x = src.x FROM src")?;
+    /// assert_eq!(result.select_tables(), ["src"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn select_tables(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).tables(Some(Context::Select))
+    }
+
+    /// Return the distinct tables modified by DML, in sorted order.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("UPDATE dst SET x = src.x FROM src")?;
+    /// assert_eq!(result.dml_tables(), ["dst"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn dml_tables(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).tables(Some(Context::DML))
+    }
+
+    /// Return the distinct tables reported in a DDL context, in sorted order.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("DROP TABLE public.items")?;
+    /// assert_eq!(result.ddl_tables(), ["public.items"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn ddl_tables(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).tables(Some(Context::DDL))
+    }
+
+    /// Return the distinct common table expression names, in sorted order.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("WITH src AS (SELECT 1) SELECT * FROM src")?;
+    /// assert_eq!(result.cte_names(), ["src"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn cte_names(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).ctes()
+    }
+
+    /// Return the distinct function names reported by pg_query 6.1.1, in sorted order.
+    ///
+    /// The reference walk visits a subset of the tree.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("SELECT util.f(1)")?;
+    /// assert_eq!(result.functions(), ["util.f"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn functions(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).functions(None)
+    }
+
+    /// Return the distinct function names from calls, in sorted order.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("CALL util.f(1)")?;
+    /// assert_eq!(result.call_functions(), ["util.f"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn call_functions(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).functions(Some(Context::Call))
+    }
+
+    /// Return the distinct function names from DDL, in sorted order.
+    ///
+    /// The reference uses the first part of a qualified DDL function name.
+    ///
+    /// ```
+    /// let result = pg_parser::parse("DROP FUNCTION util.f()")?;
+    /// assert_eq!(result.ddl_functions(), ["util"]);
+    /// # Ok::<(), pg_parser::Error>(())
+    /// ```
+    pub fn ddl_functions(&self) -> Vec<String> {
+        crate::compat::references(&self.protobuf).functions(Some(Context::DDL))
+    }
 }
 
 /// Configuration options for [`parse_with_options`].
