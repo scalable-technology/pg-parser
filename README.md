@@ -19,8 +19,8 @@ every change. Grammar it does not build yet, mostly long-tail DDL, returns
 Every faithful PostgreSQL parser for Rust today wraps `libpg_query`, about
 200,000 lines of C extracted from PostgreSQL. That brings a C toolchain and
 `libclang` to every build, makes `wasm32-unknown-unknown` and static or
-cross-compiled targets hard, and runs C on untrusted SQL. `pg-parser` keeps
-PostgreSQL's exact behaviour and drops the C.
+cross-compiled targets hard, and runs C on untrusted SQL. `pg-parser` matches
+the patched `libpg_query` reference on supported constructs and drops the C.
 
 ## Usage
 
