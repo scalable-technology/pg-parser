@@ -121,10 +121,22 @@ What v0.1.0 does not do yet:
   removes the four source-position fields (`location`, `stmt_location`,
   `stmt_len` and `name_location`) from both trees. The text can differ from
   `pg_query::deparse`.
-- **Benchmarks.** No throughput numbers against `libpg_query` are published
-  yet. They are a gate for the v0.1.0 release.
 - **pg_query helpers** such as `normalize`, `fingerprint` and the table and
   function lists are not built.
+
+## Benchmarks
+
+On an Apple M5, `pg-parser` reached **308,287 statements/s** versus
+**57,299 statements/s** for `pg_query` 6.1.1 (**5.38×** as fast) on PostgreSQL
+17.4 regress statements that both accepted. It scanned at **128.13 MB/s**
+versus **30.31 MB/s**. The C parser-based splitter was **2.53×** as fast as Rust.
+
+```sh
+cargo run --release -p pg-parser-oracle -- bench --iterations 20 corpus/
+```
+
+See the [full results and reproduction steps](docs/BENCHMARKS.md) for both
+corpora, latency, and WASM release library sizes.
 
 ## Verification
 
