@@ -1,9 +1,11 @@
 # pg-parser
 
 A pure-Rust PostgreSQL 17 SQL lexer, statement splitter, SQL parser, PL/pgSQL
-parser and deparser. It returns the same tokens, statements and parse trees as
-`libpg_query` (PostgreSQL 17.4, through the `pg_query` 6.1.1 crate), and a
-differential oracle checks that on every change.
+parser and deparser. For each construct it supports, it returns the same
+tokens, statements and parse trees as `libpg_query` 17-6.1.0 (PostgreSQL 17.4,
+through the `pg_query` 6.1.1 crate), and a differential oracle checks that on
+every change. Grammar it does not build yet, mostly long-tail DDL, returns
+`Error::Unsupported` and never a tree.
 
 - No C, no `build.rs`, no `bindgen`. The crate is `#![forbid(unsafe_code)]`.
 - Builds for `wasm32-unknown-unknown`, with and without default features.
@@ -93,14 +95,19 @@ Measured on this repository's `main` with the oracle, `pg-parser-oracle check`:
 
 | Corpus | Mode | Result |
 | --- | --- | --- |
-| PostgreSQL 17.4 regress suite (222 files, psql commands stripped) | `parse` | 25,194 of 25,392 statements equal, 198 `Unsupported`, 0 mismatch, 0 fail-open |
+| PostgreSQL 17.4 regress suite (222 UTF-8 files, psql commands stripped) | `parse` | 25,194 of 25,392 units equal, 198 `Unsupported`, 0 mismatch, 0 fail-open |
 | | `scan`, `split` | 222/222 files equal |
-| | `plpgsql` | 172/222 files equal; in the other 48, the first difference is an `Unsupported` rejection |
+| | `plpgsql` | 172/222 files equal; 48 first differ at an `Unsupported` rejection; in 2, `libpg_query` aborts, so there is no reference |
 | In-repo corpus (`corpus/`) | `parse` | 6,051 of 6,054 units equal, 3 at the depth limit, 0 mismatch, 0 fail-open |
 
 "Fail-open" means the reference rejects input that pg-parser accepts. A
 mismatch is a different tree. Both are security bugs here, and the oracle
-counts both. [docs/PG17_REGRESS_BASELINE.md](docs/PG17_REGRESS_BASELINE.md)
+counts both. A `parse` unit is one statement of
+`pg_query::split_with_parser`. If the oracle rejects a whole file (65 regress
+files hold a deliberate syntax error or a psql variable), that file is one
+unit. The 2 aborts are `CREATE FUNCTION` and `CREATE PROCEDURE` with no `AS`
+clause, where `pg_query::parse_plpgsql` fails an assertion (O1 in the baseline;
+pg-parser returns an error). [docs/PG17_REGRESS_BASELINE.md](docs/PG17_REGRESS_BASELINE.md)
 has the method, the psql filter and the statement-level tables.
 
 What v0.1.0 does not do yet:
@@ -109,8 +116,13 @@ What v0.1.0 does not do yet:
   `Error::Unsupported`. It fails closed: it never returns a tree.
 - **`deparse`** renders `SELECT` (with CTEs, joins, set operations and
   windows), expressions and type names. `INSERT`, `UPDATE`, `DELETE`, `MERGE`
-  and DDL return `Error::Unsupported`. The output parses back to the same
-  tree, but its text can differ from `pg_query::deparse`.
+  and DDL return `Error::Unsupported`. The oracle reparses the output with
+  `libpg_query` and compares the tree to the original. Before it compares, it
+  removes the four source-position fields (`location`, `stmt_location`,
+  `stmt_len` and `name_location`) from both trees. The text can differ from
+  `pg_query::deparse`.
+- **Benchmarks.** No throughput numbers against `libpg_query` are published
+  yet. They are a gate for the v0.1.0 release.
 - **pg_query helpers** such as `normalize`, `fingerprint` and the table and
   function lists are not built.
 
