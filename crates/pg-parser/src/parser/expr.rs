@@ -79,10 +79,14 @@ pub(super) fn class(token: &Token) -> Class {
 /// is unused in the core SQL grammar, and so will always provoke parse
 /// errors"), so it is a syntax error wherever it is (`SELECT a..b`,
 /// `SELECT 1..2`, `SELECT (a..b)`).
+///
+/// A bare `:` does not continue an expression. An enclosing array slice
+/// or SQL/JSON key-value pair consumes its separator before this error
+/// check (`a[1:2]`, `JSON_OBJECT('a': 1)`).
 pub(super) fn ends_expression(token: &Token) -> bool {
     match class(token) {
         Class::Number | Class::BitString | Class::Name | Class::String | Class::Param => true,
-        Class::Other => token.kind == TokenKind::DotDot,
+        Class::Other => matches!(token.kind, TokenKind::DotDot | TokenKind::Colon),
     }
 }
 
@@ -279,7 +283,7 @@ fn c_expr_start(tokens: &[Token]) -> Option<CExpr> {
 }
 
 /// Tokens that start no `a_expr` and are no `WHEN`: the end of input, `;`,
-/// `,`, `)`, `]`, `.` and `::`. FIRST(`a_expr`) holds names, keywords,
+/// `,`, `)`, `]`, `.`, `:` and `::`. FIRST(`a_expr`) holds names, keywords,
 /// constants, `PARAM`, `(` and prefix operators only; each of these tokens
 /// closes or continues something, and none opens an expression.
 pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
@@ -291,6 +295,7 @@ pub(super) fn starts_no_expression(token: Option<&Token>) -> bool {
                 | TokenKind::RParen
                 | TokenKind::RBracket
                 | TokenKind::Dot
+                | TokenKind::Colon
                 | TokenKind::Typecast
         )
     })
@@ -406,9 +411,9 @@ impl Parser<'_> {
     ///
     /// At the start of an expression the oracle rejects `,` (`SELECT ,1`,
     /// `SELECT (,1)`), `;` (`SELECT 1,;`, `SELECT (;`), `)` (`SELECT )`,
-    /// `SELECT ()`), the end of input (`SELECT 1,`, `SELECT (`) and three
-    /// `_LA` tokens that gram.y has only after something else, so they start
-    /// no expression and no clause after `SELECT`: `NULLS_LA` in
+    /// `SELECT ()`), `:` (`SELECT :var`) and the end of input (`SELECT 1,`,
+    /// `SELECT (`). Three `_LA` tokens start no expression or clause after
+    /// `SELECT`, since gram.y has them only after something else: `NULLS_LA` in
     /// `opt_nulls_order`, after a sort key (`SELECT nulls first`,
     /// `SELECT (nulls first)`); `WITHOUT_LA` in `opt_timezone`, after `TIME`
     /// or `TIMESTAMP` (`SELECT without time zone`); `FORMAT_LA` in
@@ -490,9 +495,11 @@ impl Parser<'_> {
                 }],
                 location,
             }),
-            TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen | TokenKind::DotDot => {
-                return Err(self.syntax(Some(token)));
-            }
+            TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::RParen
+            | TokenKind::DotDot
+            | TokenKind::Colon => return Err(self.syntax(Some(token))),
             _ => return Err(self.expression_start_error(token)),
         };
         self.bump();
