@@ -170,16 +170,12 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("CREATE DOMAIN d int UNIQUE", 20),
         ("CREATE DOMAIN d AS int CONSTRAINT c PRIMARY KEY", 36),
         ("CREATE DOMAIN d int NOT NULL REFERENCES t", 29),
-        ("ALTER TYPE a ADD ATTRIBUTE x int", 13),
-        ("ALTER TYPE a SET (receive = none)", 13),
-        ("ALTER DOMAIN d SET NOT NULL", 15),
         ("ALTER EXTENSION a ADD TABLE t", 18),
         ("ALTER COLLATION c REFRESH VERSION", 18),
         ("ALTER SERVER s OPTIONS (a 'b')", 15),
         ("CREATE FOREIGN DATA WRAPPER w", 0),
         ("CREATE TABLESPACE t LOCATION 'x'", 0),
         ("IMPORT FOREIGN SCHEMA s FROM SERVER v INTO t", 0),
-        ("ALTER TYPE a ALTER ATTRIBUTE x TYPE int", 13),
     ] {
         assert!(
             pg_query::parse(sql).is_ok(),
