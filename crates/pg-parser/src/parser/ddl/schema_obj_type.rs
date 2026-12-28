@@ -1,28 +1,46 @@
 //! Types and domains: `CREATE TYPE` (gram.y `DefineStmt` 6271 to 6320:
 //! shell, base type `definition`, `AS ENUM`, `AS RANGE`, composite `AS
-//! (...)`), `ALTER TYPE` (`AlterEnumStmt` 6464, `RENAME ATTRIBUTE`, and
-//! `RENAME TO` / `OWNER TO` / `SET SCHEMA`), `CREATE DOMAIN` (11509) with
-//! its `COLLATE`, `NOT NULL`, `NULL`, `CHECK`, `DEFAULT` and constraint
-//! attributes, and `ALTER DOMAIN ... RENAME TO | OWNER TO | SET SCHEMA`.
-//!
-//! Not built (Unsupported): a domain's `UNIQUE`, `PRIMARY KEY`,
-//! `REFERENCES` and `GENERATED`, `ALTER TYPE ... ADD|DROP|ALTER
-//! ATTRIBUTE` and `SET (...)`, and the other `ALTER DOMAIN` forms.
+//! (...)`), `ALTER TYPE` (enum values, composite attributes, base type
+//! properties and catalog changes), `CREATE DOMAIN` (11509) with
+//! `COLLATE`, `NOT NULL`, `NULL`, `CHECK`, `DEFAULT` and constraint
+//! attributes, and `ALTER DOMAIN` (11522).
 
 use super::super::super::names::is_col_id;
 use super::super::super::{offset_i32, Parser};
 use super::super::common::{
-    keyword_id, node_of, range_var_from_any_name, rename_node, rename_stmt, string_node,
-    AlterTarget, ALL_FORMS,
+    keyword_id, list_node, node_of, range_var_from_any_name, rename_node, rename_stmt, string_node,
+    AlterForms, AlterTarget, CasTakes, ALL_FORMS,
 };
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, AlterEnumStmt, CollateClause, ColumnDef, CompositeTypeStmt, CreateDomainStmt,
-    CreateEnumStmt, CreateRangeStmt, DefineStmt, Node, ObjectType, RenameStmt, Token as PgToken,
+    node, AlterDomainStmt, AlterEnumStmt, AlterTableCmd, AlterTableStmt, AlterTableType,
+    AlterTypeStmt, CollateClause, ColumnDef, CompositeTypeStmt, ConstrType, Constraint,
+    CreateDomainStmt, CreateEnumStmt, CreateRangeStmt, DefineStmt, DropBehavior, Node, ObjectType,
+    RenameStmt, Token as PgToken,
+};
+
+// Both objects' remaining ALTER forms are fully covered here.
+const CATALOG_FORMS: AlterForms = AlterForms {
+    only: true,
+    ..ALL_FORMS
 };
 
 impl Parser<'_> {
+    /// These ALTER productions are complete. Shared readers can leave a
+    /// malformed token as Unsupported when their caller may take more
+    /// syntax. Report it as Syntax here, at the original token.
+    #[cold]
+    fn type_domain_syntax(&self, error: Error) -> Error {
+        let Error::Unsupported { offset, .. } = error else {
+            return error;
+        };
+        match self.tokens.binary_search_by_key(&offset, |t| t.span.start) {
+            Ok(at) => self.syntax(self.tokens.get(at)),
+            Err(_) => error,
+        }
+    }
+
     /// An `any_name` at the cursor, its names as values, the location of
     /// its first name and that name's byte offset.
     fn parse_any_name_located(&mut self) -> Result<(Vec<String>, i32, usize)> {
@@ -130,29 +148,29 @@ impl Parser<'_> {
     /// `TableFuncElement: ColId Typename opt_collate_clause` (gram.y
     /// 13946): a `ColumnDef` at the `ColId`, `is_local`.
     fn parse_table_func_element(&mut self) -> Result<Node> {
-        let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
+        let location = self.cursor_location()?;
         let colname = self.parse_col_id()?;
-        let type_name = self.parse_typename()?;
-        let coll_clause = match self.peek() {
-            Some(t) if keyword_id(Some(t)) == Some(PgToken::Collate) => {
-                self.bump();
-                let collname = self.parse_any_name_nodes()?;
-                Some(Box::new(CollateClause {
-                    arg: None,
-                    collname,
-                    location: offset_i32(t.span.start)?,
-                }))
-            }
-            _ => None,
-        };
-        Ok(node_of(node::Node::ColumnDef(Box::new(ColumnDef {
-            colname,
-            type_name: Some(type_name),
-            is_local: true,
-            coll_clause,
-            location,
-            ..ColumnDef::default()
-        }))))
+        let mut def = self.parse_attribute_type(location)?;
+        def.colname = colname;
+        def.is_local = true;
+        Ok(node_of(node::Node::ColumnDef(def)))
+    }
+
+    /// `Typename opt_collate_clause`, shared by ADD and ALTER ATTRIBUTE.
+    #[inline(never)]
+    fn parse_attribute_type(&mut self, location: i32) -> Result<Box<ColumnDef>> {
+        let mut def = Box::<ColumnDef>::default();
+        def.location = location;
+        def.type_name = Some(self.parse_typename()?);
+        let collate_location = self.cursor_location()?;
+        if self.eat_keyword(PgToken::Collate) {
+            def.coll_clause = Some(Box::new(CollateClause {
+                arg: None,
+                collname: self.parse_any_name_nodes()?,
+                location: collate_location,
+            }));
+        }
+        Ok(def)
     }
 
     /// `ALTER TYPE any_name ...` (the cursor past `TYPE`):
@@ -166,10 +184,15 @@ impl Parser<'_> {
     ///   `OBJECT_TYPE`);
     /// - `RENAME TO`, `OWNER TO`, `SET SCHEMA`
     ///   ([`Parser::parse_alter_forms`]).
-    ///
-    /// `ADD|DROP|ALTER ATTRIBUTE` (`alter_type_cmds`) and `SET (...)` are
-    /// Unsupported.
+    /// - `ADD|DROP|ALTER ATTRIBUTE` commands (gram.y 3222);
+    /// - `SET (operator_def_list)` (gram.y 10273).
     pub(in crate::parser) fn parse_alter_type(&mut self) -> Result<Node> {
+        self.parse_alter_type_form()
+            .map_err(|error| self.type_domain_syntax(error))
+    }
+
+    #[inline(never)]
+    fn parse_alter_type_form(&mut self) -> Result<Node> {
         let (names, location, offset) = self.parse_any_name_located()?;
         let first = keyword_id(self.peek());
         let second = keyword_id(self.peek_nth(1));
@@ -238,13 +261,86 @@ impl Parser<'_> {
                     ..rename_stmt(ObjectType::ObjectAttribute, newname)
                 }));
             }
+            (Some(PgToken::AddP | PgToken::Drop | PgToken::Alter), Some(PgToken::Attribute)) => {
+                return self.parse_alter_composite_type(&names, location, offset);
+            }
+            (Some(PgToken::Set), _)
+                if self
+                    .peek_nth(1)
+                    .is_some_and(|t| t.kind == TokenKind::LParen) =>
+            {
+                self.bump();
+                node::Node::AlterTypeStmt(AlterTypeStmt {
+                    type_name: type_name(),
+                    options: self.parse_operator_def_list()?,
+                })
+            }
             _ => {
                 let target = AlterTarget::AnyName(type_name());
-                return self.parse_alter_forms(ObjectType::ObjectType, target, ALL_FORMS);
+                return self.parse_alter_forms(ObjectType::ObjectType, target, CATALOG_FORMS);
             }
         };
         self.finish_stmt()?;
         Ok(node_of(stmt))
+    }
+
+    #[inline(never)]
+    fn parse_alter_composite_type(
+        &mut self,
+        names: &[String],
+        location: i32,
+        offset: usize,
+    ) -> Result<Node> {
+        let mut cmds = vec![self.parse_alter_type_cmd()?];
+        while self.peek().is_some_and(|t| t.kind == TokenKind::Comma) {
+            self.bump();
+            cmds.push(self.parse_alter_type_cmd()?);
+        }
+        self.finish_stmt()?;
+        let relation = range_var_from_any_name(names, location, offset)?;
+        Ok(node_of(node::Node::AlterTableStmt(AlterTableStmt {
+            relation: Some(relation),
+            cmds,
+            objtype: ObjectType::ObjectType.into(),
+            missing_ok: false,
+        })))
+    }
+
+    /// A single `alter_type_cmd` (gram.y 3239).
+    #[inline(never)]
+    fn parse_alter_type_cmd(&mut self) -> Result<Node> {
+        let Some(kind @ (PgToken::AddP | PgToken::Drop | PgToken::Alter)) = keyword_id(self.peek())
+        else {
+            return Err(self.syntax(self.peek()));
+        };
+        self.bump();
+        self.expect_kw(PgToken::Attribute)?;
+        let mut cmd = Box::<AlterTableCmd>::default();
+        cmd.subtype = match kind {
+            PgToken::AddP => {
+                cmd.def = Some(Box::new(self.parse_table_func_element()?));
+                AlterTableType::AtAddColumn
+            }
+            PgToken::Drop => {
+                cmd.missing_ok = self.parse_opt_if_exists();
+                cmd.name = self.parse_col_id()?;
+                AlterTableType::AtDropColumn
+            }
+            _ => {
+                let location = self.cursor_location()?;
+                cmd.name = self.parse_col_id()?;
+                if self.eat_keyword(PgToken::Set) {
+                    self.expect_kw(PgToken::DataP)?;
+                }
+                self.expect_kw(PgToken::TypeP)?;
+                let def = self.parse_attribute_type(location)?;
+                cmd.def = Some(Box::new(node_of(node::Node::ColumnDef(def))));
+                AlterTableType::AtAlterColumnType
+            }
+        }
+        .into();
+        cmd.behavior = self.parse_opt_drop_behavior().into();
+        Ok(node_of(node::Node::AlterTableCmd(cmd)))
     }
 
     /// `CreateDomainStmt: CREATE DOMAIN any_name opt_as Typename
@@ -303,7 +399,7 @@ impl Parser<'_> {
     /// After a `DEFAULT`'s `b_expr` only the end or another constraint may
     /// follow ([`Parser::default_b_expr_follow`]).
     fn parse_domain_constraint(&mut self) -> Result<Node> {
-        use crate::protobuf::{ConstrType as C, Constraint};
+        use ConstrType as C;
         let Some(first) = self.peek() else {
             return Err(self.syntax(None));
         };
@@ -378,16 +474,116 @@ impl Parser<'_> {
         Ok(node_of(node::Node::Constraint(Box::new(constraint))))
     }
 
-    /// `ALTER DOMAIN any_name` (the cursor past `DOMAIN`) and `RENAME TO`,
-    /// `OWNER TO` or `SET SCHEMA` ([`Parser::parse_alter_forms`]). The
-    /// `AlterDomainStmt` forms (`SET DEFAULT`, `DROP NOT NULL`, `ADD
-    /// CONSTRAINT`, ...) and `RENAME CONSTRAINT` are Unsupported.
+    /// The domain forms of `AlterDomainStmt` and `RenameStmt`, plus the
+    /// catalog forms shared with types. The cursor is past `DOMAIN`.
     pub(in crate::parser) fn parse_alter_domain(&mut self) -> Result<Node> {
+        self.parse_alter_domain_form()
+            .map_err(|error| self.type_domain_syntax(error))
+    }
+
+    #[inline(never)]
+    fn parse_alter_domain_form(&mut self) -> Result<Node> {
         let names = self.parse_any_name_nodes()?;
-        self.parse_alter_forms(
-            ObjectType::ObjectDomain,
-            AlterTarget::AnyName(names),
-            ALL_FORMS,
-        )
+        let first = keyword_id(self.peek());
+        let second = keyword_id(self.peek_nth(1));
+        let mut stmt = Box::new(AlterDomainStmt {
+            type_name: names,
+            behavior: DropBehavior::DropRestrict.into(),
+            ..AlterDomainStmt::default()
+        });
+        stmt.subtype = match (first, second) {
+            (Some(PgToken::Set), Some(PgToken::Default)) => {
+                self.pos += 2;
+                stmt.def = Some(self.parse_expr()?);
+                "T"
+            }
+            (Some(PgToken::Drop), Some(PgToken::Default)) => {
+                self.pos += 2;
+                "T"
+            }
+            (Some(PgToken::Set | PgToken::Drop), Some(PgToken::Not)) => {
+                self.pos += 2;
+                self.expect_kw(PgToken::NullP)?;
+                if first == Some(PgToken::Set) {
+                    "O"
+                } else {
+                    "N"
+                }
+            }
+            (Some(PgToken::AddP), _) => {
+                self.bump();
+                stmt.def = Some(self.parse_alter_domain_constraint()?);
+                "C"
+            }
+            (Some(PgToken::Drop), Some(PgToken::Constraint)) => {
+                self.pos += 2;
+                stmt.missing_ok = self.parse_opt_if_exists();
+                stmt.name = self.parse_col_id()?;
+                stmt.behavior = self.parse_opt_drop_behavior().into();
+                "X"
+            }
+            (Some(PgToken::Validate), Some(PgToken::Constraint)) => {
+                self.pos += 2;
+                stmt.name = self.parse_col_id()?;
+                "V"
+            }
+            (Some(PgToken::Rename), Some(PgToken::Constraint)) => {
+                self.pos += 2;
+                let subname = self.parse_col_id()?;
+                self.expect_kw(PgToken::To)?;
+                let newname = self.parse_col_id()?;
+                self.finish_stmt()?;
+                return Ok(rename_node(RenameStmt {
+                    object: Some(Box::new(list_node(stmt.type_name))),
+                    subname,
+                    ..rename_stmt(ObjectType::ObjectDomconstraint, newname)
+                }));
+            }
+            _ => {
+                return self.parse_alter_forms(
+                    ObjectType::ObjectDomain,
+                    AlterTarget::AnyName(stmt.type_name),
+                    CATALOG_FORMS,
+                );
+            }
+        }
+        .into();
+        self.finish_stmt()?;
+        Ok(node_of(node::Node::AlterDomainStmt(stmt)))
+    }
+
+    /// `DomainConstraint` (gram.y 4268), with an implicit `value` key for
+    /// NOT NULL. A named constraint starts at CONSTRAINT in the tree.
+    #[inline(never)]
+    fn parse_alter_domain_constraint(&mut self) -> Result<Box<Node>> {
+        let mut constraint = Box::<Constraint>::default();
+        constraint.location = self.cursor_location()?;
+        if self.eat_keyword(PgToken::Constraint) {
+            constraint.conname = self.parse_col_id()?;
+        }
+        let is_check = self.eat_keyword(PgToken::Check);
+        let contype = if is_check {
+            self.expect_token(TokenKind::LParen)?;
+            constraint.raw_expr = Some(self.parse_expr()?);
+            self.expect_token(TokenKind::RParen)?;
+            ConstrType::ConstrCheck
+        } else {
+            self.expect_kw(PgToken::Not)?;
+            self.expect_kw(PgToken::NullP)?;
+            constraint.keys.push(string_node("value".into()));
+            ConstrType::ConstrNotnull
+        };
+        constraint.contype = contype.into();
+        self.parse_constraint_attribute_spec()?.apply(
+            &mut constraint,
+            CasTakes {
+                what: if is_check { "CHECK" } else { "NOT NULL" },
+                deferrable: false,
+                not_valid: is_check,
+                no_inherit: true,
+            },
+        )?;
+        constraint.initially_valid = !constraint.skip_validation;
+        Ok(Box::new(node_of(node::Node::Constraint(constraint))))
     }
 }
