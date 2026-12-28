@@ -1,25 +1,27 @@
 //! Table elements (M4a-4): `TableElementList`, `TypedTableElementList`,
 //! `columnDef`, `columnOptions`, `TableLikeClause`, `ColQualList`
 //! (`ColConstraint`, `ConstraintAttr`, `COLLATE`), `TableConstraint`
-//! (`ConstraintElem`), `ConstraintAttributeSpec`, the foreign-key clauses,
-//! and the generic `OPTIONS` lists (gram.y 3727 to 4575, 5392 to 5459,
-//! 6098). The trees are the oracle's (`pg-parser-oracle dump-ast`).
+//! (`ConstraintElem`, `EXCLUDE` and its `index_elem`s included),
+//! `ConstraintAttributeSpec`, the foreign-key clauses, and the generic
+//! `OPTIONS` lists (gram.y 3727 to 4575, 5392 to 5459, 6098, 8206). The
+//! trees are the oracle's (`pg-parser-oracle dump-ast`).
 //!
 //! Every list here is a loop. The only recursion is the expression
-//! parser's (`CHECK`, `DEFAULT`, `GENERATED ... AS (...)`), which bounds
-//! its own nesting.
+//! parser's (`CHECK`, `DEFAULT`, `GENERATED ... AS (...)`, an `EXCLUDE`
+//! element and its `WHERE`, a partition key), and `any_operator`'s
+//! schema names, each of which bounds its own nesting.
 
 use super::super::super::names::{is_col_id, is_col_label};
 use super::super::super::{is_keyword, offset_i32, Parser};
 use super::super::common::{
-    def_elem_node, keyword_id, make_def_elem, make_def_elem_extended, node_of,
+    def_elem_node, keyword_id, list_node, make_def_elem, make_def_elem_extended, node_of,
     starts_col_constraint, string_node, CasTakes,
 };
 use crate::error::{Error, Result};
 use crate::lexer::TokenKind;
 use crate::protobuf::{
-    node, CollateClause, ColumnDef, ConstrType, Constraint, DefElemAction, Node, TableLikeClause,
-    Token as PgToken,
+    node, CollateClause, ColumnDef, ConstrType, Constraint, DefElemAction, IndexElem, Node,
+    SortByDir, SortByNulls, TableLikeClause, Token as PgToken,
 };
 
 /// `CREATE_TABLE_LIKE_ALL` (`PG_INT32_MAX`).
@@ -43,7 +45,7 @@ const FOREIGN_KEY_TAKES: CasTakes = CasTakes {
     no_inherit: false,
 };
 
-/// The flags a table `UNIQUE` or `PRIMARY KEY` (`what`) takes
+/// The flags a table `UNIQUE`, `PRIMARY KEY` or `EXCLUDE` (`what`) takes
 /// (`DEFERRABLE`, `INITIALLY ...`).
 fn index_takes(what: &'static str) -> CasTakes {
     CasTakes {
@@ -65,6 +67,27 @@ pub(in crate::parser) fn constraint(contype: ConstrType, location: i32) -> Box<C
     c
 }
 
+/// The levels an `EXCLUDE` charges from its `(` to its end, for the
+/// statement readers its expressions nest under (`CREATE TABLE` or `ALTER
+/// TABLE`, the constraint, the body, the element). Measured (aarch64
+/// macOS, debug, 2026-12-28) with `JSON_SCALAR`, the heaviest operand per
+/// level (about 845 bytes): an element's expression fits 239 levels on the
+/// 224 KiB canary, and its `WHERE` 242, so 21 levels keep 4 to spare at
+/// `max_depth`.
+const EXCLUDE_LEVELS: usize = 21;
+
+/// The levels an `EXCLUDE`'s `opt_definition` charges on top of
+/// [`EXCLUDE_LEVELS`]: `def_arg`'s `func_type` reader chain
+/// (parser/ddl/common.rs) holds about 11 KiB under a type modifier
+/// (`WITH (x = t(...))` fits 225 levels on the canary).
+const DEFINITION_LEVELS: usize = 14;
+
+/// The levels an element's operator class options (`a o(x = t(...))`)
+/// charge on top of [`EXCLUDE_LEVELS`]: `reloptions`, then the same
+/// `def_arg` chain, about 14 KiB (222 levels on the canary; Codex review
+/// of W3-j: 252 to 255 levels overflowed 256 KiB before this charge).
+const OPCLASS_OPTIONS_LEVELS: usize = 17;
+
 /// A `Constraint` as a `Node`.
 pub(in crate::parser) fn constraint_node(c: Box<Constraint>) -> Node {
     node_of(node::Node::Constraint(c))
@@ -73,6 +96,17 @@ pub(in crate::parser) fn constraint_node(c: Box<Constraint>) -> Node {
 /// A `ColumnDef` as a `Node`.
 pub(in crate::parser) fn column_def_node(c: Box<ColumnDef>) -> Node {
     node_of(node::Node::ColumnDef(c))
+}
+
+/// Push an `ExclusionConstraintElem` onto `out`: the two-item `List` of
+/// `elem` and the operator's names. Its own frame, so the readers under
+/// the element's expression hold no `Node` (parser/ddl/mod.rs, "Stack").
+#[inline(never)]
+fn push_exclusion(out: &mut Vec<Node>, elem: Box<IndexElem>, operator: Vec<Node>) {
+    out.push(list_node(vec![
+        node_of(node::Node::IndexElem(elem)),
+        list_node(operator),
+    ]));
 }
 
 impl Parser<'_> {
@@ -127,8 +161,8 @@ impl Parser<'_> {
     /// (gram.y 3765: `columnOptions`, `TableConstraint`).
     ///
     /// `EXCLUDE` is an unreserved keyword: before `(` or `USING` it starts
-    /// an exclusion constraint (Unsupported), else it is a column's name
-    /// (the oracle: `CREATE TABLE t (exclude int)`).
+    /// an exclusion constraint, else it is a column's name (the oracle:
+    /// `CREATE TABLE t (exclude int)`).
     fn table_element(&mut self, typed: bool) -> Result<Node> {
         let Some(token) = self.peek() else {
             return Err(self.syntax(None));
@@ -595,7 +629,10 @@ impl Parser<'_> {
     /// - `FOREIGN KEY '(' columnList ')' REFERENCES qualified_name
     ///   opt_column_list key_match key_actions ConstraintAttributeSpec`
     ///   (`DEFERRABLE`, `INITIALLY ...`, `NOT VALID`);
-    /// - `EXCLUDE ...`: Unsupported.
+    /// - `EXCLUDE access_method_clause '(' ExclusionConstraintList ')'
+    ///   opt_c_include opt_definition OptConsTableSpace OptWhereClause
+    ///   ConstraintAttributeSpec` (`DEFERRABLE`, `INITIALLY ...`;
+    ///   [`Parser::table_exclusion_body`]).
     ///
     /// One boxed `Constraint`, filled in place: this frame is under the
     /// `CHECK` expression (parser/ddl/mod.rs, "Stack").
@@ -610,7 +647,7 @@ impl Parser<'_> {
             Some(PgToken::Unique) => (ConstrType::ConstrUnique, index_takes("UNIQUE")),
             Some(PgToken::Primary) => (ConstrType::ConstrPrimary, index_takes("PRIMARY KEY")),
             Some(PgToken::Foreign) => (ConstrType::ConstrForeign, FOREIGN_KEY_TAKES),
-            Some(PgToken::Exclude) => return Err(self.unsupported(token, "EXCLUDE constraint")),
+            Some(PgToken::Exclude) => (ConstrType::ConstrExclusion, index_takes("EXCLUDE")),
             _ => return Err(self.syntax(Some(token))),
         };
         self.bump();
@@ -630,6 +667,7 @@ impl Parser<'_> {
                     self.table_index_constraint_body(&mut c)?;
                 }
             }
+            Some(PgToken::Exclude) => self.table_exclusion_body(&mut c)?,
             _ => {
                 c.fk_attrs = self.parse_column_list()?;
                 self.expect_kw(PgToken::References)?;
@@ -656,6 +694,186 @@ impl Parser<'_> {
         c.options = self.parse_opt_definition()?;
         c.indexspace = self.table_opt_cons_table_space()?;
         Ok(())
+    }
+
+    /// The part of a table `EXCLUDE` between the keyword and its
+    /// `ConstraintAttributeSpec` (gram.y 4215) into `c`:
+    /// `access_method_clause` (`USING name`, else `btree`, gram.y 8164),
+    /// `'(' ExclusionConstraintList ')'`, `opt_c_include`,
+    /// `opt_definition`, `OptConsTableSpace` and `OptWhereClause` (`WHERE
+    /// '(' a_expr ')'`: the parentheses are the clause's, so `WHERE a > 1`
+    /// is the oracle's syntax error at `a`).
+    ///
+    /// **Stack.** It charges [`EXCLUDE_LEVELS`] at its `(`, and
+    /// [`DEFINITION_LEVELS`] more while it reads `WITH (...)`.
+    #[inline(never)]
+    fn table_exclusion_body(&mut self, c: &mut Constraint) -> Result<()> {
+        c.access_method = if self.eat_keyword(PgToken::Using) {
+            self.parse_col_id()?
+        } else {
+            "btree".to_owned()
+        };
+        let open = self.require_kind(TokenKind::LParen)?;
+        self.enter_levels(open, EXCLUDE_LEVELS)?;
+        loop {
+            self.table_exclusion_elem(&mut c.exclusions)?;
+            match self.peek() {
+                Some(t) if t.kind == TokenKind::Comma => self.bump(),
+                Some(t) if t.kind == TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                t => return Err(self.syntax(t)),
+            }
+        }
+        if self.eat_keyword(PgToken::Include) {
+            c.including = self.parse_column_list()?;
+        }
+        if let Some(with) = self.peek().filter(|t| is_keyword(t, PgToken::With)) {
+            self.enter_levels(with, DEFINITION_LEVELS)?;
+            c.options = self.parse_opt_definition()?;
+            self.depth -= DEFINITION_LEVELS;
+        }
+        c.indexspace = self.table_opt_cons_table_space()?;
+        if self.eat_keyword(PgToken::Where) {
+            c.where_clause = Some(self.parse_paren_a_expr()?);
+        }
+        self.depth -= EXCLUDE_LEVELS;
+        Ok(())
+    }
+
+    /// `ExclusionConstraintElem` (gram.y 4360) onto `out`: `index_elem
+    /// WITH any_operator`, or `index_elem WITH OPERATOR '(' any_operator
+    /// ')'`. A two-item `List`: the `IndexElem`, then the operator's `List`
+    /// of `String`s (schema names, then the operator). `OPERATOR` before
+    /// anything but `(` is a schema name (`WITH operator.=`).
+    fn table_exclusion_elem(&mut self, out: &mut Vec<Node>) -> Result<()> {
+        let elem = self.table_index_elem()?;
+        self.expect_kw(PgToken::With)?;
+        let decorated = self.at_keyword(PgToken::Operator)
+            && self
+                .peek_nth(1)
+                .is_some_and(|t| t.kind == TokenKind::LParen);
+        let operator = if decorated {
+            self.pos += 2;
+            let operator = self.parse_any_operator()?;
+            self.expect_token(TokenKind::RParen)?;
+            operator
+        } else {
+            self.parse_any_operator()?
+        };
+        push_exclusion(out, elem, operator);
+        Ok(())
+    }
+
+    /// `index_elem` (gram.y 8206) at the cursor: a key head
+    /// ([`Parser::table_key_head`]), then `index_elem_options` (gram.y
+    /// 8174): `opt_collate`, an operator class (`any_name`, with
+    /// `reloptions` after it), `opt_asc_desc`, `opt_nulls_order` (the
+    /// lexer makes `NULLS` before `FIRST` or `LAST` one `NULLS_LA` token;
+    /// any other `nulls` is a `ColId`, so an operator class). The class's
+    /// options charge [`OPCLASS_OPTIONS_LEVELS`] at their `(`.
+    fn table_index_elem(&mut self) -> Result<Box<IndexElem>> {
+        let mut elem = Box::<IndexElem>::default();
+        self.table_key_head(&mut elem.name, &mut elem.expr)?;
+        if self.eat_keyword(PgToken::Collate) {
+            elem.collation = self.parse_any_name_nodes()?;
+        }
+        if self.peek().is_some_and(|t| is_col_id(&t.kind)) {
+            elem.opclass = self.parse_any_name_nodes()?;
+            if let Some(open) = self.peek().filter(|t| t.kind == TokenKind::LParen) {
+                self.enter_levels(open, OPCLASS_OPTIONS_LEVELS)?;
+                elem.opclassopts = self.parse_reloptions()?;
+                self.depth -= OPCLASS_OPTIONS_LEVELS;
+            }
+        }
+        elem.ordering = if self.eat_keyword(PgToken::Asc) {
+            SortByDir::SortbyAsc
+        } else if self.eat_keyword(PgToken::Desc) {
+            SortByDir::SortbyDesc
+        } else {
+            SortByDir::SortbyDefault
+        }
+        .into();
+        elem.nulls_ordering = if self.eat_keyword(PgToken::NullsLa) {
+            match keyword_id(self.peek()) {
+                Some(PgToken::FirstP) => {
+                    self.bump();
+                    SortByNulls::SortbyNullsFirst
+                }
+                Some(PgToken::LastP) => {
+                    self.bump();
+                    SortByNulls::SortbyNullsLast
+                }
+                _ => return Err(self.syntax(self.peek())),
+            }
+        } else {
+            SortByNulls::SortbyNullsDefault
+        }
+        .into();
+        Ok(elem)
+    }
+
+    /// The head that an `index_elem` (gram.y 8206) and a `part_elem`
+    /// (gram.y 4513) share, at the cursor: the name of a `ColId`, or the
+    /// expression of a `func_expr_windowless` or of `'(' a_expr ')'`.
+    ///
+    /// - `(`: `'(' a_expr ')'`. No `a_expr` starts with `SELECT`, so
+    ///   `(SELECT 1)` is the oracle's syntax error at `SELECT`, and
+    ///   `((SELECT 1))` a subquery.
+    /// - a `func_expr_windowless` start ([`Parser::at_index_function`]: a
+    ///   call, `f(`, `s.f(`, `left(`, or a function-like keyword,
+    ///   `current_date`, `coalesce(`, `cast(`): one operand read in the
+    ///   parser's windowless mode, so no `::` cast, `FILTER`, `OVER` or
+    ///   `WITHIN GROUP` goes on with it (what follows is the element's
+    ///   options or its error).
+    /// - any other `ColId`: a column name (`a`, `coalesce`, `nulls`).
+    ///
+    /// Any other token starts none of them: a syntax error at it.
+    ///
+    /// **Stack.** On the recursion: it writes into its caller's boxed
+    /// node, so its frame holds no result.
+    pub(super) fn table_key_head(
+        &mut self,
+        name: &mut String,
+        expr: &mut Option<Box<Node>>,
+    ) -> Result<()> {
+        let Some(first) = self.peek() else {
+            return Err(self.syntax(None));
+        };
+        if first.kind == TokenKind::LParen {
+            if let Some(select) = self
+                .peek_nth(1)
+                .filter(|t| keyword_id(Some(t)) == Some(PgToken::Select))
+            {
+                return Err(self.syntax(Some(select)));
+            }
+            *expr = Some(self.parse_paren_a_expr()?);
+        } else if self.at_index_function() {
+            *expr = Some(self.table_windowless_function()?);
+        } else if is_col_id(&first.kind) {
+            *name = self.take_name(first)?;
+        } else {
+            return Err(self.syntax(Some(first)));
+        }
+        Ok(())
+    }
+
+    /// A `func_expr_windowless` at the cursor: one operand
+    /// ([`Parser::parse_operand`]) with [`Parser::c_expr_at`] at this depth
+    /// (no `::` cast after it) and [`Parser::windowless`] at its first
+    /// token (no typed-literal value, `WITHIN GROUP`, `FILTER` or `OVER`
+    /// after it), as `ON CONFLICT` and `CREATE STATISTICS` read theirs.
+    ///
+    /// **Stack.** On the recursion: it holds the saved fields only.
+    #[inline(never)]
+    fn table_windowless_function(&mut self) -> Result<Box<Node>> {
+        let c_expr_at = self.c_expr_at.replace(self.depth);
+        let windowless = self.windowless.replace(self.pos);
+        let result = self.parse_operand();
+        self.c_expr_at = c_expr_at;
+        self.windowless = windowless;
+        result
     }
 
     /// `ExistingIndex: USING INDEX name` (gram.y 4574).

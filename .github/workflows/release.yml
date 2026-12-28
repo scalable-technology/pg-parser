@@ -1,0 +1,148 @@
+name: Release
+
+# A v* tag publishes pg-parser to crates.io. Publishing cannot be undone, so
+# the tag must match the crate version and every gate must pass first.
+# Run it by hand (workflow_dispatch) for a dry run: it never publishes.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    # No cache on the release path, so the oracle's libpg_query builds from
+    # scratch.
+    timeout-minutes: 60
+    outputs:
+      crate_manifest: ${{ steps.manifest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - name: tag matches the crate version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pg-parser") | .version')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match pg-parser $version"
+            exit 1
+          fi
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p pg-parser --all-targets -- -D warnings
+      # The timing test runs again on its own: under a parallel run its
+      # ratio is noisy.
+      - run: cargo test -p pg-parser --all-targets -- --skip value_keys_parse_in_linear_time
+      - run: cargo test -p pg-parser --lib value_keys_parse_in_linear_time -- --test-threads=1
+      - run: cargo test -p pg-parser --doc
+      - run: cargo test -p pg-parser --no-default-features --doc
+      - run: cargo check -p pg-parser --target wasm32-unknown-unknown
+      - run: cargo check -p pg-parser --no-default-features --target wasm32-unknown-unknown
+      - name: dependency allowlist
+        run: |
+          set -euo pipefail
+          actual="$(mktemp)"
+          cargo tree -p pg-parser --all-features --target all -e normal,build,dev --prefix none --format '{p}' \
+            | awk '{print $1}' | LC_ALL=C sort -u > "$actual"
+          diff -u ci/pg-parser-deps.txt "$actual"
+          if grep -Ex 'prost.*|pg_query.*|cc|bindgen|libc|.*-sys' "$actual"; then
+            echo "::error::pg-parser depends on the banned crates above"
+            exit 1
+          fi
+      - name: notices in the package
+        run: |
+          set -euo pipefail
+          cmp LICENSE crates/pg-parser/LICENSE
+          cmp THIRD_PARTY_NOTICES.md crates/pg-parser/THIRD_PARTY_NOTICES.md
+          list="$(mktemp)"
+          cargo package --list -p pg-parser > "$list"
+          for f in Cargo.toml LICENSE README.md THIRD_PARTY_NOTICES.md src/lib.rs; do
+            grep -qx "$f" "$list" || { echo "::error::$f is missing from the package"; exit 1; }
+          done
+      - name: install clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential clang libclang-dev pkg-config
+      - run: cargo test -p pg-parser-oracle
+      - run: cargo run -p pg-parser-oracle -- check --mode parse --baseline corpus/parse-unsupported.txt corpus/
+      # Builds and tests the tarball. dry-run and publish package the same
+      # files again and must print the same manifest.
+      - run: cargo package -p pg-parser --locked
+      - name: crate manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          ci/crate-manifest.sh > "$RUNNER_TEMP/crate-manifest.txt"
+          cat "$RUNNER_TEMP/crate-manifest.txt"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/crate-manifest.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+  dry-run:
+    name: publish (dry run)
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo package -p pg-parser --locked --no-verify
+      - name: same files as verify
+        env:
+          EXPECTED: ${{ needs.verify.outputs.crate_manifest }}
+        run: |
+          set -euo pipefail
+          ci/crate-manifest.sh > "$RUNNER_TEMP/crate-manifest.txt"
+          actual="$(sha256sum "$RUNNER_TEMP/crate-manifest.txt" | cut -d ' ' -f 1)"
+          if [ -z "$EXPECTED" ] || [ "$actual" != "$EXPECTED" ]; then
+            cat "$RUNNER_TEMP/crate-manifest.txt"
+            echo "::error::packaged files ($actual) differ from the files verify tested (${EXPECTED:-none})"
+            exit 1
+          fi
+      - run: cargo publish -p pg-parser --locked --dry-run
+
+  # The only job that holds the token. It runs no dependency code: no cache,
+  # and --no-verify, because verify already built and tested the same files.
+  # The manifest check proves they are the same; publish packages them again
+  # from this checkout.
+  publish:
+    name: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo package -p pg-parser --locked --no-verify
+      - name: same files as verify
+        env:
+          EXPECTED: ${{ needs.verify.outputs.crate_manifest }}
+        run: |
+          set -euo pipefail
+          ci/crate-manifest.sh > "$RUNNER_TEMP/crate-manifest.txt"
+          actual="$(sha256sum "$RUNNER_TEMP/crate-manifest.txt" | cut -d ' ' -f 1)"
+          if [ -z "$EXPECTED" ] || [ "$actual" != "$EXPECTED" ]; then
+            cat "$RUNNER_TEMP/crate-manifest.txt"
+            echo "::error::packaged files ($actual) differ from the files verify tested (${EXPECTED:-none})"
+            exit 1
+          fi
+      - run: cargo publish -p pg-parser --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

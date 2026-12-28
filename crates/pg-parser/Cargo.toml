@@ -6,10 +6,17 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tyrauber/pg-parser"
+documentation = "https://docs.rs/pg-parser"
 authors = ["Ty Rauber <ty@scalable.technology>"]
 keywords = ["postgresql", "postgres", "sql", "parser", "plpgsql"]
 categories = ["parsing", "database"]
 readme = "README.md"
+# The lowest Rust that builds the library, both feature sets (checked in CI).
+# The crate's own unit tests need a newer compiler.
+rust-version = "1.83"
+# Ship only the library. LICENSE and THIRD_PARTY_NOTICES.md are copies of the
+# repo-root files, so the tarball carries its own notices.
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [features]
 default = ["serde"]

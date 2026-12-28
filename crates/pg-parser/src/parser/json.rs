@@ -77,7 +77,7 @@
 //! nothing (`JS_FORMAT_DEFAULT`, `JS_ENC_DEFAULT`, location -1). `RETURNING
 //! Typename [FORMAT JSON ...]` is a `JsonOutput` (typid 0, typmod 0, the
 //! format as above). An `ENCODING` other than `utf8`, `utf16` or `utf32`
-//! (any case) is the action's error "unrecognized JSON encoding: <name>",
+//! (any case) is the action's error `"unrecognized JSON encoding: <name>"`,
 //! with no `parser_errposition`, so at byte 0, raised before the token
 //! after the name is read. A `k VALUE v` key is a `c_expr`
 //! ([`Parser::expr_is_c_expr`]); the oracle rejects `a::int VALUE 1`,
