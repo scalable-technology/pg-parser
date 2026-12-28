@@ -291,3 +291,78 @@ fn plpgsql_expr_forbids_into_setops_and_locking_before_limit() {
         "DECLARE x int; BEGIN x := (SELECT 1 UNION SELECT 2); END",
     ));
 }
+
+/// Report f524g7: a dotted name resolves as `plpgsql_ns_lookup` (pl_funcs.c)
+/// resolves it, block by block from the innermost. A scalar takes no field,
+/// so it is passed over for `r.x`: an integer `FOR r` loop's new `r` leaves
+/// `r.x` the field of an outer record `r`. In each block an unqualified name
+/// comes before the block's label, so `b.r` in a block labelled `b` is that
+/// block's `r`, not the field `r` of an outer record `b`. `a.b.c` is one
+/// name, as PL/pgSQL's scanner reads it, in every target.
+#[test]
+fn dotted_names_resolve_block_by_block() {
+    for body in [
+        // An integer FOR loop's scalar `r` passes `r.x` to the outer record.
+        "DECLARE r record; BEGIN FOR r IN 1..10 LOOP r.x := 1; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..3 BY 1 LOOP r.x := 1; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..3 LOOP r.x.y := 1; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..10 LOOP SELECT 1 INTO r.x; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..10 LOOP GET DIAGNOSTICS r.x = ROW_COUNT; END LOOP; END",
+        "DECLARE r record; c refcursor; BEGIN FOR r IN 1..3 LOOP FETCH c INTO r.x; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..3 LOOP EXECUTE 'x' INTO r.x; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..3 LOOP FOR r IN SELECT 1 AS x LOOP r.x := 1; END LOOP; END LOOP; END",
+        "DECLARE c CURSOR FOR SELECT 1 AS x; BEGIN FOR r IN c LOOP FOR r IN 1..2 LOOP r.x := 1; END LOOP; END LOOP; END",
+        // ... and the field datum exists, read in an expression.
+        "DECLARE r record; BEGIN FOR r IN 1..3 LOOP RETURN r.x; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..10 LOOP RETURN r.x.y; END LOOP; END",
+        "DECLARE r record; BEGIN FOR r IN 1..3 LOOP RAISE NOTICE '%', r.x; END LOOP; END",
+        "DECLARE r record; x int; BEGIN FOR r IN 1..3 LOOP x := r.x; END LOOP; END",
+        "DECLARE r record; x int; BEGIN FOR r IN 1..3 LOOP CALL p(r.x); END LOOP; END",
+        // The loop variable itself, and the outer record after the loop.
+        "DECLARE r record; BEGIN FOR r IN 1..10 LOOP r := 1; END LOOP; r.x := 1; END",
+        "<<b>> DECLARE r record; BEGIN FOR r IN 1..3 LOOP b.r.x := 1; END LOOP; END",
+        "<<b>> DECLARE r int; BEGIN <<l>> FOR r IN 1..3 LOOP l.r := 1; b.r := 2; END LOOP; END",
+        "DECLARE c CURSOR FOR SELECT 1 AS x; r record; BEGIN FOR r IN c LOOP r.x := 1; END LOOP; r.y := 2; END",
+        "DECLARE r record; BEGIN FOR r IN SELECT 1 AS x LOOP PERFORM r.x; END LOOP; END",
+        "DECLARE rec record; BEGIN FOR rec IN SELECT rec.x LOOP PERFORM rec.x; END LOOP; END",
+        // A block's label after its own names, before outer blocks.
+        "DECLARE b record; BEGIN <<b>> DECLARE r int; BEGIN b.r := 1; END; END",
+        "DECLARE b record; BEGIN <<b>> DECLARE r int; BEGIN PERFORM b.r; RETURN b.r; END; END",
+        "DECLARE b record; BEGIN <<b>> DECLARE r record; BEGIN b.r.x := 1; RETURN b.r.x; END; END",
+        "DECLARE b record; BEGIN <<b>> DECLARE r int; BEGIN b.r.x := 1; END; END",
+        "<<b>> DECLARE r record; BEGIN DECLARE b int; BEGIN b.r.x := 1; RETURN b.r; END; END",
+        // Three names are one word in every target.
+        "DECLARE r record; BEGIN SELECT 1 INTO r.x.y; END",
+        "DECLARE r record; a int; BEGIN SELECT 1, 2 INTO a, r.x.y; END",
+        "DECLARE \"a.b\" record; c int; BEGIN SELECT 1, 2 INTO c, \"a.b\".x.y; END",
+        "DECLARE r record; BEGIN GET DIAGNOSTICS r.x.y = ROW_COUNT; END",
+        // ALIAS FOR looks its names up the same way.
+        "DECLARE r record; a ALIAS FOR r.x; BEGIN a.y := 1; RETURN a.z; END",
+        "<<b>> DECLARE r int; a ALIAS FOR b.r; BEGIN a := 1; END",
+        "<<b>> DECLARE r record; a ALIAS FOR b.r.x; BEGIN a.y := 1; END",
+    ] {
+        accepts(&routine(body));
+    }
+    rejects_bodies(&[
+        (
+            "scalar has no field",
+            "DECLARE r int; s record; BEGIN FOR r IN SELECT 1 LOOP r.x := 2; END LOOP; END",
+        ),
+        (
+            "field of a scalar after a cursor loop",
+            "DECLARE c CURSOR FOR SELECT 1 AS x; r int; BEGIN FOR r IN c LOOP NULL; END LOOP; r.x := 1; END",
+        ),
+        (
+            "alias of a scalar's field",
+            "DECLARE r int; a ALIAS FOR r.x; BEGIN a := 1; END",
+        ),
+        (
+            "alias of a label-qualified scalar's field",
+            "<<b>> DECLARE r int; a ALIAS FOR b.r.x; BEGIN a := 1; END",
+        ),
+        (
+            "FOR over rows needs a record",
+            "BEGIN FOR r IN SELECT 1 AS x LOOP PERFORM r.x; END LOOP; END",
+        ),
+    ]);
+}

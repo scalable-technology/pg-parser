@@ -22,14 +22,23 @@ impl Parser<'_> {
         let name = self.name()?;
         if self.eat("alias") {
             self.require("for")?;
+            // `decl_aliasitem` (pl_gram.y): one, two or three names, looked
+            // up as they are, so `r.x` of a record `r` names `r`.
             let target = self.name()?;
-            let id = if self.eat(".") {
-                let name = self.name()?;
-                self.qualified(&target, &name)
+            let second = if self.eat(".") {
+                Some(self.name()?)
             } else {
-                self.lookup(&target)
-            }
-            .ok_or_else(|| self.error("ALIAS FOR refers to an unknown variable"))?;
+                None
+            };
+            let third = if second.is_some() && self.eat(".") {
+                Some(self.name()?)
+            } else {
+                None
+            };
+            let id = self
+                .ns_lookup(&target, second.as_deref(), third.as_deref())
+                .map(|(id, _)| id)
+                .ok_or_else(|| self.error("ALIAS FOR refers to an unknown variable"))?;
             self.require(";")?;
             return self.add_alias(name, id);
         }
