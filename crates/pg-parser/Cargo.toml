@@ -5,10 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/pg-parser"
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
+# The lowest Rust that builds the library, both feature sets (checked in CI).
+# The crate's own unit tests need a newer compiler.
+rust-version = "1.83"
+# Ship only the library. LICENSE and THIRD_PARTY_NOTICES.md are copies of the
+# repo-root files, so the tarball carries its own notices.
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [features]
 default = ["serde"]

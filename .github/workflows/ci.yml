@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pure-rust:
+    name: pure-rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p pg-parser --all-targets -- -D warnings
+      - run: cargo test -p pg-parser --all-targets
+      - run: cargo test -p pg-parser --no-default-features --all-targets
+      # --all-targets skips doctests, so run them on their own, both feature sets.
+      - run: cargo test -p pg-parser --doc
+      - run: cargo test -p pg-parser --no-default-features --doc
+      - run: cargo doc -p pg-parser --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # rust-version in crates/pg-parser/Cargo.toml. Only the library: the tests
+  # need a newer compiler.
+  msrv:
+    name: msrv (1.83)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.83.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p pg-parser
+      - run: cargo check -p pg-parser --no-default-features
+
+  wasm32:
+    name: wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p pg-parser --target wasm32-unknown-unknown
+      - run: cargo check -p pg-parser --no-default-features --target wasm32-unknown-unknown
+
+  # The oracle turns on prost's no-recursion-limit feature, and Cargo unifies
+  # features, so pg-parser's crate names must equal ci/pg-parser-deps.txt
+  # exactly. The banned-name check is a second guard: a banned crate cannot
+  # pass by being added to the allowlist.
+  dep-allowlist-and-codegen:
+    name: dep-allowlist-and-codegen
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: dependency allowlist
+        run: |
+          set -euo pipefail
+          actual="$(mktemp)"
+          cargo tree -p pg-parser --all-features --target all -e normal,build,dev --prefix none --format '{p}' \
+            | awk '{print $1}' | LC_ALL=C sort -u > "$actual"
+          if ! diff -u ci/pg-parser-deps.txt "$actual"; then
+            echo "::error::pg-parser's crates differ from ci/pg-parser-deps.txt (- allowlist only, + tree only)"
+            exit 1
+          fi
+          if grep -Ex 'prost.*|pg_query.*|cc|bindgen|libc|.*-sys' "$actual"; then
+            echo "::error::pg-parser depends on the banned crates above"
+            exit 1
+          fi
+      - run: cargo clippy -p pg-parser-codegen --all-targets -- -D warnings
+      - run: cargo test -p pg-parser-codegen
+      - name: generated files are fresh
+        run: |
+          cargo run -p pg-parser-codegen
+          git diff --exit-code || { echo "::error::generated files are stale; run cargo run -p pg-parser-codegen"; exit 1; }
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: notices in the crate match the repo root
+        run: |
+          cmp LICENSE crates/pg-parser/LICENSE
+          cmp THIRD_PARTY_NOTICES.md crates/pg-parser/THIRD_PARTY_NOTICES.md
+      - name: package contents
+        run: |
+          set -euo pipefail
+          list="$(mktemp)"
+          cargo package --list -p pg-parser > "$list"
+          cat "$list"
+          for f in Cargo.toml LICENSE README.md THIRD_PARTY_NOTICES.md src/lib.rs; do
+            grep -qx "$f" "$list" || { echo "::error::$f is missing from the package"; exit 1; }
+          done
+          if grep -vE '^(src/.*\.rs|Cargo\.toml|Cargo\.toml\.orig|Cargo\.lock|LICENSE|README\.md|THIRD_PARTY_NOTICES\.md|\.cargo_vcs_info\.json)$' "$list"; then
+            echo "::error::unexpected files in the package (above)"
+            exit 1
+          fi
+      # Builds the packaged tarball on its own. It does not run the crate's
+      # tests: some still read ../../corpus, which the tarball does not hold.
+      - run: cargo package -p pg-parser
+
+  # macOS and Windows runners bill at a multiple of Linux, so other targets are
+  # cross-checked from Linux. pg-parser has no build script and no C, so a
+  # check needs only the target's standard library.
+  cross-target:
+    name: cross-target (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - aarch64-apple-darwin
+          - aarch64-apple-ios
+          - aarch64-linux-android
+          - x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo check -p pg-parser --all-targets --target ${{ matrix.target }}
+
+  # The only job that builds libpg_query (C), so the only one that installs clang.
+  oracle:
+    name: oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: install clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential clang libclang-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p pg-parser-oracle --all-targets -- -D warnings
+      - run: cargo test -p pg-parser-oracle
+      - run: cargo run -p pg-parser-oracle -- check --mode parse --baseline corpus/parse-unsupported.txt corpus/

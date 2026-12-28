@@ -1,88 +1,159 @@
 # pg-parser
 
-A 100% pure-Rust **PostgreSQL 17** SQL & PL/pgSQL parser, lexer, statement splitter, and deparser — differentially verified against `libpg_query`.
+A pure-Rust PostgreSQL 17 SQL lexer, statement splitter, SQL parser, PL/pgSQL
+parser and deparser. It returns the same tokens, statements and parse trees as
+`libpg_query` (PostgreSQL 17.4, through the `pg_query` 6.1.1 crate), and a
+differential oracle checks that on every change.
 
-## Why `pg-parser`?
+- No C, no `build.rs`, no `bindgen`. The crate is `#![forbid(unsafe_code)]`.
+- Builds for `wasm32-unknown-unknown`, with and without default features.
+- Small dependency tree: `thiserror` and, with the default `serde` feature,
+  `serde`. CI pins the full list of crate names (10, counting `pg-parser`
+  itself) in [`ci/pg-parser-deps.txt`](ci/pg-parser-deps.txt).
+- Minimum Rust: 1.83.
 
-Today, every faithful PostgreSQL parser in Rust (`pg_query`, `pg_parse`, `postgres-parser`, `libpg_query-sys`) wraps ~200,000 lines of C extracted from PostgreSQL (`libpg_query`). That C dependency forces:
+## Why
 
-- `libclang` / `bindgen` headaches on static `musl` and cross-compiled targets (`linux-arm64`, `darwin-arm64`)
-- Emscripten + two-module bridges + Wasm Exception Handling for `sigsetjmp`/`siglongjmp` on `wasm32-unknown-unknown`
-- Apple SDK / Xcode dependencies just to compile static libraries for iOS (`aarch64-apple-ios`)
-- Protobuf serialize/deserialize overhead on every query and C memory-safety / `abort()` exposure on untrusted SQL
+Every faithful PostgreSQL parser for Rust today wraps `libpg_query`, about
+200,000 lines of C extracted from PostgreSQL. That brings a C toolchain and
+`libclang` to every build, makes `wasm32-unknown-unknown` and static or
+cross-compiled targets hard, and runs C on untrusted SQL. `pg-parser` keeps
+PostgreSQL's exact behaviour and drops the C.
 
-**`pg-parser` eliminates all of it:**
+## Usage
 
-- **Zero C code, zero `build.rs` C compilation, zero `libclang`, zero `unsafe`** in the `pg-parser` crate.
-- **Compiles anywhere Rust compiles:** `x86_64` / `aarch64` Linux (glibc & static musl), macOS, Windows, `wasm32-unknown-unknown`, iOS, Android.
-- **Built for PostgreSQL 17 semantics first** — not a lowest-common-denominator multi-dialect SQL parser.
-- **Differentially verified against `libpg_query` (PG 17):** `crates/pg-parser-oracle` (dev-only, never linked into `pg-parser`) runs `pg-parser` side-by-side against real PostgreSQL 17's parser across the PG17 regression corpus and real-world SQL/PL/pgSQL suites.
+```toml
+[dependencies]
+pg-parser = "0.1"
+```
 
-## Planned Public API
+The API follows the `pg_query` crate's names and types, so most code moves over
+by changing the crate name.
 
 ```rust
-// Same names and types as the `pg_query` crate (6.1.1): swap the crate, keep the code.
-use pg_parser::{deparse, parse, parse_plpgsql, scan, split_with_parser, split_with_scanner};
+use pg_parser::protobuf::node::Node as NodeKind;
+use pg_parser::{
+    deparse, parse, parse_plpgsql, parse_plpgsql_json, scan, split_with_parser,
+    split_with_scanner, Error,
+};
 
-// 1. Lex SQL with PG17 rules into a protobuf::ScanResult (tokens include comments)
-let tokens = scan("SELECT $tag$hello;world$tag$::text")?;
+fn main() -> Result<(), Error> {
+    // Lex with PostgreSQL 17 rules. The tokens match pg_query::scan, comments included.
+    let scanned = scan("SELECT $tag$hello;world$tag$::text -- note")?;
+    assert_eq!(scanned.tokens.len(), 5);
 
-// 2. Split multi-statement SQL scripts. split_with_parser checks the grammar;
-//    split_with_scanner matches pg_query exactly, quirks included (it drops a
-//    statement that has no keyword), so never use it to validate SQL.
-let stmts = split_with_parser("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
-let fast = split_with_scanner("SELECT 1; SELECT 2;")?;
+    // Split a script into statements. split_with_parser checks the grammar.
+    let stmts = split_with_parser("SELECT 1; SELECT 'a;b'; /* /* ; */ */ SELECT 2;")?;
+    assert_eq!(stmts.len(), 3);
 
-// 3. Parse PostgreSQL 17 SQL into a pg_parser::ParseResult, the same shape as
-//    pg_query::ParseResult. Its `protobuf` field is the pg_query.proto tree
-//    (pg_parser::protobuf), equal to pg_query::parse(sql)?.protobuf, so
-//    `parsed.protobuf.stmts` reads as it does with pg_query.
-//    The grammar includes SELECT with set operations, query limits, row locks
-//    and windows, plus CTEs and INSERT, UPDATE, DELETE and MERGE.
-//    Treat Error::Unsupported as a rejection.
-let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
-let count = parsed.protobuf.stmts.len();
+    // split_with_scanner matches pg_query exactly, quirks included: it drops a
+    // statement with no keyword. Never use it to decide whether SQL is valid.
+    assert_eq!(split_with_scanner("SELECT 1; SELECT 2;")?.len(), 2);
 
-// 4. Parse PL/pgSQL function bodies / DO blocks
-let func = parse_plpgsql(
-    "CREATE FUNCTION double_it(x INT) RETURNS INT AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql",
-)?;
-
-// 5. Deparse back into canonical PostgreSQL SQL, as with pg_query: the whole
-//    result, its tree, or one node. Each returns Error::Unsupported until the
-//    deparser is built.
-let sql = parsed.deparse()?;
-let same = deparse(&parsed.protobuf)?;
-for raw in &parsed.protobuf.stmts {
-    if let Some(node) = &raw.stmt {
-        let one = node.deparse()?;
+    // Parse into the pg_query.proto tree: equal to pg_query::parse(sql)?.protobuf.
+    let parsed = parse("SELECT id, body->>'tag' FROM notes WHERE active")?;
+    for raw in &parsed.protobuf.stmts {
+        if let Some(NodeKind::SelectStmt(select)) = raw.stmt.as_ref().and_then(|n| n.node.as_ref()) {
+            assert_eq!(select.target_list.len(), 2);
+        }
     }
+
+    // Deparse a SELECT back to SQL. The text parses to the same tree.
+    let sql = parsed.deparse()?;
+    assert_eq!(sql, deparse(&parsed.protobuf)?);
+
+    // PL/pgSQL: the functions as Rust values, or pg_query's JSON.
+    let body = "CREATE FUNCTION double_it(x int) RETURNS int AS $$ BEGIN RETURN x * 2; END $$ LANGUAGE plpgsql";
+    assert_eq!(parse_plpgsql(body)?.len(), 1);
+    assert!(parse_plpgsql_json(body)?.starts_with('['));
+
+    // Invalid SQL is an error, never a partial tree.
+    assert!(matches!(parse("SELECT 1 1"), Err(Error::Syntax { .. })));
+    Ok(())
 }
 ```
 
-## Workspace Structure
+### Errors
 
-```
-pg-parser/
-├── crates/
-│   ├── pg-parser/          # 100% pure-Rust PG17 lexer, splitter, SQL parser, PL/pgSQL parser, deparser
-│   └── pg-parser-oracle/   # Dev-only differential oracle harness comparing pg-parser vs libpg_query (PG17)
-├── everybuild.yml          # Remote CI pipeline (pure-Rust tests, wasm32 check, differential oracle)
-├── CLAUDE.md               # Architecture invariants and verification discipline
-└── LICENSE                 # MIT
-```
+Every error is a rejection. Never run or trust input that returned one.
+
+| Error | Meaning |
+| --- | --- |
+| `Error::Syntax`, `Error::Unterminated`, `Error::PlPgSql` | PostgreSQL 17 rejects the input. |
+| `Error::RecursionLimit` | The input nests deeper than `ParserOptions::max_depth` (default 256). |
+| `Error::Unsupported` | The grammar for this statement is not built yet. It says nothing about validity. |
+
+To set the depth limit, call `pg_parser::parser::parse_with_options` with
+`ParserOptions { max_depth }`. See [SECURITY.md](SECURITY.md) for untrusted
+input.
+
+## Status (v0.1.0)
+
+Measured on this repository's `main` with the oracle, `pg-parser-oracle check`:
+
+| Corpus | Mode | Result |
+| --- | --- | --- |
+| PostgreSQL 17.4 regress suite (222 files, psql commands stripped) | `parse` | 25,194 of 25,392 statements equal, 198 `Unsupported`, 0 mismatch, 0 fail-open |
+| | `scan`, `split` | 222/222 files equal |
+| | `plpgsql` | 172/222 files equal; in the other 48, the first difference is an `Unsupported` rejection |
+| In-repo corpus (`corpus/`) | `parse` | 6,051 of 6,054 units equal, 3 at the depth limit, 0 mismatch, 0 fail-open |
+
+"Fail-open" means the reference rejects input that pg-parser accepts. A
+mismatch is a different tree. Both are security bugs here, and the oracle
+counts both. [docs/PG17_REGRESS_BASELINE.md](docs/PG17_REGRESS_BASELINE.md)
+has the method, the psql filter and the statement-level tables.
+
+What v0.1.0 does not do yet:
+
+- **Long-tail DDL** (for example `SECURITY LABEL`, user mappings) returns
+  `Error::Unsupported`. It fails closed: it never returns a tree.
+- **`deparse`** renders `SELECT` (with CTEs, joins, set operations and
+  windows), expressions and type names. `INSERT`, `UPDATE`, `DELETE`, `MERGE`
+  and DDL return `Error::Unsupported`. The output parses back to the same
+  tree, but its text can differ from `pg_query::deparse`.
+- **pg_query helpers** such as `normalize`, `fingerprint` and the table and
+  function lists are not built.
+
+## Verification
+
+`crates/pg-parser-oracle` links the real `libpg_query` and compares the two
+parsers on every corpus. It is dev-only (`publish = false`) and never a
+dependency of `pg-parser`. A differential fuzzer (`pg-parser-oracle fuzz`,
+and `cargo-fuzz` targets in [`fuzz/`](fuzz/README.md)) mutates the corpus and
+builds deep, broken and multi-byte inputs, and fails on any panic, mismatch or
+fail-open. Each recursive path is tested to stop at `max_depth` on a 256 KiB
+stack.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to run it, and
+[docs/ORACLE_WORKFLOW.md](docs/ORACLE_WORKFLOW.md) for the workflow.
 
 ## Roadmap
 
-- **Milestone 0 (Current):** Crate scaffold + differential oracle harness (`pg-parser-oracle`) against `libpg_query` (PG17).
-- **Milestone 1:** PG17-exact lexer (`scan`) and `split_with_scanner`, equal to `pg_query` 6.1.1's `scan` and `split_with_scanner` on every corpus (`split_with_parser` follows once `parse` covers the corpus).
-- **Milestone 2:** Core PG17 SQL parser (`SELECT`, `INSERT`/`UPDATE`/`DELETE`/`MERGE`, CTEs, `LATERAL`, expressions, operators, types, casts, `CREATE`/`ALTER`/`DROP`, RLS, `GRANT`/`REVOKE`).
-- **Milestone 3:** Full PL/pgSQL parser (`DECLARE`, `BEGIN..EXCEPTION..END`, `IF`, `LOOP`, `FOR`, `RAISE`, `PERFORM`, `RETURN QUERY`, `EXECUTE`, `#variable_conflict`) with 100% parity against `pg_query::parse_plpgsql`.
-- **Milestone 4:** Canonical SQL deparser (`deparse`) + security/static-analysis AST walker helpers.
-- **Milestone 5:** Zero-diff parity across PG17 `regress`, `everydb` (6,400+ tests), `everyschema/src/model.sql` (33k lines), and `jsml`, followed by v0.1.0 crates.io release.
+| Milestone | Scope | State |
+| --- | --- | --- |
+| M1 | Lexer (`scan`), keyword table, `split_with_scanner` | Done |
+| M2 | Generated `pg_query.proto` tree, identifiers, type names, operators, special expressions | Done |
+| M3 | `SELECT`, CTEs, joins, set operations, windows, `INSERT`/`UPDATE`/`DELETE`/`MERGE` | Built; corpus gates open |
+| M4 | DDL and utility statements | In progress; the long tail is `Unsupported` |
+| M5 | PL/pgSQL parser (`parse_plpgsql`) | Done |
+| M6 | Deparser for every statement, `normalize`, `fingerprint`, pg_query helpers | `SELECT` and expressions done |
+| M7 | Full regress and real-world parity, fuzzing, crates.io release | In progress |
+
+## Repository layout
+
+```
+crates/pg-parser/          the published crate
+crates/pg-parser-oracle/   differential oracle against libpg_query (dev-only)
+crates/pg-parser-codegen/  generates the tree types, keywords and walkers from pg_query.proto
+corpus/                    in-repo SQL and PL/pgSQL corpus and baselines
+fuzz/                      cargo-fuzz targets (its own workspace)
+third_party/               PostgreSQL and libpg_query sources the port follows
+docs/                      architecture, oracle workflow, regress baseline
+```
 
 ## License
 
 [MIT](LICENSE) © 2026 Scalable Technology, Inc.
 
-Ports of PostgreSQL and libpg_query code carry their own notices: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Parts are ports of PostgreSQL and libpg_query. Their notices are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
