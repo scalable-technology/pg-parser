@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compat;
 pub mod deparse;
 pub mod error;
 mod input;
@@ -35,6 +36,7 @@ pub mod protobuf;
 pub mod splitter;
 mod values;
 
+pub use compat::{fingerprint, normalize, Fingerprint};
 pub use deparse::deparse;
 pub use error::{Error, Result, Span};
 pub use keywords::lookup_keyword;
