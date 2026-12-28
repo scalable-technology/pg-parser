@@ -406,23 +406,19 @@ fn utility_trees_match_the_oracle() {
     }
 }
 
-/// These unbuilt utility forms are valid PostgreSQL and return Unsupported.
+/// This unbuilt utility form is valid PostgreSQL and returns Unsupported.
+/// (`COMMENT ON AGGREGATE` and `OPERATOR` are built since W3-b:
+/// tests/ddl_operator_cast.rs.)
 #[test]
 fn unbuilt_utility_forms_are_unsupported() {
-    for sql in [
-        "COMMENT ON AGGREGATE a(int) IS 'x'",
-        "COMMENT ON OPERATOR + (int, int) IS 'x'",
-        "COMMENT ON OPERATOR class.+ (int, int) IS 'x'",
-        "CALL operator(1)",
-    ] {
-        let oracle = pg_query::parse(sql);
-        assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
-            "{sql:?}: must be Unsupported: {pure:?}"
-        );
-    }
+    let sql = "CALL operator(1)";
+    let oracle = pg_query::parse(sql);
+    assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
+    let pure = pg_parser::parse(sql);
+    assert!(
+        matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
+        "{sql:?}: must be Unsupported: {pure:?}"
+    );
 }
 
 /// The bucket counts of a sweep.

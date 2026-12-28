@@ -7,9 +7,9 @@
 //!
 //! | Family | Files | Built (M4a) |
 //! | --- | --- | --- |
-//! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT` |
+//! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs`, `utility_copy.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT`, `COPY` |
 //! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`; not `SECURITY LABEL` or user mappings |
-//! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, the other catalog objects, every generic `DROP` |
+//! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs`, `schema_obj_publication.rs`, `schema_obj_statistics.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, publications, extended statistics, the other catalog objects, every generic `DROP` |
 //! | table | `table.rs`, `table_column.rs`, `table_alter.rs`, `view.rs` | tables, views, materialized views, `CREATE TABLE AS`, columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
 //! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs` | functions, procedures, triggers, event triggers, `ALTER`/`DROP` of routines, languages, triggers and rules; not aggregates, operators, casts, transforms, `CREATE LANGUAGE`, `CREATE RULE` |
 //!
@@ -29,7 +29,7 @@
 //! The router only peeks. Each family's entry function starts with the
 //! cursor at the statement's first token, so it reads its own keywords
 //! (with [`Parser::read_create_head`] for `CREATE`). What no family owns is
-//! [`crate::Error::Unsupported`] at the first token, for example `COPY`.
+//! [`crate::Error::Unsupported`] at the first token, for example `DECLARE`.
 //!
 //! **The fail-closed contract.** A statement parser returns `Ok` only with
 //! the cursor at the `;` that ends the statement or at the end of input.
@@ -79,6 +79,7 @@ mod set;
 mod signature;
 mod table;
 mod utility;
+mod utility_copy;
 mod view;
 
 #[cfg(test)]
@@ -111,6 +112,7 @@ impl<'a> Parser<'a> {
     /// router checks it (the fail-closed contract, module docs).
     pub(super) fn parse_ddl_stmt(&mut self, token: &'a Token) -> Result<Node> {
         let stmt = match self.route() {
+            Some(Family::Utility) if self.at_keyword(PgToken::Copy) => self.parse_copy_stmt(),
             Some(Family::Utility) => self.parse_utility_stmt(),
             Some(Family::Security) => self.parse_security_stmt(),
             Some(Family::SchemaObj) => self.parse_schema_obj_stmt(),
@@ -151,7 +153,8 @@ impl<'a> Parser<'a> {
                 Some(Family::Security)
             }
             PgToken::ImportP | PgToken::Refresh => Some(Family::SchemaObj),
-            PgToken::Set
+            PgToken::Copy
+            | PgToken::Set
             | PgToken::Reset
             | PgToken::Show
             | PgToken::Discard

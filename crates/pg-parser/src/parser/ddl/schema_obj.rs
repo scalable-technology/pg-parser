@@ -16,6 +16,8 @@
 //!   ... alter_table_cmds` (the table slice's command reader);
 //! - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE [TO v] | SET SCHEMA`;
 //! - `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION`, `DROP SUBSCRIPTION`;
+//! - publications, table/schema lists and row filters: schema_obj_publication.rs;
+//! - extended statistics and their expressions: schema_obj_statistics.rs;
 //! - `CREATE COLLATION`, `CREATE [DEFAULT] CONVERSION`, `CREATE TEXT
 //!   SEARCH ...`, `CREATE ACCESS METHOD`;
 //! - `REFRESH MATERIALIZED VIEW`;
@@ -31,8 +33,12 @@
 mod drop;
 #[path = "schema_obj_index.rs"]
 mod index;
+#[path = "schema_obj_publication.rs"]
+mod publication;
 #[path = "schema_obj_schema.rs"]
 mod schema;
+#[path = "schema_obj_statistics.rs"]
+mod statistics;
 #[path = "schema_obj_type.rs"]
 mod types;
 
@@ -86,6 +92,8 @@ impl Parser<'_> {
                     | PgToken::DomainP
                     | PgToken::Extension
                     | PgToken::Subscription
+                    | PgToken::Publication
+                    | PgToken::Statistics
                     | PgToken::Collation
                     | PgToken::ConversionP
                     | PgToken::Default
@@ -111,6 +119,8 @@ impl Parser<'_> {
             Some(PgToken::ConversionP | PgToken::Default) => self.parse_create_conversion(),
             Some(PgToken::TextP) => self.parse_create_text_search(),
             Some(PgToken::Access) => self.parse_create_am(),
+            Some(PgToken::Publication) => self.parse_create_publication(),
+            Some(PgToken::Statistics) => self.parse_create_statistics(),
             _ => self.parse_create_subscription(),
         }
     }
@@ -151,17 +161,20 @@ impl Parser<'_> {
                 one(self);
                 self.parse_alter_extension()
             }
-            Some(T::Collation | T::ConversionP | T::Statistics) => {
+            Some(T::Statistics) => {
+                one(self);
+                self.parse_alter_statistics()
+            }
+            Some(T::Publication) => {
+                one(self);
+                self.parse_alter_publication()
+            }
+            Some(T::Collation | T::ConversionP) => {
                 one(self);
                 let kind = match object {
                     Some(T::Collation) => ObjectType::ObjectCollation,
-                    Some(T::ConversionP) => ObjectType::ObjectConversion,
-                    _ => ObjectType::ObjectStatisticExt,
+                    _ => ObjectType::ObjectConversion,
                 };
-                if kind == ObjectType::ObjectStatisticExt && self.at_if_exists() {
-                    // `ALTER STATISTICS IF EXISTS any_name SET STATISTICS`.
-                    return Err(self.unsupported_here("ALTER STATISTICS IF EXISTS"));
-                }
                 let names = self.parse_any_name_nodes()?;
                 self.parse_alter_forms(kind, AlterTarget::AnyName(names), ALL_FORMS)
             }
@@ -188,14 +201,11 @@ impl Parser<'_> {
                     },
                 )
             }
-            Some(T::Server | T::Publication | T::Subscription | T::Tablespace) => {
+            Some(T::Server | T::Subscription | T::Tablespace) => {
                 one(self);
                 let name = self.parse_col_id()?;
                 let (kind, target) = match object {
                     Some(T::Server) => (ObjectType::ObjectForeignServer, AlterTarget::Name(name)),
-                    Some(T::Publication) => {
-                        (ObjectType::ObjectPublication, AlterTarget::Name(name))
-                    }
                     Some(T::Subscription) => return self.parse_alter_subscription(first, name),
                     _ => (ObjectType::ObjectTablespace, AlterTarget::SubName(name)),
                 };
@@ -229,12 +239,6 @@ impl Parser<'_> {
             }
             _ => Err(self.unsupported(first, "ALTER of this object")),
         }
-    }
-
-    /// Whether `IF EXISTS` is at the cursor.
-    fn at_if_exists(&self) -> bool {
-        keyword_id(self.peek()) == Some(PgToken::IfP)
-            && keyword_id(self.peek_nth(1)) == Some(PgToken::Exists)
     }
 
     // ---- schemas -------------------------------------------------------

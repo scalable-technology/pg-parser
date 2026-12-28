@@ -1,6 +1,5 @@
-//! `COMMENT ON <object> IS comment_text` (M4a-1): `CommentStmt` (gram.y
-//! 7049), every object kind but `AGGREGATE` (`aggr_args` is not built)
-//! and `OPERATOR` (`operator_with_argtypes`), which are Unsupported.
+//! `COMMENT ON <object> IS comment_text` (M4a-1, W3-b): `CommentStmt`
+//! (gram.y 7049), every object kind.
 //!
 //! The `object` node is the oracle's (`dump-ast`):
 //! - `object_type_any_name any_name` and `COLUMN any_name`: a `List` of
@@ -9,6 +8,10 @@
 //! - `TYPE_P Typename`, `DOMAIN_P Typename`: a `TypeName`;
 //! - `FUNCTION`, `PROCEDURE`, `ROUTINE function_with_argtypes`: an
 //!   `ObjectWithArgs`;
+//! - `OPERATOR operator_with_argtypes`: an `ObjectWithArgs` with
+//!   `objargs` only (parser/ddl/routine_operator.rs);
+//! - `AGGREGATE aggregate_with_argtypes`: an `ObjectWithArgs` of the
+//!   aggregate's arguments (parser/ddl/routine_aggregate.rs);
 //! - `CONSTRAINT name ON any_name`, `object_type_name_on_any_name name ON
 //!   any_name` (`POLICY`, `RULE`, `TRIGGER`): a `List` of the table's
 //!   names and then the `String` name;
@@ -193,8 +196,15 @@ impl<'a> Parser<'a> {
                     list_node(vec![type_name_node(source), type_name_node(target)]),
                 ))
             }
-            Some(T::Aggregate | T::Operator) => {
-                Err(self.unsupported(first, "COMMENT ON AGGREGATE or OPERATOR"))
+            Some(T::Operator) => {
+                self.bump();
+                let operator = self.parse_operator_with_argtypes()?;
+                Ok((O::ObjectOperator, object_with_args_node(operator)))
+            }
+            Some(T::Aggregate) => {
+                self.bump();
+                let aggregate = self.parse_aggregate_with_argtypes()?;
+                Ok((O::ObjectAggregate, object_with_args_node(aggregate)))
             }
             _ => Err(self.syntax(Some(first))),
         }

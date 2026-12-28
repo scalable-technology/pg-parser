@@ -172,7 +172,6 @@ fn unbuilt_schema_obj_forms_are_unsupported() {
         ("ALTER TYPE a SET (receive = none)", 13),
         ("ALTER DOMAIN d SET NOT NULL", 15),
         ("ALTER EXTENSION a ADD TABLE t", 18),
-        ("ALTER STATISTICS IF EXISTS s SET STATISTICS 1", 17),
         ("ALTER COLLATION c REFRESH VERSION", 18),
         ("ALTER SERVER s OPTIONS (a 'b')", 15),
         ("CREATE FOREIGN DATA WRAPPER w", 0),
