@@ -1117,7 +1117,7 @@ mod tests {
     #[test]
     fn outside_the_seed_grammar_is_unsupported() {
         for (sql, offset) in [
-            ("CREATE TABLESPACE ts LOCATION '/tmp'", 0),
+            ("CREATE DOMAIN d int UNIQUE", 20),
             ("SELECT (1 AS a)", 10),
             ("SELECT (1)(2)", 10),
         ] {

@@ -193,7 +193,7 @@ fn embedded_sql_uses_the_sql_parser_verdict() {
 
 #[test]
 fn unbuilt_embedded_sql_propagates_unsupported() {
-    let sql = routine("BEGIN CREATE TABLESPACE ts LOCATION '/tmp'; END");
+    let sql = routine("BEGIN CREATE DOMAIN d int UNIQUE; END");
     assert!(pg_query::parse_plpgsql(&sql).is_ok());
     assert!(matches!(
         pg_parser::parse_plpgsql(&sql),

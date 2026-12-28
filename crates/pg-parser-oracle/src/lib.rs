@@ -1096,8 +1096,8 @@ mod tests {
     /// A grammar gap is Unsupported, and diff_parse reports it as a mismatch.
     #[test]
     fn oracle_parse_and_deparse_of_ddl_are_unsupported() {
-        let sql = "CREATE TABLESPACE ts LOCATION '/tmp'";
-        let oracle = pg_query::parse(sql).expect("oracle accepts the tablespace");
+        let sql = "CREATE DOMAIN d int UNIQUE";
+        let oracle = pg_query::parse(sql).expect("oracle accepts the domain");
         assert_eq!(oracle.protobuf.stmts.len(), 1);
         let pure = pg_parser::parse(sql);
         assert!(
@@ -1521,7 +1521,7 @@ mod tests {
 
     #[test]
     fn diff_parse_requires_a_syntax_verdict_on_both_sides() {
-        let diff = diff_parse("CREATE TABLESPACE");
+        let diff = diff_parse("CREATE DOMAIN d int UNIQUE garbage");
         assert_eq!(
             (diff.oracle_ok, diff.pure_ok, diff.matched),
             (false, false, false)
@@ -1714,7 +1714,7 @@ mod tests {
         );
         // A rejected block with an unbuilt statement still counts once.
         assert_eq!(
-            check_parse_block("SELECT 1; CREATE TABLESPACE"),
+            check_parse_block("SELECT 1; CREATE DOMAIN d int UNIQUE garbage"),
             vec![Outcome::Unsupported]
         );
     }

@@ -7,7 +7,7 @@
 //! - the corpus files corpus/sql/m4a/table*.sql: every unit equal, each
 //!   file also as one input (so `stmt_location` and `stmt_len` count);
 //! - the negatives corpus/negative/m4a/table_*.sql: both reject;
-//! - the shapes left Unsupported (fail closed): never `Ok`, never Syntax;
+//! - the shapes once left Unsupported (`ALL IN TABLESPACE`) are built;
 //! - a mutation sweep over every corpus statement: each truncation at a
 //!   token boundary (and each completed with a few tokens, since a sweep
 //!   of prefixes alone cannot see a false accept), each single-token
@@ -192,23 +192,18 @@ fn table_negatives_are_syntax_errors_in_both() {
     }
 }
 
-/// These unbuilt table forms are valid PostgreSQL and return Unsupported.
+/// The last table shapes left Unsupported, `ALTER ... ALL IN TABLESPACE`
+/// (V1-a: parser/ddl/tablespace.rs, and tests/ddl_catalog_tail.rs), parse
+/// to the oracle's tree. (EXCLUDE and partition key expressions are built:
+/// tests/ddl_table_gaps.rs.)
 #[test]
-fn unbuilt_table_shapes_are_unsupported() {
+fn formerly_unbuilt_table_shapes_are_built() {
     for sql in [
-        // ALTER ... ALL IN TABLESPACE. (EXCLUDE and partition key
-        // expressions are built: tests/ddl_table_gaps.rs.)
         "ALTER TABLE ALL IN TABLESPACE a SET TABLESPACE b",
         "ALTER INDEX ALL IN TABLESPACE a OWNED BY r SET TABLESPACE b NOWAIT",
         "ALTER MATERIALIZED VIEW ALL IN TABLESPACE a SET TABLESPACE b",
     ] {
-        let oracle = pg_query::parse(sql);
-        assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { .. })),
-            "{sql:?}: must be Unsupported: {pure:?}"
-        );
+        assert_equal_tree(sql, 1);
     }
 }
 

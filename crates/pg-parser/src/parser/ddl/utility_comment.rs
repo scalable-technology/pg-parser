@@ -58,7 +58,7 @@ impl<'a> Parser<'a> {
 
     /// The object kind and `object` node after `COMMENT ON` (module docs).
     /// A keyword that names no object kind is a syntax error at it.
-    fn parse_comment_object(&mut self) -> Result<(ObjectType, Node)> {
+    pub(in crate::parser::ddl) fn parse_comment_object(&mut self) -> Result<(ObjectType, Node)> {
         use ObjectType as O;
         use PgToken as T;
         let Some(first) = self.peek() else {

@@ -142,19 +142,25 @@ fn set_reset_discard_negatives_are_syntax_errors() {
     }
 }
 
-/// These unbuilt statements are valid PostgreSQL and return Unsupported
-/// at the first token.
+/// The last statements that were Unsupported at their first token (V1-a
+/// built them) parse to the oracle's tree. No valid statement is
+/// Unsupported at its first token now; a form left unbuilt is Unsupported
+/// where it leaves the built grammar (`CREATE DOMAIN d int UNIQUE`, at
+/// `UNIQUE`).
 #[test]
-fn unbuilt_statements_are_unsupported_at_the_first_token() {
-    for sql in ["CREATE TABLESPACE ts LOCATION '/tmp'", "CREATE DATABASE db"] {
-        let oracle = pg_query::parse(sql);
-        assert!(oracle.is_ok(), "{sql:?}: the oracle accepts it: {oracle:?}");
-        let pure = pg_parser::parse(sql);
-        assert!(
-            matches!(pure, Err(pg_parser::Error::Unsupported { offset: 0, .. })),
-            "{sql:?}: must be Unsupported at byte 0: {pure:?}"
-        );
-    }
+fn formerly_unbuilt_statements_are_built() {
+    assert_equal_tree("CREATE TABLESPACE ts LOCATION '/tmp'", 1);
+    assert_equal_tree("CREATE DATABASE db", 1);
+    let sql = "CREATE DOMAIN d int UNIQUE";
+    assert!(
+        pg_query::parse(sql).is_ok(),
+        "{sql:?}: the oracle accepts it"
+    );
+    let pure = pg_parser::parse(sql);
+    assert!(
+        matches!(pure, Err(pg_parser::Error::Unsupported { offset: 20, .. })),
+        "{sql:?}: must be Unsupported at byte 20: {pure:?}"
+    );
 }
 
 /// The special SET forms (built in M4a-1, parser/ddl/utility.rs): the
