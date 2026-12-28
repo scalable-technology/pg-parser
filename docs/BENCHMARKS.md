@@ -13,6 +13,7 @@ These measurements compare the public Rust APIs of `pg-parser` and `pg_query`
 | OS | macOS 26.6.2 (25G83), arm64 |
 | Rust | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
 | C compiler | Apple clang 21.0.0 (`clang-2100.1.1.101`) |
+| Oracle dependencies | `pg_query = "=6.1.1"`, `prost` resolved to 0.13.5 |
 
 ## Reproduce
 
@@ -50,10 +51,11 @@ details on the psql filter and differential tests, see the
 - The other modes use individual statements. The reference parser splitter
   supplies the slices, with the reference scanner splitter as a fallback when
   the file fails to parse. If both fail, the whole file is excluded from
-  statement modes. The `parse` full corpus row covers every slice that yields
-  one reference statement and parses on both sides. The category rows group
-  those shared successes. Complex queries include `MERGE` and SELECT/DML
-  trees with a CTE, join, subquery, window, or set operation. DDL uses the
+  statement modes. Every `parse` row requires one reference statement, success
+  on both sides, and exact abstract syntax tree (AST) equality after converting
+  the oracle tree, including source positions as in `check` mode. Complex
+  queries include `MERGE` and SELECT/DML trees with a CTE, join, subquery,
+  window, or set operation. DDL uses the
   leading keyword (`CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, `REVOKE`, or
   `TRUNCATE`). Other SQL contributes to the full corpus row.
 - `parse_plpgsql` measures routine-bearing slices in `corpus/plpgsql/`.
@@ -66,9 +68,10 @@ details on the psql filter and differential tests, see the
   The p95 uses nearest rank. Median throughput divides the input bytes or
   statement count by median latency. One MB is 1,000,000 bytes. The throughput
   ratio divides the unrounded C median by the unrounded Rust median.
-- Input loading, corpus preparation, and API success checks happen outside
-  the timer. The timer includes each public API call and disposal of its
-  result. Round latencies describe this single machine and these workloads.
+- Input loading, corpus preparation, and API success and equality checks
+  happen outside the timer. The timer includes each public API call and
+  disposal of its result. A release rerun with the AST check confirmed that
+  the published 20-round measurements use the same parse inputs.
 
 ## In-repo corpus
 
@@ -109,36 +112,109 @@ PL/pgSQL timing uses the in-repo fixture above.
 
 ## What the measurements show
 
-- For statements both parsers accepted, Rust was **5.83×** as fast on the in-repo
-  corpus and **5.38×** as fast on regress. Rust also led on scan, scanner split,
-  and deparse in both runs. The C wrapper crosses the FFI boundary and decodes
-  protobuf for scan and parse. Its deparse API encodes the tree before passing
-  it to C. The Rust APIs work directly with Rust data structures.
-- The C parser-based splitter was **2.25×** as fast in-repo and **2.53×** as
-  fast on regress. It uses PostgreSQL's Bison-generated parser and returns
-  ranges without producing a serialized tree. Rust's splitter runs the full
-  Rust parser, builds an owned AST, and drops it after extracting the ranges.
-- The C PL/pgSQL API was **1.39×** as fast on the one routine measured.
-  `pg-parser` returns JSON text, and `pg_query` returns a decoded JSON value.
-  This fixture is too small to establish a general PL/pgSQL performance trend.
+For statements with identical trees, `pg_parser::parse` was **5.83×** as fast
+in-repo and **5.38×** as fast on regress. The public `pg_query::parse` API in
+6.1.1 includes three costs beyond the C parser itself.
 
-## WASM release library size
+1. Rust copies the input into a NUL-terminated `CString` and calls C through FFI.
+2. C encodes the tree as protobuf. Rust decodes it with `prost`.
+3. `pg_query::ParseResult::new` eagerly walks the AST for every statement on
+   each successful call. It builds `HashSet`s for tables, CTE names, functions,
+   and filter columns, and a `HashMap` for aliases. These collections own their
+   strings. It also scans captured stderr for warning lines.
 
-The builds target `wasm32-unknown-unknown`. The sizes below are exact byte
-counts for Cargo's `libpg_parser.rlib` archive, including its Rust metadata.
-A linked application's size depends on which APIs it uses and its link flags.
+`pg_parser::parse` returns only the parsed tree. Callers analyze it on demand.
+The Rust APIs also led on scan, scanner split, and deparse in both runs.
 
-| Features | `libpg_parser.rlib` bytes |
-| --- | ---: |
-| Default (`serde`) | 36,957,928 |
-| `--no-default-features` | 16,431,844 |
+The `split_with_parser` row is the nearest core-to-core comparison of
+PostgreSQL's Bison parser and `pg-parser`'s recursive-descent parser.
+`libpg_query` was **2.25×** as fast in-repo and **2.53×** as fast on PG17.4
+regress. The C splitter returns statement ranges and skips protobuf encoding
+and eager tree analysis. `pg_parser::split_with_parser` runs the full Rust
+parser, builds an owned AST, and drops it after extracting the ranges.
+
+The C PL/pgSQL API was **1.39×** as fast on the one routine measured.
+`pg-parser` returns JSON text, and `pg_query` returns a decoded JSON value.
+This fixture is too small to establish a general PL/pgSQL performance trend.
+
+## Linked Wasm release size
+
+These are byte counts for a linked `cdylib` targeting `wasm32-unknown-unknown`.
+The release build uses `opt-level = "s"`, LTO, and symbol stripping. The module
+exports `parse(ptr, len)`, which accepts UTF-8 SQL in linear memory and returns
+the statement count or `-1` on error. The sizes cover this parse-only interface.
+
+| `pg-parser` features | Raw `.wasm` bytes | `gzip -9` bytes |
+| --- | ---: | ---: |
+| Default (`serde`) | 1,311,683 | 334,161 |
+| `--no-default-features` | 1,312,575 | 334,611 |
+
+Run from the repository root with Python 3 and gzip. The script builds both
+variants in a temporary directory under `/tmp` and removes it on exit.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-unset CARGO_TARGET_DIR DOCS_RS RUSTC_WRAPPER
-export RUSTC_WRAPPER="" CARGO_TARGET_DIR="$PWD/target.noindex"
-cargo build -p pg-parser --target wasm32-unknown-unknown --release
-wc -c < target.noindex/wasm32-unknown-unknown/release/libpg_parser.rlib
-cargo build -p pg-parser --target wasm32-unknown-unknown --release --no-default-features
-wc -c < target.noindex/wasm32-unknown-unknown/release/libpg_parser.rlib
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+pg_parser_crate = json.dumps(str(Path.cwd() / "crates/pg-parser"), ensure_ascii=False)
+with TemporaryDirectory(prefix="pg-parser-wasm.", dir="/tmp") as work:
+    root = Path(work)
+    (root / "src").mkdir()
+    (root / "Cargo.toml").write_text(f"""\
+[package]
+name = "pg-parser-wasm-size"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["serde"]
+serde = ["pg-parser/serde"]
+
+[dependencies]
+pg-parser = {{ path = {pg_parser_crate}, default-features = false }}
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+""")
+    (root / "src/lib.rs").write_text("""\
+/// Returns the statement count, or -1 for invalid UTF-8 or SQL.
+///
+/// # Safety
+/// `ptr` must be non-null and point to `len` initialized bytes in one
+/// Wasm allocation. `len` must fit in an `isize`. The bytes must remain
+/// valid and unchanged during the call.
+#[no_mangle]
+pub unsafe extern "C" fn parse(ptr: *const u8, len: usize) -> i32 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let Ok(sql) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    pg_parser::parse(sql).map_or(-1, |parsed| parsed.protobuf.stmts.len() as i32)
+}
+""")
+    env = os.environ.copy()
+    env.pop("DOCS_RS", None)
+    env.pop("RUSTC_WRAPPER", None)
+    target = root / "target.noindex"
+    env["CARGO_TARGET_DIR"] = str(target)
+    wasm = target / "wasm32-unknown-unknown/release/pg_parser_wasm_size.wasm"
+    for features in ([], ["--no-default-features"]):
+        subprocess.run(
+            ["cargo", "build", "--release", "--target", "wasm32-unknown-unknown", *features],
+            cwd=root, env=env, check=True,
+        )
+        with wasm.open("rb") as module:
+            compressed = subprocess.check_output(["gzip", "-9", "-n"], stdin=module)
+        print(features or "default", wasm.stat().st_size, len(compressed), flush=True)
+PY
 ```

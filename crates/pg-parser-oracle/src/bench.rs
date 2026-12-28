@@ -377,7 +377,10 @@ fn benchmark_statements(report: &mut Report<'_>, files: &[SqlFile]) -> Result<us
                 continue;
             };
             if parse {
-                if let Ok(pure) = pg_parser::parse(sql) {
+                if let Some(pure) = pg_parser::parse(sql)
+                    .ok()
+                    .filter(|pure| crate::convert::from_oracle(&oracle) == pure.protobuf)
+                {
                     parse_work.push(Work::sql(sql, 1));
                     if let Some(category) = parse_category(sql, &pure.protobuf) {
                         categories[category as usize].1.push(Work::sql(sql, 1));

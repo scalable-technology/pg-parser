@@ -128,15 +128,17 @@ What v0.1.0 does not do yet:
 
 On an Apple M5, `pg-parser` reached **308,287 statements/s** versus
 **57,299 statements/s** for `pg_query` 6.1.1 (**5.38×** as fast) on PostgreSQL
-17.4 regress statements that both accepted. It scanned at **128.13 MB/s**
+17.4 regress statements with identical parse trees. It scanned at **128.13 MB/s**
 versus **30.31 MB/s**. The C parser-based splitter was **2.53×** as fast as Rust.
+
+The **5.4×–5.8×** `parse` speedup compares `pg_parser::parse` against the full public `pg_query` Rust API, including the `CString` copy, C FFI call, protobuf encode/decode, and eager `ParseResult` analysis.
 
 ```sh
 cargo run --release -p pg-parser-oracle -- bench --iterations 20 corpus/
 ```
 
 See the [full results and reproduction steps](docs/BENCHMARKS.md) for both
-corpora, latency, and WASM release library sizes.
+corpora, latency, and linked Wasm module sizes.
 
 ## Verification
 
