@@ -1,24 +1,94 @@
 # pg-parser
 
-A pure Rust PostgreSQL 17 SQL and PL/pgSQL parser, lexer, statement splitter,
-and deparser. The crate forbids unsafe code and has no C dependencies.
+A **100% pure Rust** PostgreSQL 17.4 SQL and PL/pgSQL parser, scanner,
+statement splitter, and deparser. It uses `#![forbid(unsafe_code)]` and has
+zero C dependencies.
 
-```rust
-let parsed = pg_parser::parse("SELECT id FROM notes WHERE active")?;
-let statements = pg_parser::split_with_parser("SELECT 1; SELECT 2;")?;
-# Ok::<(), pg_parser::Error>(())
+- Minimum supported Rust version (MSRV) is **1.83** for the library.
+- The [dependency allowlist](https://github.com/tyrauber/pg-parser/blob/main/ci/pg-parser-deps.txt) has exactly **10 crates**
+  with all features, including `pg-parser` itself.
+- Builds natively for `wasm32-unknown-unknown` with or without default
+  features. The linked, stripped parse-only Wasm module is **1.31 MB raw /
+  334 KB gzipped** with default features (1,311,683 / 334,161 bytes).
+  Without default features it is 1,312,575 / 334,611 bytes.
+
+## Usage
+
+```toml
+[dependencies]
+pg-parser = "0.1"
 ```
 
-The default `serde` feature adds serialization support. Disable default features
-to use the parser without serde.
+The default `serde` feature enables serialization for the SQL tree. Set
+`default-features = false` to build without serde. The public parsing and
+inspection functions work with either feature set.
 
-Run `cargo test` from this directory to test a standalone copy. The repository's
-separate `pg-parser-oracle` crate checks parity against `pg_query` 6.1.1
-(PostgreSQL 17.4), including the full lexer corpus and upstream grammar rules.
+```rust
+use pg_parser::{normalize, parse, split_with_parser};
 
-See the [repository](https://github.com/tyrauber/pg-parser) for architecture,
-oracle tests, and development instructions.
+fn main() -> pg_parser::Result<()> {
+    let sql = "SELECT lower(title) FROM public.notes WHERE id = 42";
+    let parsed = parse(sql)?;
+    assert_eq!(parsed.tables(), ["public.notes"]);
+    assert_eq!(parsed.functions(), ["lower"]);
+    assert_eq!(
+        normalize(sql)?,
+        "SELECT lower(title) FROM public.notes WHERE id = $1",
+    );
 
-MIT licensed. See the repository's
-[third-party notices](https://github.com/tyrauber/pg-parser/blob/main/THIRD_PARTY_NOTICES.md)
-for the PostgreSQL and libpg_query notices.
+    let rendered = parsed.deparse()?;
+    assert_eq!(parse(&rendered)?.tables(), parsed.tables());
+    assert_eq!(split_with_parser("SELECT 1; SELECT 'a;b';")?.len(), 2);
+    Ok(())
+}
+```
+
+## v0.1.0 API
+
+| API | Returns |
+| --- | --- |
+| `parse` | A `ParseResult` with the raw `pg_query.proto` tree in `protobuf`. Supports PostgreSQL 17.4 SQL, including DDL and utility statements. |
+| `scan` | PostgreSQL tokens with byte offsets and keyword categories, including comments. |
+| `split_with_parser`, `split_with_scanner` | Statement slices from the input. Only the parser-based splitter checks SQL syntax. |
+| `parse_plpgsql`, `parse_plpgsql_json` | Routine values for functions, procedures, and anonymous blocks, or the libpg_query JSON array as text. |
+| `deparse`, `ParseResult::deparse` | SQL for `SELECT` with common table expressions (CTEs), joins, set operations, and windows, plus `INSERT`, `UPDATE`, `DELETE`, and `MERGE`. |
+| `protobuf::Node::deparse`, `NodeEnum::deparse` | SQL for supported statement nodes, expressions, and `TypeName` nodes. |
+| `normalize`, `fingerprint` | SQL with literals replaced by parameters, or a `pg_query`-compatible fingerprint. |
+| `ParseResult::{tables, select_tables, dml_tables, ddl_tables, cte_names}` | Table and CTE names reported by the reference walk. |
+| `ParseResult::{functions, call_functions, ddl_functions, nodes}` | Function names reported by the reference walk, or nodes from the raw tree. |
+
+The reference is `pg_query` 6.1.1, which wraps `libpg_query` 17-6.1.0.
+Tree inspection runs on demand. See the [API documentation](https://docs.rs/pg-parser)
+for the crate-root entry points, raw tree types, and advanced options such as
+`parser::parse_with_options`.
+
+Treat every parse error as a rejection. Unsupported syntax fails closed with
+`Error::Unsupported`, regardless of whether PostgreSQL accepts the input.
+Deparsing DDL and utility statements also returns `Error::Unsupported`.
+DDL and utility deparsing are planned for v0.2.0. See the
+[security policy](https://github.com/tyrauber/pg-parser/blob/main/SECURITY.md) for guidance on untrusted input.
+
+## PostgreSQL 17.4 parity and benchmarks
+
+`parse` matches the reference trees, including source positions, for
+**100% of oracle-accepted statements in PostgreSQL 17.4's regression suite**.
+The regression check covers 222 UTF-8 SQL files after stripping psql commands.
+
+On an Apple M5, the public `parse` API reached **308,287 statements/s** versus
+**57,299 statements/s** for `pg_query` 6.1.1 on regress statements with identical
+parse trees (**5.38×**). The in-repo parse workload measured **5.83×**. On the
+regress workload, scanning reached **128.13 MB/s** versus **30.31 MB/s**. The
+C parser-based splitter was **2.53×** as fast as the Rust parser-based splitter.
+
+See the [full benchmark results](https://github.com/tyrauber/pg-parser/blob/main/docs/BENCHMARKS.md) for workload counts,
+latency, throughput, and the Wasm build settings.
+
+See the [repository](https://github.com/tyrauber/pg-parser) for architecture, oracle tests,
+and development instructions.
+
+## License
+
+[MIT](LICENSE) © 2026 Scalable Technology, Inc.
+
+Parts are ports of PostgreSQL and libpg_query. See the
+[third-party notices](THIRD_PARTY_NOTICES.md).

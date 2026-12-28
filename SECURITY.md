@@ -5,7 +5,7 @@ what it defends against, how to call it safely, and how to report a bug.
 
 ## Threat model
 
-**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that the reference rejects; or a result (tokens, statements, tree) that differs from what the reference produces for the same input. A caller such as everydb checks the tree we return, and Postgres executes its own; any difference is a security bug.
+**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that the reference rejects; or a result (tokens, statements, tree) that differs from what the reference produces for the same input. A caller checks the tree we return, and Postgres executes its own; any difference is a security bug.
 **Reference:** PostgreSQL 17 exactly as libpg_query 17-6.1.0 builds it (pg_query 6.1.1, PostgreSQL 17.4), with its whole vendored patch set in third_party/libpg_query/patches. Patches 01, 04 and 09 change which SQL is accepted. Where the reference and stock PostgreSQL 17 differ, pg-parser follows the reference, with no exception buckets.
 **Out of scope:** the build machine, the toolchain and the crate's dependencies. Whoever controls them already controls the binary.
 
