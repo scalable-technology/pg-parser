@@ -557,7 +557,11 @@ const SMALL_STACK: usize = 256 * 1024;
 /// [`SMALL_STACK`] in a debug build. Measured (aarch64 macOS, debug,
 /// 2026-12-27): every shape here fits 200 KiB and not 184 KiB, the band
 /// of the other DDL shapes (196 KiB), so a frame that grows on these paths
-/// fails here before it can overflow 256 KiB.
+/// fails here before it can overflow 256 KiB. The `JSON_SCALAR` and
+/// `JSON_ARRAY` shapes (about 845 bytes a level, the heaviest operand)
+/// need a 209 KiB request, 224 KiB in 16 KiB pages (2026-12-28): they fit
+/// here because `EXCLUDE` and `PARTITION BY` charge levels for their
+/// readers' frames (parser/ddl/table_column.rs, `EXCLUDE_LEVELS`).
 const CANARY_STACK: usize = if cfg!(debug_assertions) {
     224 * 1024
 } else {
@@ -569,8 +573,13 @@ const STACK_CASE: &str = "PG_PARSER_GAPS_STACK_CASE";
 
 /// The nesting shapes of these forms: a name and the SQL, with `{q}` for
 /// `n` nested parentheses around `1`, `{p}` for `n` chained `1 + (`, `{f}`
-/// for `n` nested calls `f(`, and `{o}` for an operator with `n` schema
-/// names (`a.a.=`, each an `enter()` of `any_operator`).
+/// for `n` nested calls `f(`, `{s}` for `n` nested `JSON_SCALAR(`, `{a}`
+/// for `n` nested `JSON_ARRAY(`, `{x}` for `n` nested `XMLSERIALIZE(`,
+/// and `{o}` for an operator with `n` schema names (`a.a.=`, each an
+/// `enter()` of `any_operator`). The `exclude_opclass_*` shapes put the
+/// nesting in a type modifier of an operator class option: the deepest
+/// reader stack on these paths (Codex review of W3-j, 2026-12-28: it
+/// overflowed 256 KiB at 252 to 255 levels, under `max_depth`).
 const SHAPES: &[(&str, &str)] = &[
     ("exclude_paren_q", "CREATE TABLE t (EXCLUDE (({q}) WITH =))"),
     (
@@ -594,6 +603,26 @@ const SHAPES: &[(&str, &str)] = &[
     (
         "exclude_decorated_o",
         "CREATE TABLE t (EXCLUDE (a WITH OPERATOR({o})))",
+    ),
+    (
+        "exclude_opclass_json_scalar",
+        "CREATE TABLE t (EXCLUDE (a o(x=t({s})) WITH =))",
+    ),
+    (
+        "exclude_opclass_json_array",
+        "CREATE TABLE t (EXCLUDE (a o(x=t({a})) WITH =))",
+    ),
+    (
+        "exclude_opclass_xmlserialize",
+        "CREATE TABLE t (EXCLUDE (a o(x=t({x})) WITH =))",
+    ),
+    (
+        "exclude_call_json_scalar",
+        "CREATE TABLE t (EXCLUDE ({s} WITH =))",
+    ),
+    (
+        "alter_exclude_opclass_json_array",
+        "ALTER TABLE t ADD EXCLUDE (a o(x=t({a})) WITH =)",
     ),
     (
         "alter_exclude_paren_q",
@@ -627,6 +656,18 @@ const SHAPES: &[(&str, &str)] = &[
         "partition_of_q",
         "CREATE TABLE t PARTITION OF u FOR VALUES IN (1) PARTITION BY RANGE (s.f({q}))",
     ),
+    (
+        "partition_json_scalar",
+        "CREATE TABLE t (a int) PARTITION BY RANGE ({s})",
+    ),
+    (
+        "partition_json_array",
+        "CREATE TABLE t (a int) PARTITION BY RANGE (({a}))",
+    ),
+    (
+        "partition_xmlserialize",
+        "CREATE TABLE t (a int) PARTITION BY RANGE ({x})",
+    ),
 ];
 
 /// The SQL of `shape` at `n` levels.
@@ -634,11 +675,21 @@ fn shape_sql(shape: &str, n: usize) -> String {
     let q = format!("{}1{}", "(".repeat(n), ")".repeat(n));
     let p = format!("{}1{}", "1 + (".repeat(n), ")".repeat(n));
     let f = format!("{}1{}", "f(".repeat(n), ")".repeat(n));
+    let s = format!("{}1{}", "JSON_SCALAR(".repeat(n), ")".repeat(n));
+    let a = format!("{}1{}", "JSON_ARRAY(".repeat(n), ")".repeat(n));
+    let x = format!(
+        "{}1{}",
+        "XMLSERIALIZE(CONTENT ".repeat(n),
+        " AS text)".repeat(n)
+    );
     let o = format!("{}=", "a.".repeat(n));
     shape
         .replace("{q}", &q)
         .replace("{p}", &p)
         .replace("{f}", &f)
+        .replace("{s}", &s)
+        .replace("{a}", &a)
+        .replace("{x}", &x)
         .replace("{o}", &o)
 }
 
@@ -719,14 +770,20 @@ fn gaps_shapes_fit_the_canary_stack() {
     assert_shapes_fail_closed(CANARY_STACK);
 }
 
-/// Every shape at `max_depth` and `max_depth + 1` is `Ok` or
+/// Every shape at `max_depth - 6` to `max_depth + 1` is `Ok` or
 /// `RecursionLimit` on a `stack`-byte thread, and at 10^5 levels
-/// `RecursionLimit`: never a crash or another error. The child processes
-/// run on up to 8 workers.
+/// `RecursionLimit`: never a crash or another error. The levels just
+/// under `max_depth` are the deepest stack that parses, so they are where
+/// a frame too large for its level overflows. The child processes run on
+/// up to 8 workers.
 fn assert_shapes_fail_closed(stack: usize) {
     let max = pg_parser::ParserOptions::default().max_depth;
     let cases: Vec<(usize, usize)> = (0..SHAPES.len())
-        .flat_map(|shape| [(shape, max), (shape, max + 1), (shape, 100_000)])
+        .flat_map(|shape| {
+            (max - 6..=max + 1)
+                .chain([100_000])
+                .map(move |n| (shape, n))
+        })
         .collect();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let next = std::sync::atomic::AtomicUsize::new(0);

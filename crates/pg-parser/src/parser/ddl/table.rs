@@ -312,10 +312,11 @@ impl Parser<'_> {
                 })
             }
         };
-        self.expect_token(TokenKind::LParen)?;
+        let open = self.require_kind(TokenKind::LParen)?;
+        self.enter_levels(open, PARTITION_KEY_LEVELS)?;
         let mut part_params = Vec::new();
         loop {
-            part_params.push(self.table_part_elem()?);
+            self.table_part_elem(&mut part_params)?;
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
@@ -325,6 +326,7 @@ impl Parser<'_> {
                 t => return Err(self.syntax(t)),
             }
         }
+        self.depth -= PARTITION_KEY_LEVELS;
         Ok(Some(PartitionSpec {
             strategy: strategy.into(),
             part_params,
@@ -332,22 +334,25 @@ impl Parser<'_> {
         }))
     }
 
-    /// `part_elem` (gram.y 4513): `ColId`, `func_expr_windowless` or
-    /// `'(' a_expr ')'` ([`Parser::table_key_head`]: the `name`, or the
-    /// `expr`), then `opt_collate opt_qualified_name` (the operator
-    /// class), at its first token. Built on the heap: this frame is under
-    /// the key's expression (parser/ddl/mod.rs, "Stack").
-    fn table_part_elem(&mut self) -> Result<Node> {
+    /// `part_elem` (gram.y 4513) onto `out`: `ColId`,
+    /// `func_expr_windowless` or `'(' a_expr ')'`
+    /// ([`Parser::table_key_head`]: the `name`, or the `expr`), then
+    /// `opt_collate opt_qualified_name` (the operator class), at its first
+    /// token. Built on the heap and made a `Node` in [`push_part_elem`]:
+    /// this frame is under the key's expression (parser/ddl/mod.rs,
+    /// "Stack").
+    fn table_part_elem(&mut self, out: &mut Vec<Node>) -> Result<()> {
         let mut elem = Box::<PartitionElem>::default();
         elem.location = self.cursor_location()?;
-        (elem.name, elem.expr) = self.table_key_head()?;
+        self.table_key_head(&mut elem.name, &mut elem.expr)?;
         if self.eat_keyword(PgToken::Collate) {
             elem.collation = self.parse_any_name_nodes()?;
         }
         if self.peek().is_some_and(|t| is_col_id(&t.kind)) {
             elem.opclass = self.parse_any_name_nodes()?;
         }
-        Ok(node_of(node::Node::PartitionElem(elem)))
+        push_part_elem(out, elem);
+        Ok(())
     }
 
     /// `PartitionBoundSpec` (gram.y 3103) at the cursor:
@@ -467,9 +472,23 @@ impl Parser<'_> {
     }
 }
 
+/// The levels a `PARTITION BY` key list charges at its `(`, for the
+/// `CREATE TABLE` readers its expressions nest under. Measured (aarch64
+/// macOS, debug, 2026-12-28) with `JSON_SCALAR`, the heaviest operand per
+/// level (about 845 bytes): a key expression fits 249 levels on the
+/// 224 KiB canary, so 11 levels keep 4 to spare at `max_depth`.
+const PARTITION_KEY_LEVELS: usize = 11;
+
 #[inline(never)]
 fn create_table_node(stmt: Box<CreateStmt>) -> Node {
     node_of(node::Node::CreateStmt(*stmt))
+}
+
+/// Push a `PartitionElem` onto `out`, in its own frame (see
+/// [`Parser::table_part_elem`]).
+#[inline(never)]
+fn push_part_elem(out: &mut Vec<Node>, elem: Box<PartitionElem>) {
+    out.push(node_of(node::Node::PartitionElem(elem)));
 }
 
 /// A tree location back to a byte offset (for an error at it).

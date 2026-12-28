@@ -67,6 +67,27 @@ pub(in crate::parser) fn constraint(contype: ConstrType, location: i32) -> Box<C
     c
 }
 
+/// The levels an `EXCLUDE` charges from its `(` to its end, for the
+/// statement readers its expressions nest under (`CREATE TABLE` or `ALTER
+/// TABLE`, the constraint, the body, the element). Measured (aarch64
+/// macOS, debug, 2026-12-28) with `JSON_SCALAR`, the heaviest operand per
+/// level (about 845 bytes): an element's expression fits 239 levels on the
+/// 224 KiB canary, and its `WHERE` 242, so 21 levels keep 4 to spare at
+/// `max_depth`.
+const EXCLUDE_LEVELS: usize = 21;
+
+/// The levels an `EXCLUDE`'s `opt_definition` charges on top of
+/// [`EXCLUDE_LEVELS`]: `def_arg`'s `func_type` reader chain
+/// (parser/ddl/common.rs) holds about 11 KiB under a type modifier
+/// (`WITH (x = t(...))` fits 225 levels on the canary).
+const DEFINITION_LEVELS: usize = 14;
+
+/// The levels an element's operator class options (`a o(x = t(...))`)
+/// charge on top of [`EXCLUDE_LEVELS`]: `reloptions`, then the same
+/// `def_arg` chain, about 14 KiB (222 levels on the canary; Codex review
+/// of W3-j: 252 to 255 levels overflowed 256 KiB before this charge).
+const OPCLASS_OPTIONS_LEVELS: usize = 17;
+
 /// A `Constraint` as a `Node`.
 pub(in crate::parser) fn constraint_node(c: Box<Constraint>) -> Node {
     node_of(node::Node::Constraint(c))
@@ -75,6 +96,17 @@ pub(in crate::parser) fn constraint_node(c: Box<Constraint>) -> Node {
 /// A `ColumnDef` as a `Node`.
 pub(in crate::parser) fn column_def_node(c: Box<ColumnDef>) -> Node {
     node_of(node::Node::ColumnDef(c))
+}
+
+/// Push an `ExclusionConstraintElem` onto `out`: the two-item `List` of
+/// `elem` and the operator's names. Its own frame, so the readers under
+/// the element's expression hold no `Node` (parser/ddl/mod.rs, "Stack").
+#[inline(never)]
+fn push_exclusion(out: &mut Vec<Node>, elem: Box<IndexElem>, operator: Vec<Node>) {
+    out.push(list_node(vec![
+        node_of(node::Node::IndexElem(elem)),
+        list_node(operator),
+    ]));
 }
 
 impl Parser<'_> {
@@ -671,6 +703,9 @@ impl Parser<'_> {
     /// `opt_definition`, `OptConsTableSpace` and `OptWhereClause` (`WHERE
     /// '(' a_expr ')'`: the parentheses are the clause's, so `WHERE a > 1`
     /// is the oracle's syntax error at `a`).
+    ///
+    /// **Stack.** It charges [`EXCLUDE_LEVELS`] at its `(`, and
+    /// [`DEFINITION_LEVELS`] more while it reads `WITH (...)`.
     #[inline(never)]
     fn table_exclusion_body(&mut self, c: &mut Constraint) -> Result<()> {
         c.access_method = if self.eat_keyword(PgToken::Using) {
@@ -678,9 +713,10 @@ impl Parser<'_> {
         } else {
             "btree".to_owned()
         };
-        self.expect_token(TokenKind::LParen)?;
+        let open = self.require_kind(TokenKind::LParen)?;
+        self.enter_levels(open, EXCLUDE_LEVELS)?;
         loop {
-            c.exclusions.push(self.table_exclusion_elem()?);
+            self.table_exclusion_elem(&mut c.exclusions)?;
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
@@ -693,20 +729,25 @@ impl Parser<'_> {
         if self.eat_keyword(PgToken::Include) {
             c.including = self.parse_column_list()?;
         }
-        c.options = self.parse_opt_definition()?;
+        if let Some(with) = self.peek().filter(|t| is_keyword(t, PgToken::With)) {
+            self.enter_levels(with, DEFINITION_LEVELS)?;
+            c.options = self.parse_opt_definition()?;
+            self.depth -= DEFINITION_LEVELS;
+        }
         c.indexspace = self.table_opt_cons_table_space()?;
         if self.eat_keyword(PgToken::Where) {
             c.where_clause = Some(self.parse_paren_a_expr()?);
         }
+        self.depth -= EXCLUDE_LEVELS;
         Ok(())
     }
 
-    /// `ExclusionConstraintElem` (gram.y 4360): `index_elem WITH
-    /// any_operator`, or `index_elem WITH OPERATOR '(' any_operator ')'`.
-    /// A two-item `List`: the `IndexElem`, then the operator's `List` of
-    /// `String`s (schema names, then the operator). `OPERATOR` before
+    /// `ExclusionConstraintElem` (gram.y 4360) onto `out`: `index_elem
+    /// WITH any_operator`, or `index_elem WITH OPERATOR '(' any_operator
+    /// ')'`. A two-item `List`: the `IndexElem`, then the operator's `List`
+    /// of `String`s (schema names, then the operator). `OPERATOR` before
     /// anything but `(` is a schema name (`WITH operator.=`).
-    fn table_exclusion_elem(&mut self) -> Result<Node> {
+    fn table_exclusion_elem(&mut self, out: &mut Vec<Node>) -> Result<()> {
         let elem = self.table_index_elem()?;
         self.expect_kw(PgToken::With)?;
         let decorated = self.at_keyword(PgToken::Operator)
@@ -721,7 +762,8 @@ impl Parser<'_> {
         } else {
             self.parse_any_operator()?
         };
-        Ok(list_node(vec![elem, list_node(operator)]))
+        push_exclusion(out, elem, operator);
+        Ok(())
     }
 
     /// `index_elem` (gram.y 8206) at the cursor: a key head
@@ -729,17 +771,20 @@ impl Parser<'_> {
     /// 8174): `opt_collate`, an operator class (`any_name`, with
     /// `reloptions` after it), `opt_asc_desc`, `opt_nulls_order` (the
     /// lexer makes `NULLS` before `FIRST` or `LAST` one `NULLS_LA` token;
-    /// any other `nulls` is a `ColId`, so an operator class).
-    fn table_index_elem(&mut self) -> Result<Node> {
+    /// any other `nulls` is a `ColId`, so an operator class). The class's
+    /// options charge [`OPCLASS_OPTIONS_LEVELS`] at their `(`.
+    fn table_index_elem(&mut self) -> Result<Box<IndexElem>> {
         let mut elem = Box::<IndexElem>::default();
-        (elem.name, elem.expr) = self.table_key_head()?;
+        self.table_key_head(&mut elem.name, &mut elem.expr)?;
         if self.eat_keyword(PgToken::Collate) {
             elem.collation = self.parse_any_name_nodes()?;
         }
         if self.peek().is_some_and(|t| is_col_id(&t.kind)) {
             elem.opclass = self.parse_any_name_nodes()?;
-            if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            if let Some(open) = self.peek().filter(|t| t.kind == TokenKind::LParen) {
+                self.enter_levels(open, OPCLASS_OPTIONS_LEVELS)?;
                 elem.opclassopts = self.parse_reloptions()?;
+                self.depth -= OPCLASS_OPTIONS_LEVELS;
             }
         }
         elem.ordering = if self.eat_keyword(PgToken::Asc) {
@@ -766,7 +811,7 @@ impl Parser<'_> {
             SortByNulls::SortbyNullsDefault
         }
         .into();
-        Ok(node_of(node::Node::IndexElem(elem)))
+        Ok(elem)
     }
 
     /// The head that an `index_elem` (gram.y 8206) and a `part_elem`
@@ -785,7 +830,14 @@ impl Parser<'_> {
     /// - any other `ColId`: a column name (`a`, `coalesce`, `nulls`).
     ///
     /// Any other token starts none of them: a syntax error at it.
-    pub(super) fn table_key_head(&mut self) -> Result<(String, Option<Box<Node>>)> {
+    ///
+    /// **Stack.** On the recursion: it writes into its caller's boxed
+    /// node, so its frame holds no result.
+    pub(super) fn table_key_head(
+        &mut self,
+        name: &mut String,
+        expr: &mut Option<Box<Node>>,
+    ) -> Result<()> {
         let Some(first) = self.peek() else {
             return Err(self.syntax(None));
         };
@@ -796,15 +848,15 @@ impl Parser<'_> {
             {
                 return Err(self.syntax(Some(select)));
             }
-            return Ok((String::new(), Some(self.parse_paren_a_expr()?)));
+            *expr = Some(self.parse_paren_a_expr()?);
+        } else if self.at_index_function() {
+            *expr = Some(self.table_windowless_function()?);
+        } else if is_col_id(&first.kind) {
+            *name = self.take_name(first)?;
+        } else {
+            return Err(self.syntax(Some(first)));
         }
-        if self.at_index_function() {
-            return Ok((String::new(), Some(self.table_windowless_function()?)));
-        }
-        if is_col_id(&first.kind) {
-            return Ok((self.take_name(first)?, None));
-        }
-        Err(self.syntax(Some(first)))
+        Ok(())
     }
 
     /// A `func_expr_windowless` at the cursor: one operand
