@@ -40,10 +40,17 @@ const ATOMIC_LEVELS: usize = 3;
 /// `TableFuncTypeName` (gram.y 19133): a `TABLE` function with one column
 /// returns `SETOF` that column's type, else `SETOF pg_catalog.record`;
 /// the location is the `TABLE` keyword's (gram.y 8283).
-fn table_func_type_name(columns: &[Node], location: i32) -> TypeName {
-    let single = match columns {
-        [only] => match &only.node {
-            Some(node::Node::FunctionParameter(param)) => param.arg_type.clone(),
+///
+/// The one column's type is in the tree twice, and its modifiers can be as
+/// deep as an expression. `copy` is a second read of the columns
+/// ([`Parser::read_twice`]), and the type is moved out of it: the derived
+/// `Clone` of a deep type overflowed a 256 KiB debug stack at 5 to 16 levels
+/// (report n3hjks, crates/pg-parser-oracle/tests/ddl_signature_stack.rs).
+fn table_func_type_name(copy: Vec<Node>, location: i32) -> TypeName {
+    let mut columns = copy.into_iter();
+    let single = match (columns.next(), columns.next()) {
+        (Some(only), None) => match only.node {
+            Some(node::Node::FunctionParameter(param)) => param.arg_type,
             _ => None,
         },
         _ => None,
@@ -141,13 +148,13 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Some(table) if is_keyword(table, PgToken::Table) => {
                     self.bump();
-                    let columns = self.parse_table_func_columns()?;
+                    let (columns, copy) = self.read_twice(Self::parse_table_func_columns)?;
                     check_table_func_args(&stmt.parameters, table.span.start)?;
                     let location = offset_i32(table.span.start)?;
-                    stmt.return_type = Some(table_func_type_name(&columns, location));
+                    stmt.return_type = Some(table_func_type_name(copy, location));
                     stmt.parameters.extend(columns);
                 }
-                _ => stmt.return_type = Some(self.parse_func_type()?),
+                _ => stmt.return_type = Some(self.parse_arg_type()?),
             }
         }
         stmt.options = self.parse_createfunc_opt_list()?;
@@ -158,7 +165,8 @@ impl<'a> Parser<'a> {
     /// param_name func_type` (gram.y 8782): `FunctionParameter` nodes of
     /// mode `FUNC_PARAM_TABLE`. `param_name` is a `type_function_name`
     /// (the oracle: `TABLE (int int)`, `TABLE (a)`, `TABLE ()` and
-    /// `TABLE (a int, b out int)` are syntax errors).
+    /// `TABLE (a int, b out int)` are syntax errors). Each type is
+    /// [`Parser::parse_arg_type`]'s, as an argument's is.
     fn parse_table_func_columns(&mut self) -> Result<Vec<Node>> {
         self.expect_token(TokenKind::LParen)?;
         let mut columns = Vec::new();
@@ -167,7 +175,7 @@ impl<'a> Parser<'a> {
                 Some(t) if is_type_function_name(&t.kind) => self.take_name(t)?,
                 t => return Err(self.syntax(t)),
             };
-            let arg_type = self.parse_func_type()?;
+            let arg_type = self.parse_arg_type()?;
             columns.push(function_parameter_node(FunctionParameter {
                 name,
                 arg_type: Some(arg_type),

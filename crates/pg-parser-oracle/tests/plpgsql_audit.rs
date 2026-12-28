@@ -366,3 +366,87 @@ fn dotted_names_resolve_block_by_block() {
         ),
     ]);
 }
+
+fn inline(body: &str) -> String {
+    format!("DO $$ {body} $$;")
+}
+
+/// Report 3at9he: libpg_query compiles a DO body with PostgreSQL's own
+/// `plpgsql_compile_inline` (pl_comp.c), and a function with its own copy
+/// in pg_query_parse_plpgsql.c. Their `add_dummy_return` differ: pl_comp.c
+/// puts the RETURN in a new outer block when the root block has a label as
+/// well as when it has an EXCEPTION section; the copy does only for the
+/// EXCEPTION section. The outermost label is `inline_code_block` for DO and
+/// the function's first name otherwise; it labels the namespace that holds
+/// the parameters and `found`, not the root block's declarations.
+#[test]
+fn root_block_labels_follow_each_compiler() {
+    for body in [
+        "<<b>> DECLARE x int; BEGIN b.x := 1; END",
+        "<<b>> BEGIN NULL; END",
+        "<<b>> BEGIN END",
+        "<<b>> BEGIN RETURN; END",
+        "<<b>> BEGIN NULL; END b",
+        "<<b>> DECLARE x int; BEGIN NULL; END b;",
+        "<<b>> BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END",
+        "<<b>> BEGIN RETURN; EXCEPTION WHEN OTHERS THEN RETURN; END",
+        "<<b>> DECLARE x int; BEGIN NULL; EXCEPTION WHEN OTHERS THEN b.x := 1; END",
+        "#variable_conflict use_column\n<<b>> BEGIN NULL; END",
+        // Fields and subscripts under a label-qualified name.
+        "<<b>> DECLARE r record; BEGIN b.r.x := 1; END",
+        "<<b>> DECLARE arr int[]; BEGIN b.arr[1] := 1; END",
+        "<<b>> DECLARE r record; BEGIN b.r.arr[1] := 1; END",
+        "<<x>> DECLARE x int; BEGIN x.x := 1; END",
+        // Nested and shadowing labels.
+        "<<o1>> DECLARE x int; BEGIN <<i1>> DECLARE x int; BEGIN o1.x := 1; i1.x := 2; END; END",
+        "<<b>> DECLARE x int; BEGIN <<b>> DECLARE x int; BEGIN b.x := 1; END; END",
+        "<<b>> BEGIN <<c>> BEGIN EXIT b; END; END",
+        // Every kind of target and reference.
+        "<<b>> DECLARE x int; BEGIN SELECT 1 INTO b.x; END",
+        "<<b>> DECLARE x int; y int; BEGIN SELECT 1, 2 INTO b.x, b.y; END",
+        "<<b>> DECLARE r record; BEGIN SELECT 1 AS a INTO b.r; END",
+        "<<b>> DECLARE x int; BEGIN EXECUTE 'SELECT 1' INTO b.x; END",
+        "<<b>> DECLARE x int; BEGIN FOR b.x IN SELECT 1 LOOP END LOOP; END",
+        "<<b>> DECLARE x int; BEGIN FOR i IN 1..2 LOOP b.x := i; END LOOP; END",
+        "<<b>> DECLARE x int; BEGIN GET DIAGNOSTICS b.x = ROW_COUNT; END",
+        "<<b>> DECLARE cur refcursor; BEGIN OPEN b.cur FOR SELECT 1; CLOSE b.cur; END",
+        "<<b>> DECLARE cur refcursor; x int; BEGIN FETCH b.cur INTO b.x; END",
+        "<<b>> BEGIN LOOP EXIT b; END LOOP; END",
+        "<<b>> BEGIN EXIT b; END",
+        "<<b>> DECLARE x int; BEGIN RAISE NOTICE '%', b.x; END",
+        "<<b>> DECLARE x int; BEGIN PERFORM b.x + 1; END",
+        "<<b>> DECLARE x int; BEGIN IF b.x > 0 THEN NULL; END IF; END",
+    ] {
+        accepts(&inline(body));
+        accepts(&routine(body));
+    }
+    for sql in [
+        "DO LANGUAGE plpgsql $$ <<b>> BEGIN NULL; END $$;",
+        // The outermost label names the parameters and `found`.
+        "DO $$ BEGIN inline_code_block.found := true; END $$;",
+        "DO $$ <<b>> BEGIN inline_code_block.found := true; END $$;",
+        "DO $$ DECLARE found int; BEGIN inline_code_block.found := 1; END $$;",
+        "DO $$ <<inline_code_block>> DECLARE x int; BEGIN inline_code_block.x := 1; END $$;",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN f.found := true; END $$;",
+        "CREATE FUNCTION f(a int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN f.a := 1; END $$;",
+        "CREATE FUNCTION f(a int) RETURNS void LANGUAGE plpgsql AS $$ <<b>> DECLARE a int; BEGIN f.a := 1; b.a := 2; END $$;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ <<b>> BEGIN RETURN 1; END $$;",
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ <<b>> BEGIN RETURN NEXT 1; END $$;",
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ <<b>> BEGIN trg.new.x := 1; RETURN NEW; END $$;",
+    ] {
+        accepts(sql);
+    }
+    rejects(&[
+        ("label without the name", "DO $$ <<b>> DECLARE x int; BEGIN b.missing := 1; END $$;"),
+        ("unknown label", "DO $$ <<b>> DECLARE x int; BEGIN unknown_label.x := 1; END $$;"),
+        ("label-qualified constant", "DO $$ <<b>> DECLARE c CONSTANT int := 1; BEGIN b.c := 2; END $$;"),
+        ("DO label does not hold the root block's names", "DO $$ DECLARE x int; BEGIN inline_code_block.x := 1; END $$;"),
+        ("DO label does not hold a root record", "DO $$ DECLARE r record; BEGIN inline_code_block.r.x := 1; END $$;"),
+        ("DO has no function-name label", "DO $$ BEGIN f.found := true; END $$;"),
+        ("function label does not hold the root block's names", "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN f.x := 1; END $$;"),
+        ("schema is the function label", "CREATE FUNCTION s.f() RETURNS void LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN s.x := 1; END $$;"),
+        ("procedure label does not hold the root block's names", "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ <<b>> DECLARE x int; BEGIN p.x := 1; END $$;"),
+        ("root label does not hold parameters", "CREATE FUNCTION f(OUT o int) LANGUAGE plpgsql AS $$ <<b>> BEGIN b.o := 1; END $$;"),
+        ("function has no inline_code_block label", "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN inline_code_block.found := true; END $$;"),
+    ]);
+}

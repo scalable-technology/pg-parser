@@ -4,7 +4,12 @@ use crate::{Error, Result};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Routine {
+    /// The outermost block label: the first name of a function, or
+    /// `inline_code_block` for DO.
     pub name: Option<String>,
+    /// A DO body, which PostgreSQL's own `plpgsql_compile_inline`
+    /// compiles; libpg_query compiles a function with its own copy.
+    pub inline: bool,
     pub body: Option<String>,
     pub body_offset: usize,
     pub params: Vec<Parameter>,
@@ -462,7 +467,8 @@ impl Cursor<'_> {
     }
     fn routine(&mut self, is_do: bool) -> Result<Routine> {
         let mut r = Routine {
-            name: None,
+            name: is_do.then(|| "inline_code_block".to_owned()),
+            inline: is_do,
             body: None,
             body_offset: 0,
             params: Vec::new(),
@@ -965,7 +971,8 @@ mod tests {
         ] {
             let r = extract(sql).expect("valid DO");
             assert_eq!(r.len(), 1);
-            assert_eq!(r[0].name, None);
+            assert_eq!(r[0].name.as_deref(), Some("inline_code_block"));
+            assert!(r[0].inline);
             assert_eq!(r[0].body.as_deref(), Some("BEGIN END"));
             assert_eq!(
                 sql.get(r[0].body_offset..r[0].body_offset + 9),

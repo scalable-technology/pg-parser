@@ -2,7 +2,7 @@
 //! expression.
 
 use super::indirection::is_star;
-use super::names::{is_col_id, is_type_func_name_keyword};
+use super::names::{is_col_id, is_type_func_name_keyword, is_type_function_name};
 use super::{internal, is_keyword, offset_i32, sconst_value, Parser};
 use crate::error::{Error, Result};
 use crate::lexer::{Token, TokenKind};
@@ -486,6 +486,22 @@ impl Parser<'_> {
             // never a column named `operator`.
             _ if self.at_qual_op() => {
                 return Err(internal(token.span.start, "qual_Op at an operand"));
+            }
+            // A col_name keyword (a `ColId` that is no `type_function_name`)
+            // is no `func_name` alone (gram.y 17178), its own forms before
+            // `(` are read before this ([`c_expr_start`], the typed
+            // literals), and no rule puts `(` after a `columnref`. So the
+            // `(` is a syntax error, in every context (the oracle:
+            // `SELECT json_table('[]', '$')`, `SELECT 1 + none(1)`,
+            // `UPDATE t SET a = setof(1)`, `VALUES (xmltable(1))`), and
+            // `a.none(1)` is a call.
+            _ if is_col_id(&token.kind)
+                && !is_type_function_name(&token.kind)
+                && self
+                    .peek_nth(1)
+                    .is_some_and(|t| t.kind == TokenKind::LParen) =>
+            {
+                return Err(self.syntax(self.peek_nth(1)));
             }
             _ if is_col_id(&token.kind) => node::Node::ColumnRef(ColumnRef {
                 fields: vec![Node {

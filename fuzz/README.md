@@ -16,15 +16,21 @@ cargo run --release -p pg-parser-oracle -- fuzz --seconds 300
 cargo run --release -p pg-parser-oracle -- fuzz --seconds 60 --mode parse --seed 42
 ```
 
-- `--mode all|parse|scan|split|plpgsql|deparse` (default `all`; `split` is
-  both `split_with_scanner` and `split_with_parser`).
+- `--mode all|parse|scan|split|plpgsql|deparse|normalize|fingerprint`
+  (default `all`; `split` is both `split_with_scanner` and
+  `split_with_parser`).
+- `deparse` round-trips the oracle's SELECT, INSERT, UPDATE, DELETE and MERGE
+  trees through `pg_parser::deparse` and back through PG17.
+- `normalize` and `fingerprint` require the exact `pg_query::normalize`
+  string and the exact `pg_query::fingerprint` value and hex, and the same
+  accept/reject verdict.
 - `--seed <u64>`: the same seed gives the same inputs, so a failure replays.
 - A progress line each second on stderr; the bucket table on stdout at the end.
 - Exit 0: no failure. Exit 1: a panic, mismatch, fail-open or oracle error.
   Every distinct failure is listed with its seed, iteration, input and a
   deletion-reduced input. Exit 2: bad options.
 
-`cargo test -p pg-parser-oracle --test fuzz_diff` runs a fixed-seed 5,004-case
+`cargo test -p pg-parser-oracle --test fuzz_diff` runs a fixed-seed 5,008-case
 campaign plus the exhaustive anti-DoS families on every test run.
 
 ## 2. Nightly: libFuzzer with coverage (`cargo-fuzz`)
@@ -40,7 +46,7 @@ cargo +nightly fuzz run fuzz_split corpus/fuzz_split ../corpus/sql ../corpus/neg
 ```
 
 Targets: `fuzz_parse`, `fuzz_scan`, `fuzz_split`, `fuzz_plpgsql`,
-`fuzz_deparse`. Pass the repo's `corpus/` folders as extra seed folders, after a
+`fuzz_deparse`, `fuzz_normalize`, `fuzz_fingerprint`. Pass the repo's `corpus/` folders as extra seed folders, after a
 writable one: libFuzzer writes new inputs into the first folder.
 
 Inputs over `MAX_INPUT_BYTES` (4096) are skipped, because long `+` chains abort
@@ -56,8 +62,8 @@ the C reference itself (report oj01zo). Bytes that are not UTF-8 count as
 | `unsupported` | pg-parser returned `Unsupported`: a grammar gap, counted | no |
 | `depth` | pg-parser hit `max_depth`, and the input is proven that deep, or both reject and pg-parser with no bound rejects too | no |
 | `known-gap` | report jtlkpl: PG17 folds `- - ... - 1` into one constant; pg-parser charges a depth level per minus. Only a run of more than `max_depth` prefix signs on a numeric constant; any other premature depth limit is a `mismatch` | no |
-| `not-candidate` | deparse: the oracle rejects the input, or it is not all SELECT | no |
-| `oracle-abort` | plpgsql: `CREATE FUNCTION`/`PROCEDURE` with no `AS` string aborts the C reference (report lnm1hs); pg-parser is still run, for panics | no |
+| `not-candidate` | deparse: the oracle rejects the input, or it is not all SELECT, INSERT, UPDATE, DELETE or MERGE | no |
+| `oracle-abort` | plpgsql: `CREATE FUNCTION`/`PROCEDURE` or `DO` with no `AS` string aborts the C reference (reports lnm1hs, ch02y1); pg-parser is still run, for panics | no |
 | `invalid-utf8` | libFuzzer bytes that are not UTF-8 | no |
 | `mismatch`, `fail-open`, `oracle-error`, `panic` | a bug | yes |
 

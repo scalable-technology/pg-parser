@@ -1,6 +1,6 @@
 //! Deterministic differential fuzzing and anti-DoS checks (`fuzz` module).
 //!
-//! The seed is fixed, so CI runs the same 5,004 cases every time. The other
+//! The seed is fixed, so CI runs the same 5,008 cases every time. The other
 //! tests walk adversarial families exhaustively: a NUL byte at every position,
 //! every truncation of quotes, comments and escapes, every UTF-8 boundary of
 //! multi-byte text, 64 KiB operator runs (pure only: the C reference is
@@ -18,13 +18,16 @@ use pg_parser_oracle::fuzz::{
     Rng, DEFAULT_SEED,
 };
 
-/// Every check that takes arbitrary text. Deparse takes only accepted SELECT.
-const TEXT_CHECKS: [Check; 5] = [
+/// Every check that takes arbitrary text. Deparse takes only accepted SELECT
+/// and DML.
+const TEXT_CHECKS: [Check; 7] = [
     Check::Scan,
     Check::SplitScanner,
     Check::SplitParser,
     Check::Parse,
     Check::Plpgsql,
+    Check::Normalize,
+    Check::Fingerprint,
 ];
 
 /// Run `checks` on each input; return every failure, not only the first.
@@ -55,13 +58,15 @@ fn assert_clean(cases: usize, failed: &[String]) {
 /// mutual rejection fails the run. When pg-parser gains coverage, tighten the
 /// numbers to the new table. A corpus or generator change re-baselines them,
 /// with the old and new table in the commit message.
-const RATCHET: [(Check, u64, u64, u64); 6] = [
-    (Check::Scan, 688, 0, 0),
-    (Check::SplitScanner, 680, 0, 0),
-    (Check::SplitParser, 271, 63, 0),
-    (Check::Parse, 260, 49, 6),
-    (Check::Plpgsql, 219, 11, 0),
-    (Check::Deparse, 266, 0, 0),
+const RATCHET: [(Check, u64, u64, u64); 8] = [
+    (Check::Scan, 515, 0, 0),
+    (Check::SplitScanner, 522, 0, 0),
+    (Check::SplitParser, 197, 35, 0),
+    (Check::Parse, 185, 22, 1),
+    (Check::Plpgsql, 181, 9, 0),
+    (Check::Deparse, 178, 0, 0),
+    (Check::Normalize, 205, 32, 1),
+    (Check::Fingerprint, 195, 34, 5),
 ];
 
 #[test]
@@ -69,14 +74,14 @@ fn five_thousand_differential_mutations() {
     let mut generator = Generator::from_repo_corpus(DEFAULT_SEED).expect("all four seed families");
     assert!(generator.seed_count() > 100, "{}", generator.seed_count());
     let start = Instant::now();
-    let (stats, findings) = campaign(&mut generator, Mode::All, |s| s.inputs >= 5_004);
+    let (stats, findings) = campaign(&mut generator, Mode::All, |s| s.inputs >= 5_008);
     let table = stats.table(start.elapsed());
     println!("{table}");
     assert!(findings.is_empty(), "{}", findings.report(DEFAULT_SEED));
     for (check, equal, unsupported, known_gap) in RATCHET {
         let row = &stats.buckets[check as usize];
         let name = check.name();
-        assert_eq!(row.iter().sum::<u64>(), 834, "{name}\n{table}");
+        assert_eq!(row.iter().sum::<u64>(), 626, "{name}\n{table}");
         assert!(
             row[Bucket::Equal as usize] >= equal,
             "{name}: accepted-both equal fell below {equal}\n{table}"
@@ -133,6 +138,71 @@ fn every_check_compares_real_input() {
         check(Check::Deparse, "CREATE TABLE t (a int)").ok(),
         Some(Bucket::NotCandidate)
     );
+}
+
+/// Deparse round-trips DML as well as SELECT, each statement kind alone and
+/// mixed in one input. A utility statement anywhere takes the input out of
+/// scope.
+#[test]
+fn deparse_round_trips_dml() {
+    for sql in [
+        "INSERT INTO t (a, b) VALUES (1, 'x'), (2, NULL) RETURNING a",
+        "INSERT INTO t SELECT 1 ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.a > 0",
+        "UPDATE t SET a = a + 1 FROM u WHERE t.id = u.id RETURNING *",
+        "DELETE FROM ONLY t AS x USING u WHERE x.id = u.id RETURNING x.id",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v \
+         WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, 1)",
+        "WITH d AS (DELETE FROM t RETURNING *) INSERT INTO log SELECT * FROM d",
+        "SELECT 1; UPDATE t SET a = 2; DELETE FROM t",
+    ] {
+        assert_eq!(
+            check(Check::Deparse, sql).map_err(|f| f.to_string()),
+            Ok(Bucket::Equal),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        check(Check::Deparse, "DELETE FROM t; CREATE TABLE t (a int)").ok(),
+        Some(Bucket::NotCandidate)
+    );
+}
+
+/// normalize and fingerprint: exact equality on accepted input, a compared
+/// rejection on invalid input and on a NUL byte, and a clean campaign of each
+/// mode alone that compares real accepted input.
+#[test]
+fn normalize_and_fingerprint_modes_compare() {
+    for which in [Check::Normalize, Check::Fingerprint] {
+        let name = which.name();
+        for sql in [
+            "SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = $1",
+            "INSERT INTO t VALUES (1, 'a') RETURNING id",
+            "UPDATE t SET a = -1.5 WHERE b IN (1, 2, 3)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "SELECT 1; SELECT 'two' /* c */;",
+        ] {
+            assert_eq!(
+                check(which, sql).map_err(|f| f.to_string()),
+                Ok(Bucket::Equal),
+                "{name}: {sql}"
+            );
+        }
+        for sql in ["SELECT FROM;", "SELECT 'x", "SELECT 1\0"] {
+            assert_eq!(
+                check(which, sql).ok(),
+                Some(Bucket::Rejected),
+                "{name}: {sql:?}"
+            );
+        }
+        let mode = Mode::from_name(name).expect("a mode per check");
+        assert_eq!(mode.checks(), [which]);
+        let mut generator = Generator::from_repo_corpus(DEFAULT_SEED).expect("corpus");
+        let (stats, findings) = campaign(&mut generator, mode, |s| s.inputs >= 400);
+        assert!(findings.is_empty(), "{}", findings.report(DEFAULT_SEED));
+        let row = &stats.buckets[which as usize];
+        assert_eq!(row.iter().sum::<u64>(), 400, "{name}");
+        assert!(row[Bucket::Equal as usize] >= 100, "{name}: {row:?}");
+    }
 }
 
 /// The oracle refuses a NUL as a conversion error, not a parse verdict; the
@@ -482,8 +552,9 @@ fn deep_nesting_fails_closed_on_a_small_stack() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The reference aborts the process on these (report lnm1hs). The guard must
-/// see each one, and only these, so the fuzzer never sends them.
+/// The reference aborts the process on these (reports lnm1hs and ch02y1: a
+/// `DO` with no source string). The guard must see each one, and only these,
+/// so the fuzzer never sends them.
 #[test]
 fn oracle_abort_guard_is_exact() {
     for sql in [
@@ -493,6 +564,9 @@ fn oracle_abort_guard_is_exact() {
         "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END",
         "CREATE PROCEDURE p() LANGUAGE plpgsql",
         "SELECT 1; CREATE PROCEDURE p()",
+        "DO LANGUAGE plpgsql",
+        "DO LANGUAGE sql",
+        "SELECT 1; DO LANGUAGE plpgsql;",
     ] {
         assert!(aborts_oracle_plpgsql(sql), "{sql}");
         // Reaching the next line proves the oracle was not called.
@@ -506,6 +580,9 @@ fn oracle_abort_guard_is_exact() {
         "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
         "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql",
         "DO 'BEGIN END'",
+        "DO LANGUAGE plpgsql 'BEGIN END'",
+        "DO $$ BEGIN NULL; END $$ LANGUAGE plpgsql",
+        "DO",
         "CREATE FUNCTION",
         "SELECT 1",
     ] {
@@ -521,10 +598,15 @@ fn known_gap_unary_minus_fold_still_reproduces() {
     let max = pg_parser::ParserOptions::default().max_depth;
     let minus = |n: usize| format!("SELECT {}1", "- ".repeat(n));
     assert_eq!(check(Check::Parse, &minus(max)).ok(), Some(Bucket::Equal));
-    assert_eq!(
-        check(Check::Parse, &minus(max + 1)).ok(),
-        Some(Bucket::KnownGap)
-    );
+    for which in [Check::Parse, Check::Normalize, Check::Fingerprint] {
+        assert_eq!(check(which, &minus(max)).ok(), Some(Bucket::Equal));
+        assert_eq!(
+            check(which, &minus(max + 1)).ok(),
+            Some(Bucket::KnownGap),
+            "{}",
+            which.name()
+        );
+    }
     // The same signature with a deep tree is proven depth, not the gap.
     let not = format!("SELECT {}true", "NOT ".repeat(max + 1));
     assert_eq!(check(Check::Parse, &not).ok(), Some(Bucket::Depth));
@@ -565,7 +647,13 @@ fn premature_depth_limit_outside_the_known_shape_is_a_mismatch() {
     let unbounded = pg_parser::parser::parse_with_options(&sql, unbounded).expect("unbounded");
     let oracle = pg_query::parse(&sql).expect("oracle").protobuf;
     pg_parser_oracle::compare_trees(&unbounded.protobuf, &oracle).expect("same tree");
-    for which in [Check::Parse, Check::SplitParser, Check::Plpgsql] {
+    for which in [
+        Check::Parse,
+        Check::SplitParser,
+        Check::Plpgsql,
+        Check::Normalize,
+        Check::Fingerprint,
+    ] {
         let found = check(which, &sql).expect_err(which.name());
         assert_eq!(found.bucket, Bucket::Mismatch, "{found}");
         // PL/pgSQL gets no depth pass from parse, so it reports its own diff.
@@ -621,6 +709,20 @@ fn cli_options() {
         parse_args(&args("--seconds 1")).map(|o| o.seed),
         Ok(DEFAULT_SEED)
     );
+    assert_eq!(
+        parse_args(&args("--seconds 1")).map(|o| o.mode),
+        Ok(Mode::All)
+    );
+    for (name, mode) in [
+        ("normalize", Mode::Normalize),
+        ("fingerprint", Mode::Fingerprint),
+    ] {
+        let parsed = parse_args(&args(&format!("--seconds 1 --mode {name}")));
+        assert_eq!(parsed.map(|o| o.mode), Ok(mode));
+    }
+    for which in [Check::Normalize, Check::Fingerprint, Check::Deparse] {
+        assert!(Mode::All.checks().contains(&which), "{}", which.name());
+    }
     for bad in [
         "",
         "--seconds 0",
