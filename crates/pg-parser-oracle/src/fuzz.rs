@@ -497,7 +497,7 @@ fn check_split_parser(sql: &str) -> Result<Bucket, Failure> {
 ///   and each other level pg-parser opens (a prefix operator, a nested
 ///   statement) is under a Node of the tree. Within that sum, the bound
 ///   fired too early: a mismatch. Any other result stays a mismatch.
-fn depth_evidence(
+pub fn depth_evidence(
     sql: &str,
     oracle: &Result<pg_query::protobuf::ParseResult, pg_query::Error>,
     detail: String,
@@ -559,18 +559,22 @@ fn depth_evidence(
 /// jtlkpl), which `tests/fuzz_diff.rs` pins.
 pub const SIGNS_PER_LEVEL: usize = 16;
 
-/// The levels pg-parser opens for runs of minus tokens, from the oracle's
-/// tokens with comments left out: one per [`SIGNS_PER_LEVEL`] of each run,
-/// rounded up. It counts a binary minus that heads a run and runs that are
-/// never open at once, so it is at most a few levels high, never low.
-/// Unscannable input has none.
+/// The maximum number of minus-run nesting levels simultaneously open along
+/// any single bracket path in `sql`, from the oracle's tokens with comments
+/// left out: each contiguous run of `-` opens `run.div_ceil(SIGNS_PER_LEVEL)`
+/// levels while its operand is parsed. A run directly before `(` or `[` stays
+/// open inside those brackets; sibling runs (such as `SELECT -1, -1, ...`)
+/// are never open at once and take `max`, not `sum`. Unscannable input has 0.
 pub fn minus_levels(sql: &str) -> usize {
     use pg_query::protobuf::Token;
     let Ok(scanned) = pg_query::scan(sql) else {
         return 0;
     };
     let is = |token: &pg_query::protobuf::ScanToken, kind: Token| token.token == kind as i32;
-    let (mut levels, mut run) = (0, 0usize);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut active = 0usize;
+    let mut max_levels = 0usize;
+    let mut run = 0usize;
     for token in &scanned.tokens {
         if is(token, Token::SqlComment) || is(token, Token::CComment) {
             continue;
@@ -579,10 +583,23 @@ pub fn minus_levels(sql: &str) -> usize {
             run += 1;
             continue;
         }
-        levels += run.div_ceil(SIGNS_PER_LEVEL);
+        let run_levels = run.div_ceil(SIGNS_PER_LEVEL);
         run = 0;
+        if is(token, Token::Ascii40) || is(token, Token::Ascii91) {
+            // `(` or `[`: any preceding `-` run stays open while inside the brackets.
+            stack.push(run_levels);
+            active += run_levels;
+            max_levels = max_levels.max(active);
+        } else {
+            max_levels = max_levels.max(active + run_levels);
+            if is(token, Token::Ascii41) || is(token, Token::Ascii93) {
+                if let Some(popped) = stack.pop() {
+                    active -= popped;
+                }
+            }
+        }
     }
-    levels + run.div_ceil(SIGNS_PER_LEVEL)
+    max_levels.max(active + run.div_ceil(SIGNS_PER_LEVEL))
 }
 
 /// Whether `pg_query::parse_plpgsql(sql)` would abort the process. The

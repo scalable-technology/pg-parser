@@ -568,28 +568,41 @@ struct Operators<'a> {
 /// `A_Expr`. The oracle: `SELECT -1` is ival -1 at the minus, `-(1)` too,
 /// `- 2147483648` fval `-2147483648`, `- -1.5` fval `1.5`, `-'1'` and
 /// `-NULL` an `A_Expr` over the constant at the minus.
-fn negate(operand: &mut Node, location: i32) -> bool {
+/// Fold `count` (>= 1) prefix minus signs into a numeric `AConst` at
+/// `location` in O(1) allocations (matching `count` repeated `doNegate` calls).
+fn negate_run(operand: &mut Node, location: i32, count: usize) -> bool {
     let Some(node::Node::AConst(constant)) = operand.node.as_mut() else {
         return false;
     };
     constant.location = location;
     match constant.val.as_mut() {
         Some(a_const::Val::Ival(integer)) => {
-            // The scanner makes no negative ival, so no ival is i32::MIN.
-            integer.ival = integer.ival.wrapping_neg();
+            if count % 2 == 1 {
+                // The scanner makes no negative ival, so no ival is i32::MIN.
+                integer.ival = integer.ival.wrapping_neg();
+            }
             true
         }
         Some(a_const::Val::Fval(float)) => {
-            // doNegateFloat: drop a leading '+', then strip a '-' or add one.
-            let old = float.fval.strip_prefix('+').unwrap_or(&float.fval);
-            float.fval = match old.strip_prefix('-') {
-                Some(rest) => rest.to_owned(),
-                None => format!("-{old}"),
-            };
+            // doNegateFloat: drop a leading '+', then flip a leading '-' once
+            // per sign (so even count only drops any leading '+').
+            if count % 2 == 1 {
+                let old = float.fval.strip_prefix('+').unwrap_or(&float.fval);
+                float.fval = match old.strip_prefix('-') {
+                    Some(rest) => rest.to_owned(),
+                    None => format!("-{old}"),
+                };
+            } else if let Some(rest) = float.fval.strip_prefix('+') {
+                float.fval = rest.to_owned();
+            }
             true
         }
         _ => false,
     }
+}
+
+fn negate(operand: &mut Node, location: i32) -> bool {
+    negate_run(operand, location, 1)
 }
 
 /// A `String` node of `sval`.
@@ -2530,9 +2543,38 @@ impl<'a> Parser<'a> {
             if op.opened_level() {
                 self.leave();
             }
-            if matches!(op.name, OpName::Token("-")) && negate(&mut right, location) {
-                ops.operands.push((right, right_height));
-                return Ok(());
+            if matches!(op.name, OpName::Token("-")) {
+                if op.signs > 1
+                    && matches!(
+                        right.node.as_ref(),
+                        Some(node::Node::AConst(c))
+                            if matches!(
+                                c.val.as_ref(),
+                                Some(a_const::Val::Ival(_) | a_const::Val::Fval(_))
+                            )
+                    )
+                {
+                    let mut count = 1usize;
+                    let mut outer_offset = op.offset;
+                    while count < op.signs {
+                        let Some(prev) = ops.pending.pop() else {
+                            return Err(internal(op.offset, "minus run lost its prefix"));
+                        };
+                        if prev.opened_level() {
+                            self.leave();
+                        }
+                        outer_offset = prev.offset;
+                        count += 1;
+                    }
+                    let outer_loc = offset_i32(outer_offset)?;
+                    negate_run(&mut right, outer_loc, count);
+                    ops.operands.push((right, right_height));
+                    return Ok(());
+                }
+                if negate(&mut right, location) {
+                    ops.operands.push((right, right_height));
+                    return Ok(());
+                }
             }
             (None, 0)
         } else {

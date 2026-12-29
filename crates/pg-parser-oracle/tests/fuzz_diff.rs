@@ -722,15 +722,25 @@ fn depth_evidence_sums_brackets_tree_and_minus_levels() {
     assert_eq!(check(Check::Parse, &sql).ok(), Some(Bucket::Depth));
 }
 
-/// A RecursionLimit on a shallow tree with few brackets is a `Mismatch`.
-/// pg-parser does not stop early on these, so a `max_depth` of 0 stands in
-/// for that bug: `classify` judges by the default bound, under which the
-/// tree is shallow, and the sum the fuzzer's depth rule needs for `Depth`
-/// (brackets, tree and minus levels past `max_depth`) is far from it.
+/// A RecursionLimit on a shallow tree with few brackets is a `Mismatch`,
+/// tested directly through both `classify` and `fuzz::depth_evidence` (and
+/// confirming that flat sibling minus signs never sum past `max_depth`).
 #[test]
 fn premature_depth_limit_is_a_mismatch() {
     let max = pg_parser::ParserOptions::default().max_depth;
-    for sql in ["SELECT 1 + 1", "SELECT (((~1)))", "SELECT - - - 1"] {
+    let flat_siblings = format!(
+        "SELECT {}",
+        std::iter::repeat_n("-1", max + 1)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(pg_parser_oracle::fuzz::minus_levels(&flat_siblings), 1);
+    for sql in [
+        "SELECT 1 + 1",
+        "SELECT (((~1)))",
+        "SELECT - - - 1",
+        flat_siblings.as_str(),
+    ] {
         let oracle = pg_query::parse(sql).map(|r| r.protobuf);
         let bounded = pg_parser::ParserOptions { max_depth: 0 };
         let pure = pg_parser::parser::parse_with_options(sql, bounded).map(|r| r.protobuf);
@@ -743,11 +753,13 @@ fn premature_depth_limit_is_a_mismatch() {
             matches!(&outcome, pg_parser_oracle::Outcome::Mismatch(_)),
             "{sql}: {outcome:?}"
         );
-        let tree = oracle.as_ref().expect("oracle");
-        let sum = pg_parser_oracle::bracket_depth(sql).unwrap()
-            + pg_parser_oracle::node_depth(tree).unwrap()
-            + pg_parser_oracle::fuzz::minus_levels(sql);
-        assert!(sum <= max, "{sql}: {sum}");
+        let err = pg_parser_oracle::fuzz::depth_evidence(
+            sql,
+            &oracle,
+            "simulated premature depth limit".to_owned(),
+        )
+        .expect_err("depth_evidence must reject shallow trees as Mismatch");
+        assert_eq!(err.bucket, Bucket::Mismatch, "{sql}: {err:?}");
     }
 }
 
