@@ -14,9 +14,9 @@
 //! types, so it covers every statement the oracle accepts, whatever part of
 //! the grammar pg-parser has built.
 //!
-//! By default only the in-repo `corpus/` runs. The Tier 2/3 sweep over the
-//! private sibling checkouts (everydb, everyschema, jsml) is `#[ignore]`d,
-//! so CI and public checkouts stay green; run it with `-- --ignored`.
+//! By default only the in-repo `corpus/` runs. The opt-in sweep over external
+//! local corpora (`PG_PARSER_EXTERNAL_CORPUS`) is `#[ignore]`d, so CI and
+//! public checkouts stay green; run it with `-- --ignored`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -323,43 +323,33 @@ fn walk_visits_every_node_of_broad_statements() {
     assert_eq!(sweep.trees, BROAD.len());
 }
 
-/// Tier 2/3: private sibling checkouts next to the repo root (or under
-/// `PG_PARSER_CORPUS_ROOT`). Never copied into this repo. A missing one is
-/// skipped with a note; at least one must exist.
+/// Opt-in external corpus sweep: point `PG_PARSER_EXTERNAL_CORPUS` at a local
+/// `.sql` / `.slt` file or directory. Never copied into this repo.
 #[test]
-#[ignore = "needs private sibling checkouts; run with -- --ignored"]
-fn walk_visits_every_node_of_the_tier_2_and_3_corpora() {
-    let root = std::env::var_os("PG_PARSER_CORPUS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join(".."));
-    let sources = [
-        ("everyschema", root.join("everyschema/src/model.sql"), "sql"),
-        ("jsml", root.join("jsml"), "sql"),
-        (
-            "everydb-slt",
-            root.join("everydb/crates/everydb-core/tests/slt"),
-            "slt",
-        ),
-    ];
-    let mut found = 0;
-    for (name, path, ext) in sources {
-        let paths = if path.is_file() {
-            vec![path.clone()]
-        } else {
-            files(&path, ext)
-        };
-        if paths.is_empty() {
-            eprintln!("walk[{name}]: skipped, nothing at {}", path.display());
-            continue;
-        }
-        found += 1;
-        let mut sweep = Sweep::default();
-        for p in &paths {
-            sweep.file(p);
-        }
-        sweep.assert_clean(name);
+#[ignore = "set PG_PARSER_EXTERNAL_CORPUS to a local corpus path; run with -- --ignored"]
+fn walk_visits_every_node_of_external_corpus() {
+    let path = PathBuf::from(
+        std::env::var_os("PG_PARSER_EXTERNAL_CORPUS")
+            .expect("set PG_PARSER_EXTERNAL_CORPUS to a local .sql/.slt file or directory"),
+    );
+    let paths = if path.is_file() {
+        vec![path.clone()]
+    } else {
+        let mut all = files(&path, "sql");
+        all.extend(files(&path, "slt"));
+        all.sort();
+        all
+    };
+    assert!(
+        !paths.is_empty(),
+        "no .sql or .slt files found under {}",
+        path.display()
+    );
+    let mut sweep = Sweep::default();
+    for p in &paths {
+        sweep.file(p);
     }
-    assert!(found > 0, "no Tier 2/3 corpus under {}", root.display());
+    sweep.assert_clean("external");
 }
 
 fn int(ival: i32) -> protobuf::Node {

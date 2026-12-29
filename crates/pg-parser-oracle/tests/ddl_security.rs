@@ -3,11 +3,11 @@
 //! policies, `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED`, `DROP OWNED` and
 //! `ALTER DATABASE`.
 //!
-//! This is everydb's security perimeter, so beside the corpus it runs a
-//! mutation sweep: every valid corpus statement truncated, with a token
-//! deleted, doubled or swapped with the next, completed with clause
-//! fragments, and with each keyword replaced by its grammar neighbors. No
-//! mutant may be a mismatch, a fail-open or an oracle error.
+//! Because these statements form a database's security perimeter, beside the
+//! corpus it runs a mutation sweep: every valid corpus statement truncated,
+//! with a token deleted, doubled or swapped with the next, completed with
+//! clause fragments, and with each keyword replaced by its grammar neighbors.
+//! No mutant may be a mismatch, a fail-open or an oracle error.
 
 mod common;
 

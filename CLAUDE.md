@@ -19,7 +19,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ORACLE_WORKFLOW.md](
    - Invalid SQL rejected by `libpg_query` MUST also be rejected by `pg-parser` (fail-closed).
 4. **Parallel-Safe Module Boundaries:**
    - Keep changes scoped to the file(s) owned by your claimed task (see module ownership map in `docs/ARCHITECTURE.md §2`).
-   - Work in git worktrees (`agentdriven dispatch <task>` / `agentdriven run <task>`), keep `main` clean, and never touch secrets or internal hostnames (this repo is designed to go public).
+   - Work in isolated git worktrees, keep `main` clean, and never commit secrets, internal hostnames, or private fixtures.
 
 ## Required Verification Before Offering / Closing a Task
 
@@ -30,10 +30,8 @@ cargo check -p pg-parser --target wasm32-unknown-unknown
 cargo test -p pg-parser-oracle
 ```
 
-Remote CI runs on `everybuild` (`everybuild.yml`: `pipelines.test` + `pipelines.oracle`).
+CI runs on GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`).
 
-## Coordination (`agentdriven`)
+## Workflow
 
-- Code remote: `origin` (`git@github.com:tyrauber/pg-parser.git`)
-- Board / workspace log remote: `agentdriven` (`git@github.com:tyrauber/pg-parser-ws.git`, private)
-- Claim one leaf task at a time, record concrete oracle parity counts (`scan=X/Y`, `split=X/Y`, `parse=X/Y`) in your checkpoint/review notes, and never mark a task done without running the verification commands above.
+- Keep PRs focused and record concrete oracle parity counts (`scan=X/Y`, `split=X/Y`, `parse=X/Y`) in PR descriptions; never mark work done without running the verification commands above.

@@ -1,7 +1,7 @@
 //! Lane dml, parser/dml.rs: INSERT and RETURNING (M3b-2), ON CONFLICT
-//! (M3b-3), UPDATE and DELETE (M3b-4). Security-critical for everydb, so
-//! in the sweep from its first slice (Ty's requirement 3): every case is
-//! Unsupported until its slice, with fail-open 0.
+//! (M3b-3), UPDATE and DELETE (M3b-4). Security-critical DML statements, so
+//! in the sweep from its first slice: every case is Unsupported until its
+//! slice, with fail-open 0.
 
 use super::Lane::Dml;
 use super::Slot::{Expr, Name, Relation, Stmt};

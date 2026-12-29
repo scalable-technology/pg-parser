@@ -89,6 +89,6 @@ ratchet (use that for external corpora).
 
 Never commit private external repos into `pg-parser`. Run the oracle CLI directly against local paths:
 ```bash
-# Example: benchmark lexer/splitter/parser against everydb SLT suite or everyschema/src/model.sql
-cargo run -p pg-parser-oracle -- check --mode split ../everydb/crates/everydb-core/tests/slt
+# Example: benchmark lexer/splitter/parser against a local SQL or SLT corpus
+cargo run -p pg-parser-oracle -- check --mode split /path/to/external-corpus/slt
 ```
