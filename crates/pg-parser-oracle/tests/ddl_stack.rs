@@ -8,7 +8,10 @@
 //! expression and predicate, a trigger's `WHEN`, a function argument's
 //! `DEFAULT` and `RETURN`, a `CALL` argument and a partition bound, with
 //! `SELECT` as the baseline. `{q}` is `n` nested parentheses around `1`,
-//! `{p}` is `n` chained `1 + (`.
+//! `{p}` is `n` chained `1 + (`, `{j}` is `n` nested `JSON_SCALAR(` and
+//! `{a}` is `n` nested `JSON_ARRAY(` (report jfzdqp: a SQL/JSON
+//! constructor is the heaviest level, in `CHECK`, `DEFAULT`, `UNIQUE ...
+//! WITH` and an index's opclass options).
 //!
 //! Each case runs in a child process (this test binary, running only
 //! [`ddl_stack_child`]), which parses on a thread of the stack size named
@@ -30,6 +33,10 @@
 //! `table_col_constraint_elem`, returning its `Constraint` by value again
 //! they need 212 KiB), release 52 KiB (`SELECT` too). A thread's stack
 //! is a whole number of pages there, so a 196 KiB request is 208 KiB.
+//! Re-measured at the report jfzdqp fix (same machine, rustc 1.100,
+//! 2026-12-29): debug 196 KiB, the `SELECT` baselines 180 KiB. Before
+//! it the SQL/JSON shapes needed 228 KiB (`UNIQUE ... WITH` 244 KiB,
+//! `SELECT` 212 KiB), over the canary.
 
 use pg_parser_oracle::{classify, Outcome};
 
@@ -105,13 +112,49 @@ const SHAPES: &[(&str, &str)] = &[
         "CREATE TABLE t PARTITION OF u FOR VALUES IN ({q})",
     ),
     ("select_q", "SELECT {q}"),
+    // Report jfzdqp: a SQL/JSON constructor level is the heaviest operand,
+    // and these DDL paths add reader frames above it.
+    ("create_check_json_scalar", "CREATE TABLE t (CHECK ({j}))"),
+    ("create_check_json_array", "CREATE TABLE t (CHECK ({a}))"),
+    (
+        "create_default_json_scalar",
+        "CREATE TABLE t (a int DEFAULT {j})",
+    ),
+    (
+        "create_default_json_array",
+        "CREATE TABLE t (a int DEFAULT {a})",
+    ),
+    (
+        "unique_with_json_scalar",
+        "CREATE TABLE t (UNIQUE (a) WITH (x = t({j})))",
+    ),
+    (
+        "unique_with_json_array",
+        "CREATE TABLE t (UNIQUE (a) WITH (x = t({a})))",
+    ),
+    (
+        "index_opclass_json_scalar",
+        "CREATE INDEX i ON t (a o(x = t({j})))",
+    ),
+    (
+        "index_opclass_json_array",
+        "CREATE INDEX i ON t (a o(x = t({a})))",
+    ),
+    ("select_json_scalar", "SELECT {j}"),
+    ("select_json_array", "SELECT {a}"),
 ];
 
 /// The SQL of shape `shape` at `n` levels.
 fn shape_sql(shape: &str, n: usize) -> String {
     let q = format!("{}1{}", "(".repeat(n), ")".repeat(n));
     let p = format!("{}1{}", "1 + (".repeat(n), ")".repeat(n));
-    shape.replace("{q}", &q).replace("{p}", &p)
+    let j = format!("{}1{}", "JSON_SCALAR(".repeat(n), ")".repeat(n));
+    let a = format!("{}1{}", "JSON_ARRAY(".repeat(n), ")".repeat(n));
+    shape
+        .replace("{q}", &q)
+        .replace("{p}", &p)
+        .replace("{j}", &j)
+        .replace("{a}", &a)
 }
 
 /// The child side of [`outcome_in_child`]: with [`STACK_CASE`] set
