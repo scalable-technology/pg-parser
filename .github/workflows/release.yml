@@ -117,10 +117,10 @@ jobs:
           fi
       - run: cargo publish -p pg-parser --dry-run
 
-  # The only job that holds the token. It runs no dependency code: no cache,
-  # and --no-verify, because verify already built and tested the same files.
-  # The manifest check proves they are the same; publish packages them again
-  # from this checkout.
+  # The only job that mints a short-lived crates.io token (via OIDC trusted
+  # publishing). It runs no dependency code: no cache, and --no-verify, because
+  # verify already built and tested the same files. The manifest check runs
+  # before requesting the OIDC token and proves the packaged files match verify.
   publish:
     name: publish
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -128,6 +128,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -146,6 +149,9 @@ jobs:
             echo "::error::packaged files ($actual) differ from the files verify tested (${EXPECTED:-none})"
             exit 1
           fi
+      - name: authenticate with crates.io (OIDC)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - run: cargo publish -p pg-parser --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
