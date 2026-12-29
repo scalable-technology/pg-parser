@@ -605,7 +605,37 @@ fn json_value_text(value: Option<&serde_json::Value>) -> String {
 }
 
 /// Compare the exact PL/pgSQL JSON tree and the PostgreSQL syntax verdict.
+///
+/// A routine with no `AS` body aborts the C reference (report iuvx68; see
+/// [`fuzz::aborts_oracle_plpgsql`]). pg-parser still parses the whole text,
+/// so a panic there is seen; then both parsers compare the text with each
+/// such statement blanked ([`blank_oracle_plpgsql_aborts`]), so every other
+/// routine in a file is still checked.
 pub fn diff_plpgsql(sql: &str) -> Result<(), String> {
+    let aborts = fuzz::oracle_plpgsql_aborts(sql);
+    if aborts.is_empty() {
+        return diff_plpgsql_text(sql);
+    }
+    let _ = pg_parser::parse_plpgsql_json(sql);
+    diff_plpgsql_text(&blank_oracle_plpgsql_aborts(sql, &aborts))
+}
+
+/// `sql` with each character that starts in `ranges`, except a newline,
+/// made one space per byte, so byte offsets and line numbers of the rest
+/// stay the same.
+pub fn blank_oracle_plpgsql_aborts(sql: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for (at, c) in sql.char_indices() {
+        if c != '\n' && ranges.iter().any(|range| range.contains(&at)) {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn diff_plpgsql_text(sql: &str) -> Result<(), String> {
     let oracle = pg_query::parse_plpgsql(sql);
     let pure = pg_parser::parse_plpgsql_json(sql);
     match (oracle, pure) {
@@ -740,6 +770,9 @@ pub fn dump_ast(sql: &str) -> Result<String, String> {
 
 /// Dump `libpg_query`'s exact PL/pgSQL JSON AST for inspection.
 pub fn dump_plpgsql(sql: &str) -> Result<String, String> {
+    if fuzz::aborts_oracle_plpgsql(sql) {
+        return Err("a routine with no AS body would abort the PL/pgSQL oracle".into());
+    }
     let json = pg_query::parse_plpgsql(sql).map_err(|e| format!("{e}"))?;
     serde_json::to_string_pretty(&json).map_err(|e| format!("{e}"))
 }
@@ -747,6 +780,39 @@ pub fn dump_plpgsql(sql: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Report iuvx68: these abort `pg_query::parse_plpgsql`, so reaching an
+    /// assertion proves the guard kept them from the reference.
+    #[test]
+    fn plpgsql_diff_skips_routines_without_an_as_body() {
+        for sql in [
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1;",
+            "DO LANGUAGE plpgsql;",
+            "CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; END;",
+        ] {
+            assert_eq!(diff_plpgsql(sql), Ok(()), "{sql}");
+            assert!(dump_plpgsql(sql).is_err(), "{sql}");
+        }
+    }
+
+    /// Only the aborting statement is blanked: the routine after it still
+    /// reaches the reference, at the same byte offset and line.
+    #[test]
+    fn plpgsql_diff_still_compares_the_other_routines() {
+        let sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql\n  RETURN 'é';\n\
+                   DO $$ BEGIN NULL; END $$;";
+        let aborts = fuzz::oracle_plpgsql_aborts(sql);
+        assert_eq!(aborts.len(), 1, "{aborts:?}");
+        let blanked = blank_oracle_plpgsql_aborts(sql, &aborts);
+        assert_eq!(blanked.len(), sql.len());
+        let at = sql.find("DO").expect("fixture");
+        assert_eq!(&blanked[at..], &sql[at..]);
+        assert_eq!(blanked[..at].trim_matches([' ', '\n']), ";");
+        assert_eq!(blanked.matches('\n').count(), sql.matches('\n').count());
+        let oracle = pg_query::parse_plpgsql(&blanked).expect("the DO block is valid");
+        assert_eq!(oracle.as_array().map(Vec::len), Some(1), "{oracle}");
+        assert_eq!(diff_plpgsql(sql), Ok(()));
+    }
 
     #[test]
     fn deparse_comparison_rejects_a_semantic_change() {

@@ -636,20 +636,39 @@ fn sign_run(sql: &str) -> usize {
 /// Decided on the oracle's own parse tree, so it matches exactly the
 /// statements that reach the assertion.
 pub fn aborts_oracle_plpgsql(sql: &str) -> bool {
+    !oracle_plpgsql_aborts(sql).is_empty()
+}
+
+/// The byte range of each statement that fails the reference's `AS`
+/// assertion (see [`aborts_oracle_plpgsql`]), from the oracle's
+/// `stmt_location` and `stmt_len` (0: to the end of the text).
+pub fn oracle_plpgsql_aborts(sql: &str) -> Vec<std::ops::Range<usize>> {
     use pg_query::protobuf::node::Node;
     let Ok(tree) = pg_query::parse(sql) else {
-        return false;
+        return Vec::new();
     };
-    tree.protobuf.stmts.iter().any(|raw| {
-        let options = match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
-            Some(Node::CreateFunctionStmt(create)) => &create.options,
-            Some(Node::DoStmt(block)) => &block.args,
-            _ => return false,
-        };
-        !options
-            .iter()
-            .any(|option| matches!(&option.node, Some(Node::DefElem(def)) if def.defname == "as"))
-    })
+    let offset = |n: i32| usize::try_from(n).unwrap_or(0).min(sql.len());
+    tree.protobuf
+        .stmts
+        .iter()
+        .filter(|raw| {
+            let options = match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
+                Some(Node::CreateFunctionStmt(create)) => &create.options,
+                Some(Node::DoStmt(block)) => &block.args,
+                _ => return false,
+            };
+            !options.iter().any(
+                |option| matches!(&option.node, Some(Node::DefElem(def)) if def.defname == "as"),
+            )
+        })
+        .map(|raw| {
+            let start = offset(raw.stmt_location);
+            match raw.stmt_len {
+                0 => start..sql.len(),
+                len => start..offset(raw.stmt_location.saturating_add(len)),
+            }
+        })
+        .collect()
 }
 
 /// `pg_query::parse`, with its refusal of a NUL byte (a conversion error,
