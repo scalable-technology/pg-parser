@@ -73,11 +73,25 @@ fn walk_count(tree: &protobuf::ParseResult) -> usize {
     count
 }
 
-/// One accepted unit: its three counts.
+/// One accepted unit: its three counts, and whether `to_enum` copied each
+/// statement exactly.
 struct Counts {
     oracle_json: usize,
     native_json: usize,
     walk: usize,
+    copies_equal: bool,
+}
+
+/// Whether `NodeRef::to_enum` gives each statement back unchanged, from
+/// its `RawStmt` and from the statement node inside it.
+fn copies_equal(tree: &protobuf::ParseResult) -> bool {
+    tree.stmts.iter().all(|raw| {
+        let NodeEnum::RawStmt(copy) = raw.to_ref().to_enum() else {
+            return false;
+        };
+        let stmt = raw.stmt.as_deref().and_then(|s| s.node.as_ref());
+        *copy == *raw && stmt.is_none_or(|n| n.to_ref().to_enum() == *n)
+    })
 }
 
 /// Parse `unit` with pg_query; `None` if it rejects it.
@@ -89,6 +103,7 @@ fn counts(unit: &str) -> Option<Counts> {
             oracle_json: json_count(&serde_json::to_value(&tree.stmts).unwrap()),
             native_json: json_count(&serde_json::to_value(&native.stmts).unwrap()),
             walk: walk_count(&native),
+            copies_equal: copies_equal(&native),
         })
     })
 }
@@ -125,10 +140,11 @@ impl Sweep {
             };
             self.trees += 1;
             self.nodes += c.oracle_json;
-            if c.oracle_json != c.walk || c.native_json != c.walk {
+            if c.oracle_json != c.walk || c.native_json != c.walk || !c.copies_equal {
                 self.mismatches.push(format!(
-                    "{origin} unit {i}: oracle json={} native json={} walk={}: {unit:.120}",
-                    c.oracle_json, c.native_json, c.walk
+                    "{origin} unit {i}: oracle json={} native json={} walk={} to_enum equal={}: \
+                     {unit:.120}",
+                    c.oracle_json, c.native_json, c.walk, c.copies_equal
                 ));
             }
         }
@@ -394,6 +410,7 @@ fn walk_counts_a_hand_built_tree() {
     };
     // RawStmt, SelectStmt, 3 x (AConst, Integer), IntoClause, RangeVar, Alias.
     assert_eq!(walk_count(&tree), 2 + 3 * 2 + 3);
+    assert!(copies_equal(&tree));
     assert_eq!(
         json_count(&serde_json::to_value(&tree.stmts).unwrap()),
         walk_count(&tree)
@@ -443,4 +460,124 @@ fn walk_and_drop_a_max_depth_tree_on_a_small_stack() {
     // Each level: AExpr, plus its lexpr AConst and Integer; then the last AConst
     // and Integer.
     assert_eq!(visited, depth * 3 + 2);
+}
+
+/// The variable that makes [`to_enum_stack_child`] copy one case.
+const TO_ENUM_CASE: &str = "PG_PARSER_TO_ENUM_CASE";
+
+/// Deep shapes for the `to_enum` stack check: a name and one level's text
+/// before and after the inner `1`.
+const DEEP_SHAPES: &[(&str, &str, &str)] = &[
+    ("plus_chain", "1 + (", ")"),
+    ("scalar_subquery", "(SELECT ", ")"),
+];
+
+/// The SQL of shape `shape` at `n` levels.
+fn deep_sql(shape: usize, n: usize) -> String {
+    let (_, open, close) = DEEP_SHAPES[shape];
+    format!("SELECT {}1{}", open.repeat(n), close.repeat(n))
+}
+
+/// The tallest root-to-leaf path of `tree`, in nodes. Iterative.
+fn tree_height(tree: &protobuf::ParseResult) -> usize {
+    let mut stack: Vec<(NodeRef, usize)> = tree.stmts.iter().map(|s| (s.to_ref(), 1)).collect();
+    let mut height = 0;
+    let mut children = Vec::new();
+    while let Some((node, depth)) = stack.pop() {
+        height = height.max(depth);
+        push_children(node, &mut children);
+        stack.extend(children.drain(..).map(|c| (c, depth + 1)));
+    }
+    height
+}
+
+/// The child side of [`to_enum_copies_a_max_depth_tree_on_a_256_kib_stack`]:
+/// with [`TO_ENUM_CASE`] set (`<shape index> <n>`), parse that case on a big
+/// stack, copy it with `to_enum` on a 256 KiB thread, from its `RawStmt` and
+/// from the statement node, and print whether both copies equal the tree.
+/// Without it (a normal test run) it does nothing.
+#[test]
+fn to_enum_stack_child() {
+    let Ok(case) = std::env::var(TO_ENUM_CASE) else {
+        return;
+    };
+    let mut parts = case.split(' ').map(|s| s.parse::<usize>().expect("number"));
+    let (Some(shape), Some(n)) = (parts.next(), parts.next()) else {
+        panic!("case {case:?}");
+    };
+    let tree = on_big_stack(|| {
+        pg_parser::parse(&deep_sql(shape, n))
+            .expect("parse")
+            .protobuf
+    });
+    let raw = &tree.stmts[0];
+    let stmt = raw
+        .stmt
+        .as_deref()
+        .and_then(|s| s.node.as_ref())
+        .expect("a statement");
+    let (raw_copy, stmt_copy) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn_scoped(scope, || (raw.to_ref().to_enum(), stmt.to_ref().to_enum()))
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked")
+    });
+    // Comparing and dropping recurse; do both on a big stack.
+    let equal = on_big_stack(move || {
+        let raw_equal = matches!(&raw_copy, NodeEnum::RawStmt(r) if **r == *raw);
+        raw_equal && stmt_copy == *stmt
+    });
+    println!("OUTCOME equal={equal}");
+}
+
+/// `NodeRef::to_enum` copies a parsed `max_depth` tree on a 256 KiB debug
+/// thread, and the copy equals the tree (report 294imy: a derived `Clone`
+/// took about 19 KiB of debug stack per level, so it overflowed a 256 KiB
+/// thread long before `max_depth`). Each shape runs at the deepest nesting
+/// the parser accepts, in a child process, since an overflow aborts it.
+#[test]
+fn to_enum_copies_a_max_depth_tree_on_a_256_kib_stack() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    assert_eq!(max, 256);
+    for (shape, (name, _, _)) in DEEP_SHAPES.iter().enumerate() {
+        // The deepest nesting that parses, and how tall its tree is.
+        let (n, height) = on_big_stack(|| {
+            (1..=max)
+                .rev()
+                .find_map(|n| {
+                    let tree = pg_parser::parse(&deep_sql(shape, n)).ok()?.protobuf;
+                    Some((n, tree_height(&tree)))
+                })
+                .expect("some depth parses")
+        });
+        assert!(
+            height > max,
+            "{name}: the tree at {n} levels is only {height} nodes tall"
+        );
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "to_enum_stack_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TO_ENUM_CASE, format!("{shape} {n}"))
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{name} x{n} ({height} nodes tall): the child died, so to_enum overflowed a \
+             256 KiB stack\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // `--exact` with no match also exits 0: the child must print.
+        assert!(
+            stdout.contains("OUTCOME equal=true"),
+            "{name} x{n}: {stdout}"
+        );
+        eprintln!("to_enum[{name}]: {n} levels, {height} nodes tall: copied equal on 256 KiB");
+    }
 }
