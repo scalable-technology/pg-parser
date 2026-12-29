@@ -15,6 +15,11 @@ on:
         type: string
         required: false
         default: all
+      seed:
+        description: Optional u64 seed (defaults to the GitHub run ID)
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -41,10 +46,7 @@ jobs:
         env:
           FUZZ_SECONDS: ${{ inputs.seconds || '300' }}
           MODE: ${{ inputs.mode || 'all' }}
+          SEED: ${{ inputs.seed || github.run_id }}
         run: |
-          unset CARGO_TARGET_DIR DOCS_RS RUSTC_WRAPPER
-          export RUSTC_WRAPPER="" CARGO_TARGET_DIR="$PWD/target.noindex"
-          # Unset Bash's elapsed-time counter before assigning the duration.
-          unset SECONDS
-          SECONDS="$FUZZ_SECONDS"
-          cargo run --release -p pg-parser-oracle -- fuzz --seconds "$SECONDS" --mode "$MODE"
+          set -euo pipefail
+          cargo run --release -p pg-parser-oracle -- fuzz --seconds "$FUZZ_SECONDS" --mode "$MODE" --seed "$SEED"
