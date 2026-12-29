@@ -1,18 +1,18 @@
-//! Statements other than `SELECT` (M4a): the statement router, the
-//! fail-closed contract every statement parser keeps, and the helpers the
-//! statement families share.
+//! The router and shared readers for schema, security, utility, table,
+//! routine and foreign data statements. Every family follows the same
+//! fail-closed contract.
 //!
 //! **Files.** The router is here. Each family has a file whose entry the
 //! router calls, and submodules beside it (`<family>_*.rs`):
 //!
-//! | Family | Files | Built (M4a) |
+//! | Family | Files | Statements |
 //! | --- | --- | --- |
-//! | utility | `utility.rs` (`SET`/`RESET`/`SHOW`, `DISCARD`, `SET CONSTRAINTS`, `ALTER SYSTEM`), `utility_txn.rs`, `utility_misc.rs`, `utility_maint.rs`, `utility_comment.rs`, `utility_copy.rs` | transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `TRUNCATE`, `LOCK`, `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, `COMMENT`, `COPY` |
-//! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`; routes user mappings to foreign |
-//! | foreign | `foreign.rs` | foreign data wrappers, servers, user mappings, `IMPORT FOREIGN SCHEMA` (their `DROP`: schema_obj) |
-//! | schema_obj | `schema_obj.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs`, `schema_obj_publication.rs`, `schema_obj_statistics.rs`, `tablespace.rs` | schemas, sequences (`ALTER SEQUENCE ... alter_table_cmds` through table's reader), types, domains, `CREATE INDEX`, extensions, publications, extended statistics, tablespaces (and table's `ALTER ... ALL IN TABLESPACE`), databases, large objects, the other catalog objects, every generic `DROP` |
-//! | table | `table.rs`, `table_column.rs`, `table_alter.rs`, `view.rs` | tables, views, materialized views, `CREATE TABLE AS`, columns and constraints (no `EXCLUDE`), partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW` |
-//! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs` | functions, procedures, triggers, event triggers, `ALTER`/`DROP` of routines, languages, triggers and rules; not aggregates, operators, casts, transforms, `CREATE LANGUAGE`, `CREATE RULE` |
+//! | utility | `utility.rs`, `utility_txn.rs`, `utility_misc.rs`, `utility_cursor.rs`, `utility_maint.rs`, `utility_comment.rs`, `utility_copy.rs` | `SET`/`RESET`/`SHOW`, `DISCARD`, `ALTER SYSTEM`, transactions, `LISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, `DO`, `CALL`, cursors, `EXPLAIN`, prepared statements, maintenance, `COMMENT`, `COPY` |
+//! | security | `security.rs`, `security_grant.rs` | roles, users and groups, policies, `ALTER DATABASE`, `REASSIGN`/`DROP OWNED`, `GRANT`/`REVOKE`, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`. Routes user mappings to `foreign.rs`. |
+//! | foreign | `foreign.rs` | foreign data wrappers, servers, user mappings and `IMPORT FOREIGN SCHEMA`. The schema object family handles `DROP SERVER` and `DROP FOREIGN DATA WRAPPER`. |
+//! | schema_obj | `schema_obj.rs`, `schema_obj_schema.rs`, `schema_obj_type.rs`, `schema_obj_index.rs`, `schema_obj_drop.rs`, `schema_obj_publication.rs`, `schema_obj_statistics.rs`, `tablespace.rs` | schemas and their embedded statements, sequences, types, domains, `CREATE INDEX`, extensions, publications, extended statistics, tablespaces, databases, large objects, other catalog objects and generic `DROP` |
+//! | table | `table.rs`, `table_column.rs`, `table_alter.rs`, `view.rs` | tables, views, materialized views, `CREATE TABLE AS`, columns and constraints including `EXCLUDE`, partitions, `ALTER [FOREIGN] TABLE`, `ALTER INDEX`, `ALTER [MATERIALIZED] VIEW`, and `ALTER ... ALL IN TABLESPACE` via `tablespace.rs` |
+//! | routine | `routine.rs`, `routine_function.rs`, `routine_trigger.rs`, `routine_event.rs`, `routine_aggregate.rs`, `routine_operator.rs`, `routine_rule.rs` | functions and procedures, including SQL `RETURN` and `BEGIN ATOMIC` bodies, triggers, event triggers, aggregates, operators and their classes and families, casts, transforms, languages and rules |
 //!
 //! Shared helpers: `common.rs` (tokens, names, `RangeVar`, `RoleSpec`,
 //! constants, node and statement builders, `DefElem` lists, the full
@@ -29,8 +29,8 @@
 //! keyword, and for `CREATE`, `ALTER` and `DROP` by the object keyword.
 //! The router only peeks. Each family's entry function starts with the
 //! cursor at the statement's first token, so it reads its own keywords
-//! (with [`Parser::read_create_head`] for `CREATE`). What no family owns is
-//! [`crate::Error::Unsupported`] at the first token, for example `DECLARE`.
+//! (with [`Parser::read_create_head`] for `CREATE`). An unrouted keyword
+//! returns [`crate::Error::Unsupported`] at the first token.
 //!
 //! **The fail-closed contract.** A statement parser returns `Ok` only with
 //! the cursor at the `;` that ends the statement or at the end of input.
@@ -111,8 +111,8 @@ enum Family {
 }
 
 impl<'a> Parser<'a> {
-    /// A statement that does not start with `SELECT`, starting at `token`
-    /// (the cursor), routed to its family ([`Parser::route`]). On success
+    /// A schema, utility or related statement at `token` (the cursor),
+    /// routed to its family ([`Parser::route`]). On success
     /// the cursor is at the `;` that ends it or at the end of input; the
     /// router checks it (the fail-closed contract, module docs).
     pub(super) fn parse_ddl_stmt(&mut self, token: &'a Token) -> Result<Node> {

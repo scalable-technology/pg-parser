@@ -1,0 +1,50 @@
+name: Differential fuzz
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Campaign duration in seconds
+        type: string
+        required: false
+        default: "300"
+      mode:
+        description: Oracle fuzz mode
+        type: string
+        required: false
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install oracle build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential clang libclang-dev pkg-config
+      - name: Run differential campaign
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '300' }}
+          MODE: ${{ inputs.mode || 'all' }}
+        run: |
+          unset CARGO_TARGET_DIR DOCS_RS RUSTC_WRAPPER
+          export RUSTC_WRAPPER="" CARGO_TARGET_DIR="$PWD/target.noindex"
+          # Unset Bash's elapsed-time counter before assigning the duration.
+          unset SECONDS
+          SECONDS="$FUZZ_SECONDS"
+          cargo run --release -p pg-parser-oracle -- fuzz --seconds "$SECONDS" --mode "$MODE"
