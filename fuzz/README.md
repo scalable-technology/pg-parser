@@ -60,8 +60,7 @@ the C reference itself (report oj01zo). Bytes that are not UTF-8 count as
 | `equal` | both accept, with the same tokens, statements, tree or JSON | no |
 | `rejected` | both reject, each with a verdict (the oracle's parse or split error, a NUL byte; pg-parser's syntax or lexer error) | no |
 | `unsupported` | pg-parser returned `Unsupported`: a grammar gap, counted | no |
-| `depth` | pg-parser hit `max_depth`, and the input is proven that deep, or both reject and pg-parser with no bound rejects too | no |
-| `known-gap` | report jtlkpl: PG17 folds `- - ... - 1` into one constant; pg-parser charges a depth level per minus. Only a run of more than `max_depth` prefix signs on a numeric constant; any other premature depth limit is a `mismatch` | no |
+| `depth` | pg-parser hit `max_depth`, and the input is proven deep enough (unbounded tree equals the oracle and open brackets + tree depth + active minus-run levels exceed `max_depth`), or both reject and pg-parser with no bound rejects too | no |
 | `not-candidate` | deparse: the oracle rejects the input, or it is not all SELECT, INSERT, UPDATE, DELETE or MERGE | no |
 | `oracle-abort` | plpgsql: `CREATE FUNCTION`/`PROCEDURE` or `DO` with no `AS` string aborts the C reference (reports lnm1hs, ch02y1); pg-parser is still run, for panics | no |
 | `invalid-utf8` | libFuzzer bytes that are not UTF-8 | no |
