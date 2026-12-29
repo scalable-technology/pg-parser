@@ -448,6 +448,47 @@ pub(in crate::parser) struct CreateHead {
     len: usize,
 }
 
+/// Push a `reloption_elem`'s `DefElem` onto `list`, or give its
+/// `def_arg`'s error. Out of [`Parser::parse_reloption`]'s frame, which is
+/// under that `def_arg`'s recursion; `arg` by reference, so that frame
+/// holds no copy of it.
+#[inline(never)]
+fn push_reloption(
+    list: &mut Vec<Node>,
+    namespace: String,
+    name: String,
+    arg: &mut Option<Result<Node>>,
+    location: i32,
+) -> Result<()> {
+    let arg = arg.take().transpose()?;
+    list.push(def_elem_node(make_def_elem_extended(
+        namespace,
+        name,
+        arg,
+        DefElemAction::DefelemUnspec,
+        location,
+    )));
+    Ok(())
+}
+
+/// A `def_arg` alternative (gram.y 6421), as [`Parser::parse_def_arg`]
+/// tells them apart at its first token.
+#[derive(Clone, Copy, Debug)]
+enum DefArg<'a> {
+    /// `Sconst`.
+    Sconst,
+    /// `NumericOnly`.
+    NumericOnly,
+    /// `qual_all_Op` as `OPERATOR(...)` or a qualified operator.
+    QualOp,
+    /// `qual_all_Op` as one operator token, with its name.
+    Operator(&'a str),
+    /// `NONE` or another `reserved_keyword`.
+    Name(&'a Token),
+    /// `func_type`.
+    FuncType,
+}
+
 impl<'a> Parser<'a> {
     /// The token `n` tokens past the cursor (`0` is the cursor).
     pub(in crate::parser) fn peek_nth(&self, n: usize) -> Option<&'a Token> {
@@ -996,26 +1037,7 @@ impl<'a> Parser<'a> {
         self.expect_token(TokenKind::LParen)?;
         let mut list = Vec::new();
         loop {
-            let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
-            let mut name = self.parse_col_label()?;
-            let mut namespace = String::new();
-            if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-                self.bump();
-                namespace = std::mem::replace(&mut name, self.parse_col_label()?);
-            }
-            let arg = if is_op(self.sql, self.peek(), "=") {
-                self.bump();
-                Some(self.parse_def_arg()?)
-            } else {
-                None
-            };
-            list.push(def_elem_node(make_def_elem_extended(
-                namespace,
-                name,
-                arg,
-                DefElemAction::DefelemUnspec,
-                location,
-            )));
+            self.parse_reloption(&mut list)?;
             match self.peek() {
                 Some(t) if t.kind == TokenKind::Comma => self.bump(),
                 Some(t) if t.kind == TokenKind::RParen => {
@@ -1025,6 +1047,29 @@ impl<'a> Parser<'a> {
                 t => return Err(self.syntax(t)),
             }
         }
+    }
+
+    /// One `reloption_elem` of [`Parser::parse_reloptions`], pushed onto
+    /// `list`. A frame of its own: its `def_arg` recurses through a
+    /// type's modifiers (`x = t(<expr>)`), and the loop's frame stays small
+    /// under it (report jfzdqp: `parse_reloptions` was 5008 bytes in a
+    /// debug build).
+    #[inline(never)]
+    fn parse_reloption(&mut self, list: &mut Vec<Node>) -> Result<()> {
+        let location = offset_i32(self.peek().map_or(self.sql.len(), |t| t.span.start))?;
+        let mut name = self.parse_col_label()?;
+        let mut namespace = String::new();
+        if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+            self.bump();
+            namespace = std::mem::replace(&mut name, self.parse_col_label()?);
+        }
+        let mut arg = if is_op(self.sql, self.peek(), "=") {
+            self.bump();
+            Some(self.parse_def_arg())
+        } else {
+            None
+        };
+        push_reloption(list, namespace, name, &mut arg, location)
     }
 
     /// `opt_reloptions: WITH reloptions | EMPTY` (gram.y 3030): only
@@ -1082,31 +1127,64 @@ impl<'a> Parser<'a> {
     ///
     /// Anything else is a syntax error at it (the oracle: `$1`, `b'1'`,
     /// `-x` at `x`).
+    ///
+    /// **Stack.** Only `func_type` recurses (its type modifiers are
+    /// expressions), so this frame only picks the alternative: each one's
+    /// `Node` temporaries (584 bytes each in a debug build) are in
+    /// [`Parser::parse_def_arg_type`] or [`Parser::parse_def_arg_leaf`]
+    /// (report jfzdqp: this frame was 6144 bytes).
     pub(in crate::parser) fn parse_def_arg(&mut self) -> Result<Node> {
-        let Some(token) = self.peek() else {
-            return Err(self.syntax(None));
-        };
-        if class(token) == Class::String {
-            return Ok(string_node(self.parse_sconst()?.0));
+        let token = self.peek();
+        match token.and_then(|t| self.def_arg_at(t)) {
+            Some(DefArg::FuncType) => self.parse_def_arg_type(),
+            Some(leaf) => self.parse_def_arg_leaf(leaf),
+            None => Err(self.syntax(token)),
         }
-        if self.at_numeric_only() {
-            return Ok(self.parse_numeric_only()?.0.into_node());
+    }
+
+    /// The `def_arg` alternative `token`, at the cursor, starts, in
+    /// [`Parser::parse_def_arg`]'s order.
+    fn def_arg_at(&self, token: &'a Token) -> Option<DefArg<'a>> {
+        Some(if class(token) == Class::String {
+            DefArg::Sconst
+        } else if self.at_numeric_only() {
+            DefArg::NumericOnly
+        } else if self.at_qual_op() {
+            DefArg::QualOp
+        } else if let Some((name, _)) = binary_operator(self.sql, token) {
+            DefArg::Operator(name)
+        } else if is_keyword(token, PgToken::None) || is_reserved_keyword(token) {
+            DefArg::Name(token)
+        } else if starts_func_type(token) {
+            DefArg::FuncType
+        } else {
+            return None;
+        })
+    }
+
+    /// A `def_arg` alternative that holds no expression.
+    #[inline(never)]
+    fn parse_def_arg_leaf(&mut self, leaf: DefArg<'a>) -> Result<Node> {
+        match leaf {
+            DefArg::Sconst => Ok(string_node(self.parse_sconst()?.0)),
+            DefArg::NumericOnly => Ok(self.parse_numeric_only()?.0.into_node()),
+            DefArg::QualOp => {
+                let names = self.read_qual_op()?;
+                Ok(list_node(names.into_iter().map(string_node).collect()))
+            }
+            DefArg::Operator(name) => {
+                self.bump();
+                Ok(list_node(vec![string_node(name.to_owned())]))
+            }
+            DefArg::Name(token) => Ok(string_node(self.take_name(token)?)),
+            DefArg::FuncType => self.parse_def_arg_type(),
         }
-        if self.at_qual_op() {
-            let names = self.read_qual_op()?;
-            return Ok(list_node(names.into_iter().map(string_node).collect()));
-        }
-        if let Some((name, _)) = binary_operator(self.sql, token) {
-            self.bump();
-            return Ok(list_node(vec![string_node(name.to_owned())]));
-        }
-        if is_keyword(token, PgToken::None) || is_reserved_keyword(token) {
-            return Ok(string_node(self.take_name(token)?));
-        }
-        if starts_func_type(token) {
-            return Ok(type_name_node(self.parse_func_type()?));
-        }
-        Err(self.syntax(Some(token)))
+    }
+
+    /// `def_arg`'s `func_type`: a `TypeName` node.
+    #[inline(never)]
+    fn parse_def_arg_type(&mut self) -> Result<Node> {
+        self.parse_func_type().map(type_name_node)
     }
 
     // ---- types ---------------------------------------------------------

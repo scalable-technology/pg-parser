@@ -150,7 +150,11 @@
 //! only its drop recurses: 996 predicates (263 B each), 403 of `IS NOT
 //! JSON OBJECT WITH UNIQUE KEYS` (650 B, two nodes each). D-c does not
 //! apply. Plain parentheses around `a`: 375 levels (699 B) before and
-//! after M2e-12.
+//! after M2e-12. Report jfzdqp (same probe, rustc 1.100, 2026-12-29):
+//! [`Parser::parse_json_expr`]'s frame went from 352 to 208 bytes, so a
+//! constructor level from 882 B to 732 B (297 to 358 levels), a PASSING
+//! value from 882 B to 789 B, `json_array((SELECT ...))` from 1885 B to
+//! 1736 B and `json_array(SELECT ...)` from 1078 B to 1016 B.
 
 use super::expr::{ends_expression, starts_no_expression};
 use super::names::{is_col_id, is_col_label, is_type_function_name};
@@ -518,7 +522,11 @@ impl Parser<'_> {
     /// or `JSON_VALUE`, before `(`; then zero or more `:: Typename`.
     ///
     /// **Stack.** One level is this frame and one [`Parser::parse_expr`]
-    /// (or [`Parser::read_simple_select`]); see the module docs.
+    /// (or [`Parser::json_select`]); see the module docs. The frame holds
+    /// the state's box and the item only: the query and the finished
+    /// node's temporaries are in [`Parser::json_select`] and
+    /// [`Parser::end_json`], off the expression's recursion (report
+    /// jfzdqp: this frame was 352 bytes in a debug build).
     #[inline(never)]
     pub(super) fn parse_json_expr(&mut self) -> Result<Box<Node>> {
         let mut json = self.open_json();
@@ -528,17 +536,26 @@ impl Parser<'_> {
                     let item = self.parse_expr();
                     self.push_json_item(&mut json, item);
                 }
-                Next::Select => {
-                    let mut targets = self.read_simple_select();
-                    self.push_json_select(&mut json, &mut targets);
-                }
+                Next::Select => self.json_select(&mut json),
                 Next::Done => break,
             }
         }
-        match self.finish_json(&mut json) {
-            Ok(node) => self.parse_typecasts(node),
-            Err(e) => Err(e),
-        }
+        self.end_json(&mut json)
+    }
+
+    /// The query's target list ([`Parser::read_simple_select`]), for
+    /// [`Parser::push_json_select`].
+    #[inline(never)]
+    fn json_select(&mut self, json: &mut Json) {
+        let mut targets = self.read_simple_select();
+        self.push_json_select(json, &mut targets);
+    }
+
+    /// The form's node ([`Parser::finish_json`]), then any `:: Typename`.
+    #[inline(never)]
+    fn end_json(&mut self, json: &mut Json) -> Result<Box<Node>> {
+        let node = self.finish_json(json)?;
+        self.parse_typecasts(node)
     }
 
     /// The state of the form at the cursor.

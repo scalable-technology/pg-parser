@@ -1130,292 +1130,331 @@ impl NodeEnum {
 
 impl NodeRef<'_> {
     /// A copy of the message as a [`NodeEnum`], boxed where prost boxes it.
+    ///
+    /// The copy never recurses, unlike a derived `Clone`: each node is
+    /// filled into an empty message of its variant from a work list on the
+    /// heap, so a tree of any depth costs heap, not thread stack.
     pub fn to_enum(&self) -> NodeEnum {
+        let mut root = self.shell();
+        let mut work = vec![(*self, root.to_mut())];
+        while let Some((from, to)) = work.pop() {
+            copy_fields(from, to, &mut work);
+        }
+        drop(work);
+        root
+    }
+
+    /// An empty message of this variant, boxed where prost boxes it.
+    fn shell(&self) -> NodeEnum {
         match *self {
-            NodeRef::Alias(n) => NodeEnum::Alias(n.clone()),
-            NodeRef::RangeVar(n) => NodeEnum::RangeVar(n.clone()),
-            NodeRef::TableFunc(n) => NodeEnum::TableFunc(Box::new(n.clone())),
-            NodeRef::IntoClause(n) => NodeEnum::IntoClause(Box::new(n.clone())),
-            NodeRef::Var(n) => NodeEnum::Var(Box::new(n.clone())),
-            NodeRef::Param(n) => NodeEnum::Param(Box::new(n.clone())),
-            NodeRef::Aggref(n) => NodeEnum::Aggref(Box::new(n.clone())),
-            NodeRef::GroupingFunc(n) => NodeEnum::GroupingFunc(Box::new(n.clone())),
-            NodeRef::WindowFunc(n) => NodeEnum::WindowFunc(Box::new(n.clone())),
-            NodeRef::WindowFuncRunCondition(n) => {
-                NodeEnum::WindowFuncRunCondition(Box::new(n.clone()))
+            NodeRef::Alias(_) => NodeEnum::Alias(Default::default()),
+            NodeRef::RangeVar(_) => NodeEnum::RangeVar(Default::default()),
+            NodeRef::TableFunc(_) => NodeEnum::TableFunc(Default::default()),
+            NodeRef::IntoClause(_) => NodeEnum::IntoClause(Default::default()),
+            NodeRef::Var(_) => NodeEnum::Var(Default::default()),
+            NodeRef::Param(_) => NodeEnum::Param(Default::default()),
+            NodeRef::Aggref(_) => NodeEnum::Aggref(Default::default()),
+            NodeRef::GroupingFunc(_) => NodeEnum::GroupingFunc(Default::default()),
+            NodeRef::WindowFunc(_) => NodeEnum::WindowFunc(Default::default()),
+            NodeRef::WindowFuncRunCondition(_) => {
+                NodeEnum::WindowFuncRunCondition(Default::default())
             }
-            NodeRef::MergeSupportFunc(n) => NodeEnum::MergeSupportFunc(Box::new(n.clone())),
-            NodeRef::SubscriptingRef(n) => NodeEnum::SubscriptingRef(Box::new(n.clone())),
-            NodeRef::FuncExpr(n) => NodeEnum::FuncExpr(Box::new(n.clone())),
-            NodeRef::NamedArgExpr(n) => NodeEnum::NamedArgExpr(Box::new(n.clone())),
-            NodeRef::OpExpr(n) => NodeEnum::OpExpr(Box::new(n.clone())),
-            NodeRef::DistinctExpr(n) => NodeEnum::DistinctExpr(Box::new(n.clone())),
-            NodeRef::NullIfExpr(n) => NodeEnum::NullIfExpr(Box::new(n.clone())),
-            NodeRef::ScalarArrayOpExpr(n) => NodeEnum::ScalarArrayOpExpr(Box::new(n.clone())),
-            NodeRef::BoolExpr(n) => NodeEnum::BoolExpr(Box::new(n.clone())),
-            NodeRef::SubLink(n) => NodeEnum::SubLink(Box::new(n.clone())),
-            NodeRef::SubPlan(n) => NodeEnum::SubPlan(Box::new(n.clone())),
-            NodeRef::AlternativeSubPlan(n) => NodeEnum::AlternativeSubPlan(Box::new(n.clone())),
-            NodeRef::FieldSelect(n) => NodeEnum::FieldSelect(Box::new(n.clone())),
-            NodeRef::FieldStore(n) => NodeEnum::FieldStore(Box::new(n.clone())),
-            NodeRef::RelabelType(n) => NodeEnum::RelabelType(Box::new(n.clone())),
-            NodeRef::CoerceViaIo(n) => NodeEnum::CoerceViaIo(Box::new(n.clone())),
-            NodeRef::ArrayCoerceExpr(n) => NodeEnum::ArrayCoerceExpr(Box::new(n.clone())),
-            NodeRef::ConvertRowtypeExpr(n) => NodeEnum::ConvertRowtypeExpr(Box::new(n.clone())),
-            NodeRef::CollateExpr(n) => NodeEnum::CollateExpr(Box::new(n.clone())),
-            NodeRef::CaseExpr(n) => NodeEnum::CaseExpr(Box::new(n.clone())),
-            NodeRef::CaseWhen(n) => NodeEnum::CaseWhen(Box::new(n.clone())),
-            NodeRef::CaseTestExpr(n) => NodeEnum::CaseTestExpr(Box::new(n.clone())),
-            NodeRef::ArrayExpr(n) => NodeEnum::ArrayExpr(Box::new(n.clone())),
-            NodeRef::RowExpr(n) => NodeEnum::RowExpr(Box::new(n.clone())),
-            NodeRef::RowCompareExpr(n) => NodeEnum::RowCompareExpr(Box::new(n.clone())),
-            NodeRef::CoalesceExpr(n) => NodeEnum::CoalesceExpr(Box::new(n.clone())),
-            NodeRef::MinMaxExpr(n) => NodeEnum::MinMaxExpr(Box::new(n.clone())),
-            NodeRef::SqlvalueFunction(n) => NodeEnum::SqlvalueFunction(Box::new(n.clone())),
-            NodeRef::XmlExpr(n) => NodeEnum::XmlExpr(Box::new(n.clone())),
-            NodeRef::JsonFormat(n) => NodeEnum::JsonFormat(n.clone()),
-            NodeRef::JsonReturning(n) => NodeEnum::JsonReturning(n.clone()),
-            NodeRef::JsonValueExpr(n) => NodeEnum::JsonValueExpr(Box::new(n.clone())),
-            NodeRef::JsonConstructorExpr(n) => NodeEnum::JsonConstructorExpr(Box::new(n.clone())),
-            NodeRef::JsonIsPredicate(n) => NodeEnum::JsonIsPredicate(Box::new(n.clone())),
-            NodeRef::JsonBehavior(n) => NodeEnum::JsonBehavior(Box::new(n.clone())),
-            NodeRef::JsonExpr(n) => NodeEnum::JsonExpr(Box::new(n.clone())),
-            NodeRef::JsonTablePath(n) => NodeEnum::JsonTablePath(n.clone()),
-            NodeRef::JsonTablePathScan(n) => NodeEnum::JsonTablePathScan(Box::new(n.clone())),
-            NodeRef::JsonTableSiblingJoin(n) => NodeEnum::JsonTableSiblingJoin(Box::new(n.clone())),
-            NodeRef::NullTest(n) => NodeEnum::NullTest(Box::new(n.clone())),
-            NodeRef::BooleanTest(n) => NodeEnum::BooleanTest(Box::new(n.clone())),
-            NodeRef::MergeAction(n) => NodeEnum::MergeAction(Box::new(n.clone())),
-            NodeRef::CoerceToDomain(n) => NodeEnum::CoerceToDomain(Box::new(n.clone())),
-            NodeRef::CoerceToDomainValue(n) => NodeEnum::CoerceToDomainValue(Box::new(n.clone())),
-            NodeRef::SetToDefault(n) => NodeEnum::SetToDefault(Box::new(n.clone())),
-            NodeRef::CurrentOfExpr(n) => NodeEnum::CurrentOfExpr(Box::new(n.clone())),
-            NodeRef::NextValueExpr(n) => NodeEnum::NextValueExpr(Box::new(n.clone())),
-            NodeRef::InferenceElem(n) => NodeEnum::InferenceElem(Box::new(n.clone())),
-            NodeRef::TargetEntry(n) => NodeEnum::TargetEntry(Box::new(n.clone())),
-            NodeRef::RangeTblRef(n) => NodeEnum::RangeTblRef(n.clone()),
-            NodeRef::JoinExpr(n) => NodeEnum::JoinExpr(Box::new(n.clone())),
-            NodeRef::FromExpr(n) => NodeEnum::FromExpr(Box::new(n.clone())),
-            NodeRef::OnConflictExpr(n) => NodeEnum::OnConflictExpr(Box::new(n.clone())),
-            NodeRef::Query(n) => NodeEnum::Query(Box::new(n.clone())),
-            NodeRef::TypeName(n) => NodeEnum::TypeName(n.clone()),
-            NodeRef::ColumnRef(n) => NodeEnum::ColumnRef(n.clone()),
-            NodeRef::ParamRef(n) => NodeEnum::ParamRef(n.clone()),
-            NodeRef::AExpr(n) => NodeEnum::AExpr(Box::new(n.clone())),
-            NodeRef::TypeCast(n) => NodeEnum::TypeCast(Box::new(n.clone())),
-            NodeRef::CollateClause(n) => NodeEnum::CollateClause(Box::new(n.clone())),
-            NodeRef::RoleSpec(n) => NodeEnum::RoleSpec(n.clone()),
-            NodeRef::FuncCall(n) => NodeEnum::FuncCall(Box::new(n.clone())),
-            NodeRef::AStar(n) => NodeEnum::AStar(n.clone()),
-            NodeRef::AIndices(n) => NodeEnum::AIndices(Box::new(n.clone())),
-            NodeRef::AIndirection(n) => NodeEnum::AIndirection(Box::new(n.clone())),
-            NodeRef::AArrayExpr(n) => NodeEnum::AArrayExpr(n.clone()),
-            NodeRef::ResTarget(n) => NodeEnum::ResTarget(Box::new(n.clone())),
-            NodeRef::MultiAssignRef(n) => NodeEnum::MultiAssignRef(Box::new(n.clone())),
-            NodeRef::SortBy(n) => NodeEnum::SortBy(Box::new(n.clone())),
-            NodeRef::WindowDef(n) => NodeEnum::WindowDef(Box::new(n.clone())),
-            NodeRef::RangeSubselect(n) => NodeEnum::RangeSubselect(Box::new(n.clone())),
-            NodeRef::RangeFunction(n) => NodeEnum::RangeFunction(n.clone()),
-            NodeRef::RangeTableFunc(n) => NodeEnum::RangeTableFunc(Box::new(n.clone())),
-            NodeRef::RangeTableFuncCol(n) => NodeEnum::RangeTableFuncCol(Box::new(n.clone())),
-            NodeRef::RangeTableSample(n) => NodeEnum::RangeTableSample(Box::new(n.clone())),
-            NodeRef::ColumnDef(n) => NodeEnum::ColumnDef(Box::new(n.clone())),
-            NodeRef::TableLikeClause(n) => NodeEnum::TableLikeClause(n.clone()),
-            NodeRef::IndexElem(n) => NodeEnum::IndexElem(Box::new(n.clone())),
-            NodeRef::DefElem(n) => NodeEnum::DefElem(Box::new(n.clone())),
-            NodeRef::LockingClause(n) => NodeEnum::LockingClause(n.clone()),
-            NodeRef::XmlSerialize(n) => NodeEnum::XmlSerialize(Box::new(n.clone())),
-            NodeRef::PartitionElem(n) => NodeEnum::PartitionElem(Box::new(n.clone())),
-            NodeRef::PartitionSpec(n) => NodeEnum::PartitionSpec(n.clone()),
-            NodeRef::PartitionBoundSpec(n) => NodeEnum::PartitionBoundSpec(n.clone()),
-            NodeRef::PartitionRangeDatum(n) => NodeEnum::PartitionRangeDatum(Box::new(n.clone())),
-            NodeRef::SinglePartitionSpec(n) => NodeEnum::SinglePartitionSpec(n.clone()),
-            NodeRef::PartitionCmd(n) => NodeEnum::PartitionCmd(n.clone()),
-            NodeRef::RangeTblEntry(n) => NodeEnum::RangeTblEntry(Box::new(n.clone())),
-            NodeRef::RtepermissionInfo(n) => NodeEnum::RtepermissionInfo(n.clone()),
-            NodeRef::RangeTblFunction(n) => NodeEnum::RangeTblFunction(Box::new(n.clone())),
-            NodeRef::TableSampleClause(n) => NodeEnum::TableSampleClause(Box::new(n.clone())),
-            NodeRef::WithCheckOption(n) => NodeEnum::WithCheckOption(Box::new(n.clone())),
-            NodeRef::SortGroupClause(n) => NodeEnum::SortGroupClause(n.clone()),
-            NodeRef::GroupingSet(n) => NodeEnum::GroupingSet(n.clone()),
-            NodeRef::WindowClause(n) => NodeEnum::WindowClause(Box::new(n.clone())),
-            NodeRef::RowMarkClause(n) => NodeEnum::RowMarkClause(n.clone()),
-            NodeRef::WithClause(n) => NodeEnum::WithClause(n.clone()),
-            NodeRef::InferClause(n) => NodeEnum::InferClause(Box::new(n.clone())),
-            NodeRef::OnConflictClause(n) => NodeEnum::OnConflictClause(Box::new(n.clone())),
-            NodeRef::CtesearchClause(n) => NodeEnum::CtesearchClause(n.clone()),
-            NodeRef::CtecycleClause(n) => NodeEnum::CtecycleClause(Box::new(n.clone())),
-            NodeRef::CommonTableExpr(n) => NodeEnum::CommonTableExpr(Box::new(n.clone())),
-            NodeRef::MergeWhenClause(n) => NodeEnum::MergeWhenClause(Box::new(n.clone())),
-            NodeRef::TriggerTransition(n) => NodeEnum::TriggerTransition(n.clone()),
-            NodeRef::JsonOutput(n) => NodeEnum::JsonOutput(n.clone()),
-            NodeRef::JsonArgument(n) => NodeEnum::JsonArgument(Box::new(n.clone())),
-            NodeRef::JsonFuncExpr(n) => NodeEnum::JsonFuncExpr(Box::new(n.clone())),
-            NodeRef::JsonTablePathSpec(n) => NodeEnum::JsonTablePathSpec(Box::new(n.clone())),
-            NodeRef::JsonTable(n) => NodeEnum::JsonTable(Box::new(n.clone())),
-            NodeRef::JsonTableColumn(n) => NodeEnum::JsonTableColumn(Box::new(n.clone())),
-            NodeRef::JsonKeyValue(n) => NodeEnum::JsonKeyValue(Box::new(n.clone())),
-            NodeRef::JsonParseExpr(n) => NodeEnum::JsonParseExpr(Box::new(n.clone())),
-            NodeRef::JsonScalarExpr(n) => NodeEnum::JsonScalarExpr(Box::new(n.clone())),
-            NodeRef::JsonSerializeExpr(n) => NodeEnum::JsonSerializeExpr(Box::new(n.clone())),
-            NodeRef::JsonObjectConstructor(n) => NodeEnum::JsonObjectConstructor(n.clone()),
-            NodeRef::JsonArrayConstructor(n) => NodeEnum::JsonArrayConstructor(n.clone()),
-            NodeRef::JsonArrayQueryConstructor(n) => {
-                NodeEnum::JsonArrayQueryConstructor(Box::new(n.clone()))
+            NodeRef::MergeSupportFunc(_) => NodeEnum::MergeSupportFunc(Default::default()),
+            NodeRef::SubscriptingRef(_) => NodeEnum::SubscriptingRef(Default::default()),
+            NodeRef::FuncExpr(_) => NodeEnum::FuncExpr(Default::default()),
+            NodeRef::NamedArgExpr(_) => NodeEnum::NamedArgExpr(Default::default()),
+            NodeRef::OpExpr(_) => NodeEnum::OpExpr(Default::default()),
+            NodeRef::DistinctExpr(_) => NodeEnum::DistinctExpr(Default::default()),
+            NodeRef::NullIfExpr(_) => NodeEnum::NullIfExpr(Default::default()),
+            NodeRef::ScalarArrayOpExpr(_) => NodeEnum::ScalarArrayOpExpr(Default::default()),
+            NodeRef::BoolExpr(_) => NodeEnum::BoolExpr(Default::default()),
+            NodeRef::SubLink(_) => NodeEnum::SubLink(Default::default()),
+            NodeRef::SubPlan(_) => NodeEnum::SubPlan(Default::default()),
+            NodeRef::AlternativeSubPlan(_) => NodeEnum::AlternativeSubPlan(Default::default()),
+            NodeRef::FieldSelect(_) => NodeEnum::FieldSelect(Default::default()),
+            NodeRef::FieldStore(_) => NodeEnum::FieldStore(Default::default()),
+            NodeRef::RelabelType(_) => NodeEnum::RelabelType(Default::default()),
+            NodeRef::CoerceViaIo(_) => NodeEnum::CoerceViaIo(Default::default()),
+            NodeRef::ArrayCoerceExpr(_) => NodeEnum::ArrayCoerceExpr(Default::default()),
+            NodeRef::ConvertRowtypeExpr(_) => NodeEnum::ConvertRowtypeExpr(Default::default()),
+            NodeRef::CollateExpr(_) => NodeEnum::CollateExpr(Default::default()),
+            NodeRef::CaseExpr(_) => NodeEnum::CaseExpr(Default::default()),
+            NodeRef::CaseWhen(_) => NodeEnum::CaseWhen(Default::default()),
+            NodeRef::CaseTestExpr(_) => NodeEnum::CaseTestExpr(Default::default()),
+            NodeRef::ArrayExpr(_) => NodeEnum::ArrayExpr(Default::default()),
+            NodeRef::RowExpr(_) => NodeEnum::RowExpr(Default::default()),
+            NodeRef::RowCompareExpr(_) => NodeEnum::RowCompareExpr(Default::default()),
+            NodeRef::CoalesceExpr(_) => NodeEnum::CoalesceExpr(Default::default()),
+            NodeRef::MinMaxExpr(_) => NodeEnum::MinMaxExpr(Default::default()),
+            NodeRef::SqlvalueFunction(_) => NodeEnum::SqlvalueFunction(Default::default()),
+            NodeRef::XmlExpr(_) => NodeEnum::XmlExpr(Default::default()),
+            NodeRef::JsonFormat(_) => NodeEnum::JsonFormat(Default::default()),
+            NodeRef::JsonReturning(_) => NodeEnum::JsonReturning(Default::default()),
+            NodeRef::JsonValueExpr(_) => NodeEnum::JsonValueExpr(Default::default()),
+            NodeRef::JsonConstructorExpr(_) => NodeEnum::JsonConstructorExpr(Default::default()),
+            NodeRef::JsonIsPredicate(_) => NodeEnum::JsonIsPredicate(Default::default()),
+            NodeRef::JsonBehavior(_) => NodeEnum::JsonBehavior(Default::default()),
+            NodeRef::JsonExpr(_) => NodeEnum::JsonExpr(Default::default()),
+            NodeRef::JsonTablePath(_) => NodeEnum::JsonTablePath(Default::default()),
+            NodeRef::JsonTablePathScan(_) => NodeEnum::JsonTablePathScan(Default::default()),
+            NodeRef::JsonTableSiblingJoin(_) => NodeEnum::JsonTableSiblingJoin(Default::default()),
+            NodeRef::NullTest(_) => NodeEnum::NullTest(Default::default()),
+            NodeRef::BooleanTest(_) => NodeEnum::BooleanTest(Default::default()),
+            NodeRef::MergeAction(_) => NodeEnum::MergeAction(Default::default()),
+            NodeRef::CoerceToDomain(_) => NodeEnum::CoerceToDomain(Default::default()),
+            NodeRef::CoerceToDomainValue(_) => NodeEnum::CoerceToDomainValue(Default::default()),
+            NodeRef::SetToDefault(_) => NodeEnum::SetToDefault(Default::default()),
+            NodeRef::CurrentOfExpr(_) => NodeEnum::CurrentOfExpr(Default::default()),
+            NodeRef::NextValueExpr(_) => NodeEnum::NextValueExpr(Default::default()),
+            NodeRef::InferenceElem(_) => NodeEnum::InferenceElem(Default::default()),
+            NodeRef::TargetEntry(_) => NodeEnum::TargetEntry(Default::default()),
+            NodeRef::RangeTblRef(_) => NodeEnum::RangeTblRef(Default::default()),
+            NodeRef::JoinExpr(_) => NodeEnum::JoinExpr(Default::default()),
+            NodeRef::FromExpr(_) => NodeEnum::FromExpr(Default::default()),
+            NodeRef::OnConflictExpr(_) => NodeEnum::OnConflictExpr(Default::default()),
+            NodeRef::Query(_) => NodeEnum::Query(Default::default()),
+            NodeRef::TypeName(_) => NodeEnum::TypeName(Default::default()),
+            NodeRef::ColumnRef(_) => NodeEnum::ColumnRef(Default::default()),
+            NodeRef::ParamRef(_) => NodeEnum::ParamRef(Default::default()),
+            NodeRef::AExpr(_) => NodeEnum::AExpr(Default::default()),
+            NodeRef::TypeCast(_) => NodeEnum::TypeCast(Default::default()),
+            NodeRef::CollateClause(_) => NodeEnum::CollateClause(Default::default()),
+            NodeRef::RoleSpec(_) => NodeEnum::RoleSpec(Default::default()),
+            NodeRef::FuncCall(_) => NodeEnum::FuncCall(Default::default()),
+            NodeRef::AStar(_) => NodeEnum::AStar(Default::default()),
+            NodeRef::AIndices(_) => NodeEnum::AIndices(Default::default()),
+            NodeRef::AIndirection(_) => NodeEnum::AIndirection(Default::default()),
+            NodeRef::AArrayExpr(_) => NodeEnum::AArrayExpr(Default::default()),
+            NodeRef::ResTarget(_) => NodeEnum::ResTarget(Default::default()),
+            NodeRef::MultiAssignRef(_) => NodeEnum::MultiAssignRef(Default::default()),
+            NodeRef::SortBy(_) => NodeEnum::SortBy(Default::default()),
+            NodeRef::WindowDef(_) => NodeEnum::WindowDef(Default::default()),
+            NodeRef::RangeSubselect(_) => NodeEnum::RangeSubselect(Default::default()),
+            NodeRef::RangeFunction(_) => NodeEnum::RangeFunction(Default::default()),
+            NodeRef::RangeTableFunc(_) => NodeEnum::RangeTableFunc(Default::default()),
+            NodeRef::RangeTableFuncCol(_) => NodeEnum::RangeTableFuncCol(Default::default()),
+            NodeRef::RangeTableSample(_) => NodeEnum::RangeTableSample(Default::default()),
+            NodeRef::ColumnDef(_) => NodeEnum::ColumnDef(Default::default()),
+            NodeRef::TableLikeClause(_) => NodeEnum::TableLikeClause(Default::default()),
+            NodeRef::IndexElem(_) => NodeEnum::IndexElem(Default::default()),
+            NodeRef::DefElem(_) => NodeEnum::DefElem(Default::default()),
+            NodeRef::LockingClause(_) => NodeEnum::LockingClause(Default::default()),
+            NodeRef::XmlSerialize(_) => NodeEnum::XmlSerialize(Default::default()),
+            NodeRef::PartitionElem(_) => NodeEnum::PartitionElem(Default::default()),
+            NodeRef::PartitionSpec(_) => NodeEnum::PartitionSpec(Default::default()),
+            NodeRef::PartitionBoundSpec(_) => NodeEnum::PartitionBoundSpec(Default::default()),
+            NodeRef::PartitionRangeDatum(_) => NodeEnum::PartitionRangeDatum(Default::default()),
+            NodeRef::SinglePartitionSpec(_) => NodeEnum::SinglePartitionSpec(Default::default()),
+            NodeRef::PartitionCmd(_) => NodeEnum::PartitionCmd(Default::default()),
+            NodeRef::RangeTblEntry(_) => NodeEnum::RangeTblEntry(Default::default()),
+            NodeRef::RtepermissionInfo(_) => NodeEnum::RtepermissionInfo(Default::default()),
+            NodeRef::RangeTblFunction(_) => NodeEnum::RangeTblFunction(Default::default()),
+            NodeRef::TableSampleClause(_) => NodeEnum::TableSampleClause(Default::default()),
+            NodeRef::WithCheckOption(_) => NodeEnum::WithCheckOption(Default::default()),
+            NodeRef::SortGroupClause(_) => NodeEnum::SortGroupClause(Default::default()),
+            NodeRef::GroupingSet(_) => NodeEnum::GroupingSet(Default::default()),
+            NodeRef::WindowClause(_) => NodeEnum::WindowClause(Default::default()),
+            NodeRef::RowMarkClause(_) => NodeEnum::RowMarkClause(Default::default()),
+            NodeRef::WithClause(_) => NodeEnum::WithClause(Default::default()),
+            NodeRef::InferClause(_) => NodeEnum::InferClause(Default::default()),
+            NodeRef::OnConflictClause(_) => NodeEnum::OnConflictClause(Default::default()),
+            NodeRef::CtesearchClause(_) => NodeEnum::CtesearchClause(Default::default()),
+            NodeRef::CtecycleClause(_) => NodeEnum::CtecycleClause(Default::default()),
+            NodeRef::CommonTableExpr(_) => NodeEnum::CommonTableExpr(Default::default()),
+            NodeRef::MergeWhenClause(_) => NodeEnum::MergeWhenClause(Default::default()),
+            NodeRef::TriggerTransition(_) => NodeEnum::TriggerTransition(Default::default()),
+            NodeRef::JsonOutput(_) => NodeEnum::JsonOutput(Default::default()),
+            NodeRef::JsonArgument(_) => NodeEnum::JsonArgument(Default::default()),
+            NodeRef::JsonFuncExpr(_) => NodeEnum::JsonFuncExpr(Default::default()),
+            NodeRef::JsonTablePathSpec(_) => NodeEnum::JsonTablePathSpec(Default::default()),
+            NodeRef::JsonTable(_) => NodeEnum::JsonTable(Default::default()),
+            NodeRef::JsonTableColumn(_) => NodeEnum::JsonTableColumn(Default::default()),
+            NodeRef::JsonKeyValue(_) => NodeEnum::JsonKeyValue(Default::default()),
+            NodeRef::JsonParseExpr(_) => NodeEnum::JsonParseExpr(Default::default()),
+            NodeRef::JsonScalarExpr(_) => NodeEnum::JsonScalarExpr(Default::default()),
+            NodeRef::JsonSerializeExpr(_) => NodeEnum::JsonSerializeExpr(Default::default()),
+            NodeRef::JsonObjectConstructor(_) => {
+                NodeEnum::JsonObjectConstructor(Default::default())
             }
-            NodeRef::JsonAggConstructor(n) => NodeEnum::JsonAggConstructor(Box::new(n.clone())),
-            NodeRef::JsonObjectAgg(n) => NodeEnum::JsonObjectAgg(Box::new(n.clone())),
-            NodeRef::JsonArrayAgg(n) => NodeEnum::JsonArrayAgg(Box::new(n.clone())),
-            NodeRef::RawStmt(n) => NodeEnum::RawStmt(Box::new(n.clone())),
-            NodeRef::InsertStmt(n) => NodeEnum::InsertStmt(Box::new(n.clone())),
-            NodeRef::DeleteStmt(n) => NodeEnum::DeleteStmt(Box::new(n.clone())),
-            NodeRef::UpdateStmt(n) => NodeEnum::UpdateStmt(Box::new(n.clone())),
-            NodeRef::MergeStmt(n) => NodeEnum::MergeStmt(Box::new(n.clone())),
-            NodeRef::SelectStmt(n) => NodeEnum::SelectStmt(Box::new(n.clone())),
-            NodeRef::SetOperationStmt(n) => NodeEnum::SetOperationStmt(Box::new(n.clone())),
-            NodeRef::ReturnStmt(n) => NodeEnum::ReturnStmt(Box::new(n.clone())),
-            NodeRef::PlassignStmt(n) => NodeEnum::PlassignStmt(Box::new(n.clone())),
-            NodeRef::CreateSchemaStmt(n) => NodeEnum::CreateSchemaStmt(n.clone()),
-            NodeRef::AlterTableStmt(n) => NodeEnum::AlterTableStmt(n.clone()),
-            NodeRef::ReplicaIdentityStmt(n) => NodeEnum::ReplicaIdentityStmt(n.clone()),
-            NodeRef::AlterTableCmd(n) => NodeEnum::AlterTableCmd(Box::new(n.clone())),
-            NodeRef::AlterCollationStmt(n) => NodeEnum::AlterCollationStmt(n.clone()),
-            NodeRef::AlterDomainStmt(n) => NodeEnum::AlterDomainStmt(Box::new(n.clone())),
-            NodeRef::GrantStmt(n) => NodeEnum::GrantStmt(n.clone()),
-            NodeRef::ObjectWithArgs(n) => NodeEnum::ObjectWithArgs(n.clone()),
-            NodeRef::AccessPriv(n) => NodeEnum::AccessPriv(n.clone()),
-            NodeRef::GrantRoleStmt(n) => NodeEnum::GrantRoleStmt(n.clone()),
-            NodeRef::AlterDefaultPrivilegesStmt(n) => {
-                NodeEnum::AlterDefaultPrivilegesStmt(n.clone())
+            NodeRef::JsonArrayConstructor(_) => NodeEnum::JsonArrayConstructor(Default::default()),
+            NodeRef::JsonArrayQueryConstructor(_) => {
+                NodeEnum::JsonArrayQueryConstructor(Default::default())
             }
-            NodeRef::CopyStmt(n) => NodeEnum::CopyStmt(Box::new(n.clone())),
-            NodeRef::VariableSetStmt(n) => NodeEnum::VariableSetStmt(n.clone()),
-            NodeRef::VariableShowStmt(n) => NodeEnum::VariableShowStmt(n.clone()),
-            NodeRef::CreateStmt(n) => NodeEnum::CreateStmt(n.clone()),
-            NodeRef::Constraint(n) => NodeEnum::Constraint(Box::new(n.clone())),
-            NodeRef::CreateTableSpaceStmt(n) => NodeEnum::CreateTableSpaceStmt(n.clone()),
-            NodeRef::DropTableSpaceStmt(n) => NodeEnum::DropTableSpaceStmt(n.clone()),
-            NodeRef::AlterTableSpaceOptionsStmt(n) => {
-                NodeEnum::AlterTableSpaceOptionsStmt(n.clone())
+            NodeRef::JsonAggConstructor(_) => NodeEnum::JsonAggConstructor(Default::default()),
+            NodeRef::JsonObjectAgg(_) => NodeEnum::JsonObjectAgg(Default::default()),
+            NodeRef::JsonArrayAgg(_) => NodeEnum::JsonArrayAgg(Default::default()),
+            NodeRef::RawStmt(_) => NodeEnum::RawStmt(Default::default()),
+            NodeRef::InsertStmt(_) => NodeEnum::InsertStmt(Default::default()),
+            NodeRef::DeleteStmt(_) => NodeEnum::DeleteStmt(Default::default()),
+            NodeRef::UpdateStmt(_) => NodeEnum::UpdateStmt(Default::default()),
+            NodeRef::MergeStmt(_) => NodeEnum::MergeStmt(Default::default()),
+            NodeRef::SelectStmt(_) => NodeEnum::SelectStmt(Default::default()),
+            NodeRef::SetOperationStmt(_) => NodeEnum::SetOperationStmt(Default::default()),
+            NodeRef::ReturnStmt(_) => NodeEnum::ReturnStmt(Default::default()),
+            NodeRef::PlassignStmt(_) => NodeEnum::PlassignStmt(Default::default()),
+            NodeRef::CreateSchemaStmt(_) => NodeEnum::CreateSchemaStmt(Default::default()),
+            NodeRef::AlterTableStmt(_) => NodeEnum::AlterTableStmt(Default::default()),
+            NodeRef::ReplicaIdentityStmt(_) => NodeEnum::ReplicaIdentityStmt(Default::default()),
+            NodeRef::AlterTableCmd(_) => NodeEnum::AlterTableCmd(Default::default()),
+            NodeRef::AlterCollationStmt(_) => NodeEnum::AlterCollationStmt(Default::default()),
+            NodeRef::AlterDomainStmt(_) => NodeEnum::AlterDomainStmt(Default::default()),
+            NodeRef::GrantStmt(_) => NodeEnum::GrantStmt(Default::default()),
+            NodeRef::ObjectWithArgs(_) => NodeEnum::ObjectWithArgs(Default::default()),
+            NodeRef::AccessPriv(_) => NodeEnum::AccessPriv(Default::default()),
+            NodeRef::GrantRoleStmt(_) => NodeEnum::GrantRoleStmt(Default::default()),
+            NodeRef::AlterDefaultPrivilegesStmt(_) => {
+                NodeEnum::AlterDefaultPrivilegesStmt(Default::default())
             }
-            NodeRef::AlterTableMoveAllStmt(n) => NodeEnum::AlterTableMoveAllStmt(n.clone()),
-            NodeRef::CreateExtensionStmt(n) => NodeEnum::CreateExtensionStmt(n.clone()),
-            NodeRef::AlterExtensionStmt(n) => NodeEnum::AlterExtensionStmt(n.clone()),
-            NodeRef::AlterExtensionContentsStmt(n) => {
-                NodeEnum::AlterExtensionContentsStmt(Box::new(n.clone()))
+            NodeRef::CopyStmt(_) => NodeEnum::CopyStmt(Default::default()),
+            NodeRef::VariableSetStmt(_) => NodeEnum::VariableSetStmt(Default::default()),
+            NodeRef::VariableShowStmt(_) => NodeEnum::VariableShowStmt(Default::default()),
+            NodeRef::CreateStmt(_) => NodeEnum::CreateStmt(Default::default()),
+            NodeRef::Constraint(_) => NodeEnum::Constraint(Default::default()),
+            NodeRef::CreateTableSpaceStmt(_) => NodeEnum::CreateTableSpaceStmt(Default::default()),
+            NodeRef::DropTableSpaceStmt(_) => NodeEnum::DropTableSpaceStmt(Default::default()),
+            NodeRef::AlterTableSpaceOptionsStmt(_) => {
+                NodeEnum::AlterTableSpaceOptionsStmt(Default::default())
             }
-            NodeRef::CreateFdwStmt(n) => NodeEnum::CreateFdwStmt(n.clone()),
-            NodeRef::AlterFdwStmt(n) => NodeEnum::AlterFdwStmt(n.clone()),
-            NodeRef::CreateForeignServerStmt(n) => NodeEnum::CreateForeignServerStmt(n.clone()),
-            NodeRef::AlterForeignServerStmt(n) => NodeEnum::AlterForeignServerStmt(n.clone()),
-            NodeRef::CreateForeignTableStmt(n) => NodeEnum::CreateForeignTableStmt(n.clone()),
-            NodeRef::CreateUserMappingStmt(n) => NodeEnum::CreateUserMappingStmt(n.clone()),
-            NodeRef::AlterUserMappingStmt(n) => NodeEnum::AlterUserMappingStmt(n.clone()),
-            NodeRef::DropUserMappingStmt(n) => NodeEnum::DropUserMappingStmt(n.clone()),
-            NodeRef::ImportForeignSchemaStmt(n) => NodeEnum::ImportForeignSchemaStmt(n.clone()),
-            NodeRef::CreatePolicyStmt(n) => NodeEnum::CreatePolicyStmt(Box::new(n.clone())),
-            NodeRef::AlterPolicyStmt(n) => NodeEnum::AlterPolicyStmt(Box::new(n.clone())),
-            NodeRef::CreateAmStmt(n) => NodeEnum::CreateAmStmt(n.clone()),
-            NodeRef::CreateTrigStmt(n) => NodeEnum::CreateTrigStmt(Box::new(n.clone())),
-            NodeRef::CreateEventTrigStmt(n) => NodeEnum::CreateEventTrigStmt(n.clone()),
-            NodeRef::AlterEventTrigStmt(n) => NodeEnum::AlterEventTrigStmt(n.clone()),
-            NodeRef::CreatePlangStmt(n) => NodeEnum::CreatePlangStmt(n.clone()),
-            NodeRef::CreateRoleStmt(n) => NodeEnum::CreateRoleStmt(n.clone()),
-            NodeRef::AlterRoleStmt(n) => NodeEnum::AlterRoleStmt(n.clone()),
-            NodeRef::AlterRoleSetStmt(n) => NodeEnum::AlterRoleSetStmt(n.clone()),
-            NodeRef::DropRoleStmt(n) => NodeEnum::DropRoleStmt(n.clone()),
-            NodeRef::CreateSeqStmt(n) => NodeEnum::CreateSeqStmt(n.clone()),
-            NodeRef::AlterSeqStmt(n) => NodeEnum::AlterSeqStmt(n.clone()),
-            NodeRef::DefineStmt(n) => NodeEnum::DefineStmt(n.clone()),
-            NodeRef::CreateDomainStmt(n) => NodeEnum::CreateDomainStmt(Box::new(n.clone())),
-            NodeRef::CreateOpClassStmt(n) => NodeEnum::CreateOpClassStmt(n.clone()),
-            NodeRef::CreateOpClassItem(n) => NodeEnum::CreateOpClassItem(n.clone()),
-            NodeRef::CreateOpFamilyStmt(n) => NodeEnum::CreateOpFamilyStmt(n.clone()),
-            NodeRef::AlterOpFamilyStmt(n) => NodeEnum::AlterOpFamilyStmt(n.clone()),
-            NodeRef::DropStmt(n) => NodeEnum::DropStmt(n.clone()),
-            NodeRef::TruncateStmt(n) => NodeEnum::TruncateStmt(n.clone()),
-            NodeRef::CommentStmt(n) => NodeEnum::CommentStmt(Box::new(n.clone())),
-            NodeRef::SecLabelStmt(n) => NodeEnum::SecLabelStmt(Box::new(n.clone())),
-            NodeRef::DeclareCursorStmt(n) => NodeEnum::DeclareCursorStmt(Box::new(n.clone())),
-            NodeRef::ClosePortalStmt(n) => NodeEnum::ClosePortalStmt(n.clone()),
-            NodeRef::FetchStmt(n) => NodeEnum::FetchStmt(n.clone()),
-            NodeRef::IndexStmt(n) => NodeEnum::IndexStmt(Box::new(n.clone())),
-            NodeRef::CreateStatsStmt(n) => NodeEnum::CreateStatsStmt(n.clone()),
-            NodeRef::StatsElem(n) => NodeEnum::StatsElem(Box::new(n.clone())),
-            NodeRef::AlterStatsStmt(n) => NodeEnum::AlterStatsStmt(Box::new(n.clone())),
-            NodeRef::CreateFunctionStmt(n) => NodeEnum::CreateFunctionStmt(Box::new(n.clone())),
-            NodeRef::FunctionParameter(n) => NodeEnum::FunctionParameter(Box::new(n.clone())),
-            NodeRef::AlterFunctionStmt(n) => NodeEnum::AlterFunctionStmt(n.clone()),
-            NodeRef::DoStmt(n) => NodeEnum::DoStmt(n.clone()),
-            NodeRef::InlineCodeBlock(n) => NodeEnum::InlineCodeBlock(n.clone()),
-            NodeRef::CallStmt(n) => NodeEnum::CallStmt(Box::new(n.clone())),
-            NodeRef::CallContext(n) => NodeEnum::CallContext(n.clone()),
-            NodeRef::RenameStmt(n) => NodeEnum::RenameStmt(Box::new(n.clone())),
-            NodeRef::AlterObjectDependsStmt(n) => {
-                NodeEnum::AlterObjectDependsStmt(Box::new(n.clone()))
+            NodeRef::AlterTableMoveAllStmt(_) => {
+                NodeEnum::AlterTableMoveAllStmt(Default::default())
             }
-            NodeRef::AlterObjectSchemaStmt(n) => {
-                NodeEnum::AlterObjectSchemaStmt(Box::new(n.clone()))
+            NodeRef::CreateExtensionStmt(_) => NodeEnum::CreateExtensionStmt(Default::default()),
+            NodeRef::AlterExtensionStmt(_) => NodeEnum::AlterExtensionStmt(Default::default()),
+            NodeRef::AlterExtensionContentsStmt(_) => {
+                NodeEnum::AlterExtensionContentsStmt(Default::default())
             }
-            NodeRef::AlterOwnerStmt(n) => NodeEnum::AlterOwnerStmt(Box::new(n.clone())),
-            NodeRef::AlterOperatorStmt(n) => NodeEnum::AlterOperatorStmt(n.clone()),
-            NodeRef::AlterTypeStmt(n) => NodeEnum::AlterTypeStmt(n.clone()),
-            NodeRef::RuleStmt(n) => NodeEnum::RuleStmt(Box::new(n.clone())),
-            NodeRef::NotifyStmt(n) => NodeEnum::NotifyStmt(n.clone()),
-            NodeRef::ListenStmt(n) => NodeEnum::ListenStmt(n.clone()),
-            NodeRef::UnlistenStmt(n) => NodeEnum::UnlistenStmt(n.clone()),
-            NodeRef::TransactionStmt(n) => NodeEnum::TransactionStmt(n.clone()),
-            NodeRef::CompositeTypeStmt(n) => NodeEnum::CompositeTypeStmt(n.clone()),
-            NodeRef::CreateEnumStmt(n) => NodeEnum::CreateEnumStmt(n.clone()),
-            NodeRef::CreateRangeStmt(n) => NodeEnum::CreateRangeStmt(n.clone()),
-            NodeRef::AlterEnumStmt(n) => NodeEnum::AlterEnumStmt(n.clone()),
-            NodeRef::ViewStmt(n) => NodeEnum::ViewStmt(Box::new(n.clone())),
-            NodeRef::LoadStmt(n) => NodeEnum::LoadStmt(n.clone()),
-            NodeRef::CreatedbStmt(n) => NodeEnum::CreatedbStmt(n.clone()),
-            NodeRef::AlterDatabaseStmt(n) => NodeEnum::AlterDatabaseStmt(n.clone()),
-            NodeRef::AlterDatabaseRefreshCollStmt(n) => {
-                NodeEnum::AlterDatabaseRefreshCollStmt(n.clone())
+            NodeRef::CreateFdwStmt(_) => NodeEnum::CreateFdwStmt(Default::default()),
+            NodeRef::AlterFdwStmt(_) => NodeEnum::AlterFdwStmt(Default::default()),
+            NodeRef::CreateForeignServerStmt(_) => {
+                NodeEnum::CreateForeignServerStmt(Default::default())
             }
-            NodeRef::AlterDatabaseSetStmt(n) => NodeEnum::AlterDatabaseSetStmt(n.clone()),
-            NodeRef::DropdbStmt(n) => NodeEnum::DropdbStmt(n.clone()),
-            NodeRef::AlterSystemStmt(n) => NodeEnum::AlterSystemStmt(n.clone()),
-            NodeRef::ClusterStmt(n) => NodeEnum::ClusterStmt(n.clone()),
-            NodeRef::VacuumStmt(n) => NodeEnum::VacuumStmt(n.clone()),
-            NodeRef::VacuumRelation(n) => NodeEnum::VacuumRelation(n.clone()),
-            NodeRef::ExplainStmt(n) => NodeEnum::ExplainStmt(Box::new(n.clone())),
-            NodeRef::CreateTableAsStmt(n) => NodeEnum::CreateTableAsStmt(Box::new(n.clone())),
-            NodeRef::RefreshMatViewStmt(n) => NodeEnum::RefreshMatViewStmt(n.clone()),
-            NodeRef::CheckPointStmt(n) => NodeEnum::CheckPointStmt(n.clone()),
-            NodeRef::DiscardStmt(n) => NodeEnum::DiscardStmt(n.clone()),
-            NodeRef::LockStmt(n) => NodeEnum::LockStmt(n.clone()),
-            NodeRef::ConstraintsSetStmt(n) => NodeEnum::ConstraintsSetStmt(n.clone()),
-            NodeRef::ReindexStmt(n) => NodeEnum::ReindexStmt(n.clone()),
-            NodeRef::CreateConversionStmt(n) => NodeEnum::CreateConversionStmt(n.clone()),
-            NodeRef::CreateCastStmt(n) => NodeEnum::CreateCastStmt(n.clone()),
-            NodeRef::CreateTransformStmt(n) => NodeEnum::CreateTransformStmt(n.clone()),
-            NodeRef::PrepareStmt(n) => NodeEnum::PrepareStmt(Box::new(n.clone())),
-            NodeRef::ExecuteStmt(n) => NodeEnum::ExecuteStmt(n.clone()),
-            NodeRef::DeallocateStmt(n) => NodeEnum::DeallocateStmt(n.clone()),
-            NodeRef::DropOwnedStmt(n) => NodeEnum::DropOwnedStmt(n.clone()),
-            NodeRef::ReassignOwnedStmt(n) => NodeEnum::ReassignOwnedStmt(n.clone()),
-            NodeRef::AlterTsdictionaryStmt(n) => NodeEnum::AlterTsdictionaryStmt(n.clone()),
-            NodeRef::AlterTsconfigurationStmt(n) => NodeEnum::AlterTsconfigurationStmt(n.clone()),
-            NodeRef::PublicationTable(n) => NodeEnum::PublicationTable(Box::new(n.clone())),
-            NodeRef::PublicationObjSpec(n) => NodeEnum::PublicationObjSpec(Box::new(n.clone())),
-            NodeRef::CreatePublicationStmt(n) => NodeEnum::CreatePublicationStmt(n.clone()),
-            NodeRef::AlterPublicationStmt(n) => NodeEnum::AlterPublicationStmt(n.clone()),
-            NodeRef::CreateSubscriptionStmt(n) => NodeEnum::CreateSubscriptionStmt(n.clone()),
-            NodeRef::AlterSubscriptionStmt(n) => NodeEnum::AlterSubscriptionStmt(n.clone()),
-            NodeRef::DropSubscriptionStmt(n) => NodeEnum::DropSubscriptionStmt(n.clone()),
-            NodeRef::Integer(n) => NodeEnum::Integer(n.clone()),
-            NodeRef::Float(n) => NodeEnum::Float(n.clone()),
-            NodeRef::Boolean(n) => NodeEnum::Boolean(n.clone()),
-            NodeRef::String(n) => NodeEnum::String(n.clone()),
-            NodeRef::BitString(n) => NodeEnum::BitString(n.clone()),
-            NodeRef::List(n) => NodeEnum::List(n.clone()),
-            NodeRef::IntList(n) => NodeEnum::IntList(n.clone()),
-            NodeRef::OidList(n) => NodeEnum::OidList(n.clone()),
-            NodeRef::AConst(n) => NodeEnum::AConst(n.clone()),
+            NodeRef::AlterForeignServerStmt(_) => {
+                NodeEnum::AlterForeignServerStmt(Default::default())
+            }
+            NodeRef::CreateForeignTableStmt(_) => {
+                NodeEnum::CreateForeignTableStmt(Default::default())
+            }
+            NodeRef::CreateUserMappingStmt(_) => {
+                NodeEnum::CreateUserMappingStmt(Default::default())
+            }
+            NodeRef::AlterUserMappingStmt(_) => NodeEnum::AlterUserMappingStmt(Default::default()),
+            NodeRef::DropUserMappingStmt(_) => NodeEnum::DropUserMappingStmt(Default::default()),
+            NodeRef::ImportForeignSchemaStmt(_) => {
+                NodeEnum::ImportForeignSchemaStmt(Default::default())
+            }
+            NodeRef::CreatePolicyStmt(_) => NodeEnum::CreatePolicyStmt(Default::default()),
+            NodeRef::AlterPolicyStmt(_) => NodeEnum::AlterPolicyStmt(Default::default()),
+            NodeRef::CreateAmStmt(_) => NodeEnum::CreateAmStmt(Default::default()),
+            NodeRef::CreateTrigStmt(_) => NodeEnum::CreateTrigStmt(Default::default()),
+            NodeRef::CreateEventTrigStmt(_) => NodeEnum::CreateEventTrigStmt(Default::default()),
+            NodeRef::AlterEventTrigStmt(_) => NodeEnum::AlterEventTrigStmt(Default::default()),
+            NodeRef::CreatePlangStmt(_) => NodeEnum::CreatePlangStmt(Default::default()),
+            NodeRef::CreateRoleStmt(_) => NodeEnum::CreateRoleStmt(Default::default()),
+            NodeRef::AlterRoleStmt(_) => NodeEnum::AlterRoleStmt(Default::default()),
+            NodeRef::AlterRoleSetStmt(_) => NodeEnum::AlterRoleSetStmt(Default::default()),
+            NodeRef::DropRoleStmt(_) => NodeEnum::DropRoleStmt(Default::default()),
+            NodeRef::CreateSeqStmt(_) => NodeEnum::CreateSeqStmt(Default::default()),
+            NodeRef::AlterSeqStmt(_) => NodeEnum::AlterSeqStmt(Default::default()),
+            NodeRef::DefineStmt(_) => NodeEnum::DefineStmt(Default::default()),
+            NodeRef::CreateDomainStmt(_) => NodeEnum::CreateDomainStmt(Default::default()),
+            NodeRef::CreateOpClassStmt(_) => NodeEnum::CreateOpClassStmt(Default::default()),
+            NodeRef::CreateOpClassItem(_) => NodeEnum::CreateOpClassItem(Default::default()),
+            NodeRef::CreateOpFamilyStmt(_) => NodeEnum::CreateOpFamilyStmt(Default::default()),
+            NodeRef::AlterOpFamilyStmt(_) => NodeEnum::AlterOpFamilyStmt(Default::default()),
+            NodeRef::DropStmt(_) => NodeEnum::DropStmt(Default::default()),
+            NodeRef::TruncateStmt(_) => NodeEnum::TruncateStmt(Default::default()),
+            NodeRef::CommentStmt(_) => NodeEnum::CommentStmt(Default::default()),
+            NodeRef::SecLabelStmt(_) => NodeEnum::SecLabelStmt(Default::default()),
+            NodeRef::DeclareCursorStmt(_) => NodeEnum::DeclareCursorStmt(Default::default()),
+            NodeRef::ClosePortalStmt(_) => NodeEnum::ClosePortalStmt(Default::default()),
+            NodeRef::FetchStmt(_) => NodeEnum::FetchStmt(Default::default()),
+            NodeRef::IndexStmt(_) => NodeEnum::IndexStmt(Default::default()),
+            NodeRef::CreateStatsStmt(_) => NodeEnum::CreateStatsStmt(Default::default()),
+            NodeRef::StatsElem(_) => NodeEnum::StatsElem(Default::default()),
+            NodeRef::AlterStatsStmt(_) => NodeEnum::AlterStatsStmt(Default::default()),
+            NodeRef::CreateFunctionStmt(_) => NodeEnum::CreateFunctionStmt(Default::default()),
+            NodeRef::FunctionParameter(_) => NodeEnum::FunctionParameter(Default::default()),
+            NodeRef::AlterFunctionStmt(_) => NodeEnum::AlterFunctionStmt(Default::default()),
+            NodeRef::DoStmt(_) => NodeEnum::DoStmt(Default::default()),
+            NodeRef::InlineCodeBlock(_) => NodeEnum::InlineCodeBlock(Default::default()),
+            NodeRef::CallStmt(_) => NodeEnum::CallStmt(Default::default()),
+            NodeRef::CallContext(_) => NodeEnum::CallContext(Default::default()),
+            NodeRef::RenameStmt(_) => NodeEnum::RenameStmt(Default::default()),
+            NodeRef::AlterObjectDependsStmt(_) => {
+                NodeEnum::AlterObjectDependsStmt(Default::default())
+            }
+            NodeRef::AlterObjectSchemaStmt(_) => {
+                NodeEnum::AlterObjectSchemaStmt(Default::default())
+            }
+            NodeRef::AlterOwnerStmt(_) => NodeEnum::AlterOwnerStmt(Default::default()),
+            NodeRef::AlterOperatorStmt(_) => NodeEnum::AlterOperatorStmt(Default::default()),
+            NodeRef::AlterTypeStmt(_) => NodeEnum::AlterTypeStmt(Default::default()),
+            NodeRef::RuleStmt(_) => NodeEnum::RuleStmt(Default::default()),
+            NodeRef::NotifyStmt(_) => NodeEnum::NotifyStmt(Default::default()),
+            NodeRef::ListenStmt(_) => NodeEnum::ListenStmt(Default::default()),
+            NodeRef::UnlistenStmt(_) => NodeEnum::UnlistenStmt(Default::default()),
+            NodeRef::TransactionStmt(_) => NodeEnum::TransactionStmt(Default::default()),
+            NodeRef::CompositeTypeStmt(_) => NodeEnum::CompositeTypeStmt(Default::default()),
+            NodeRef::CreateEnumStmt(_) => NodeEnum::CreateEnumStmt(Default::default()),
+            NodeRef::CreateRangeStmt(_) => NodeEnum::CreateRangeStmt(Default::default()),
+            NodeRef::AlterEnumStmt(_) => NodeEnum::AlterEnumStmt(Default::default()),
+            NodeRef::ViewStmt(_) => NodeEnum::ViewStmt(Default::default()),
+            NodeRef::LoadStmt(_) => NodeEnum::LoadStmt(Default::default()),
+            NodeRef::CreatedbStmt(_) => NodeEnum::CreatedbStmt(Default::default()),
+            NodeRef::AlterDatabaseStmt(_) => NodeEnum::AlterDatabaseStmt(Default::default()),
+            NodeRef::AlterDatabaseRefreshCollStmt(_) => {
+                NodeEnum::AlterDatabaseRefreshCollStmt(Default::default())
+            }
+            NodeRef::AlterDatabaseSetStmt(_) => NodeEnum::AlterDatabaseSetStmt(Default::default()),
+            NodeRef::DropdbStmt(_) => NodeEnum::DropdbStmt(Default::default()),
+            NodeRef::AlterSystemStmt(_) => NodeEnum::AlterSystemStmt(Default::default()),
+            NodeRef::ClusterStmt(_) => NodeEnum::ClusterStmt(Default::default()),
+            NodeRef::VacuumStmt(_) => NodeEnum::VacuumStmt(Default::default()),
+            NodeRef::VacuumRelation(_) => NodeEnum::VacuumRelation(Default::default()),
+            NodeRef::ExplainStmt(_) => NodeEnum::ExplainStmt(Default::default()),
+            NodeRef::CreateTableAsStmt(_) => NodeEnum::CreateTableAsStmt(Default::default()),
+            NodeRef::RefreshMatViewStmt(_) => NodeEnum::RefreshMatViewStmt(Default::default()),
+            NodeRef::CheckPointStmt(_) => NodeEnum::CheckPointStmt(Default::default()),
+            NodeRef::DiscardStmt(_) => NodeEnum::DiscardStmt(Default::default()),
+            NodeRef::LockStmt(_) => NodeEnum::LockStmt(Default::default()),
+            NodeRef::ConstraintsSetStmt(_) => NodeEnum::ConstraintsSetStmt(Default::default()),
+            NodeRef::ReindexStmt(_) => NodeEnum::ReindexStmt(Default::default()),
+            NodeRef::CreateConversionStmt(_) => NodeEnum::CreateConversionStmt(Default::default()),
+            NodeRef::CreateCastStmt(_) => NodeEnum::CreateCastStmt(Default::default()),
+            NodeRef::CreateTransformStmt(_) => NodeEnum::CreateTransformStmt(Default::default()),
+            NodeRef::PrepareStmt(_) => NodeEnum::PrepareStmt(Default::default()),
+            NodeRef::ExecuteStmt(_) => NodeEnum::ExecuteStmt(Default::default()),
+            NodeRef::DeallocateStmt(_) => NodeEnum::DeallocateStmt(Default::default()),
+            NodeRef::DropOwnedStmt(_) => NodeEnum::DropOwnedStmt(Default::default()),
+            NodeRef::ReassignOwnedStmt(_) => NodeEnum::ReassignOwnedStmt(Default::default()),
+            NodeRef::AlterTsdictionaryStmt(_) => {
+                NodeEnum::AlterTsdictionaryStmt(Default::default())
+            }
+            NodeRef::AlterTsconfigurationStmt(_) => {
+                NodeEnum::AlterTsconfigurationStmt(Default::default())
+            }
+            NodeRef::PublicationTable(_) => NodeEnum::PublicationTable(Default::default()),
+            NodeRef::PublicationObjSpec(_) => NodeEnum::PublicationObjSpec(Default::default()),
+            NodeRef::CreatePublicationStmt(_) => {
+                NodeEnum::CreatePublicationStmt(Default::default())
+            }
+            NodeRef::AlterPublicationStmt(_) => NodeEnum::AlterPublicationStmt(Default::default()),
+            NodeRef::CreateSubscriptionStmt(_) => {
+                NodeEnum::CreateSubscriptionStmt(Default::default())
+            }
+            NodeRef::AlterSubscriptionStmt(_) => {
+                NodeEnum::AlterSubscriptionStmt(Default::default())
+            }
+            NodeRef::DropSubscriptionStmt(_) => NodeEnum::DropSubscriptionStmt(Default::default()),
+            NodeRef::Integer(_) => NodeEnum::Integer(Default::default()),
+            NodeRef::Float(_) => NodeEnum::Float(Default::default()),
+            NodeRef::Boolean(_) => NodeEnum::Boolean(Default::default()),
+            NodeRef::String(_) => NodeEnum::String(Default::default()),
+            NodeRef::BitString(_) => NodeEnum::BitString(Default::default()),
+            NodeRef::List(_) => NodeEnum::List(Default::default()),
+            NodeRef::IntList(_) => NodeEnum::IntList(Default::default()),
+            NodeRef::OidList(_) => NodeEnum::OidList(Default::default()),
+            NodeRef::AConst(_) => NodeEnum::AConst(Default::default()),
         }
     }
 }
@@ -5678,6 +5717,4255 @@ impl<T: Leaf> Leaf for Vec<T> {}
 
 /// Skip a field; compiles only if it holds no message.
 fn leaf<T: Leaf>(_: &T) {}
+
+/// Pairs of a source message and its copy, an empty message of the same
+/// variant still to fill.
+type CopyWork<'a, 'b> = Vec<(NodeRef<'a>, NodeMut<'b>)>;
+
+/// Fill `to`, an empty message of `from`'s variant: copy each scalar, enum
+/// and list of them, give each child an empty slot of its own type, and
+/// push each child with its slot onto `work`. It never recurses.
+///
+/// Like `visit_children`, every message is destructured with all of its
+/// fields named and no `..`, so a new schema field fails to compile until
+/// it is copied; a scalar goes through `copied`, which compiles only for
+/// values that hold no message, so no derived `Clone` copies a subtree.
+#[deny(unused_variables)]
+fn copy_fields<'a, 'b>(from: NodeRef<'a>, to: NodeMut<'b>, work: &mut CopyWork<'a, 'b>) {
+    match (from, to) {
+        (NodeRef::Alias(from), NodeMut::Alias(to)) => {
+            let protobuf::Alias {
+                aliasname,
+                colnames,
+            } = from;
+            to.aliasname = copied(aliasname);
+            copy_nodes(colnames, &mut to.colnames, work);
+        }
+        (NodeRef::RangeVar(from), NodeMut::RangeVar(to)) => {
+            let protobuf::RangeVar {
+                catalogname,
+                schemaname,
+                relname,
+                inh,
+                relpersistence,
+                alias,
+                location,
+            } = from;
+            to.catalogname = copied(catalogname);
+            to.schemaname = copied(schemaname);
+            to.relname = copied(relname);
+            to.inh = copied(inh);
+            to.relpersistence = copied(relpersistence);
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::TableFunc(from), NodeMut::TableFunc(to)) => {
+            let protobuf::TableFunc {
+                functype,
+                ns_uris,
+                ns_names,
+                docexpr,
+                rowexpr,
+                colnames,
+                coltypes,
+                coltypmods,
+                colcollations,
+                colexprs,
+                coldefexprs,
+                colvalexprs,
+                passingvalexprs,
+                notnulls,
+                plan,
+                ordinalitycol,
+                location,
+            } = from;
+            to.functype = copied(functype);
+            copy_nodes(ns_uris, &mut to.ns_uris, work);
+            copy_nodes(ns_names, &mut to.ns_names, work);
+            copy_boxed_node(docexpr, &mut to.docexpr, work);
+            copy_boxed_node(rowexpr, &mut to.rowexpr, work);
+            copy_nodes(colnames, &mut to.colnames, work);
+            copy_nodes(coltypes, &mut to.coltypes, work);
+            copy_nodes(coltypmods, &mut to.coltypmods, work);
+            copy_nodes(colcollations, &mut to.colcollations, work);
+            copy_nodes(colexprs, &mut to.colexprs, work);
+            copy_nodes(coldefexprs, &mut to.coldefexprs, work);
+            copy_nodes(colvalexprs, &mut to.colvalexprs, work);
+            copy_nodes(passingvalexprs, &mut to.passingvalexprs, work);
+            to.notnulls = copied(notnulls);
+            copy_boxed_node(plan, &mut to.plan, work);
+            to.ordinalitycol = copied(ordinalitycol);
+            to.location = copied(location);
+        }
+        (NodeRef::IntoClause(from), NodeMut::IntoClause(to)) => {
+            let protobuf::IntoClause {
+                rel,
+                col_names,
+                access_method,
+                options,
+                on_commit,
+                table_space_name,
+                view_query,
+                skip_data,
+            } = from;
+            if let Some(n) = rel {
+                let t = to.rel.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(col_names, &mut to.col_names, work);
+            to.access_method = copied(access_method);
+            copy_nodes(options, &mut to.options, work);
+            to.on_commit = copied(on_commit);
+            to.table_space_name = copied(table_space_name);
+            copy_boxed_node(view_query, &mut to.view_query, work);
+            to.skip_data = copied(skip_data);
+        }
+        (NodeRef::Var(from), NodeMut::Var(to)) => {
+            let protobuf::Var {
+                xpr,
+                varno,
+                varattno,
+                vartype,
+                vartypmod,
+                varcollid,
+                varnullingrels,
+                varlevelsup,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.varno = copied(varno);
+            to.varattno = copied(varattno);
+            to.vartype = copied(vartype);
+            to.vartypmod = copied(vartypmod);
+            to.varcollid = copied(varcollid);
+            to.varnullingrels = copied(varnullingrels);
+            to.varlevelsup = copied(varlevelsup);
+            to.location = copied(location);
+        }
+        (NodeRef::Param(from), NodeMut::Param(to)) => {
+            let protobuf::Param {
+                xpr,
+                paramkind,
+                paramid,
+                paramtype,
+                paramtypmod,
+                paramcollid,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.paramkind = copied(paramkind);
+            to.paramid = copied(paramid);
+            to.paramtype = copied(paramtype);
+            to.paramtypmod = copied(paramtypmod);
+            to.paramcollid = copied(paramcollid);
+            to.location = copied(location);
+        }
+        (NodeRef::Aggref(from), NodeMut::Aggref(to)) => {
+            let protobuf::Aggref {
+                xpr,
+                aggfnoid,
+                aggtype,
+                aggcollid,
+                inputcollid,
+                aggargtypes,
+                aggdirectargs,
+                args,
+                aggorder,
+                aggdistinct,
+                aggfilter,
+                aggstar,
+                aggvariadic,
+                aggkind,
+                agglevelsup,
+                aggsplit,
+                aggno,
+                aggtransno,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.aggfnoid = copied(aggfnoid);
+            to.aggtype = copied(aggtype);
+            to.aggcollid = copied(aggcollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(aggargtypes, &mut to.aggargtypes, work);
+            copy_nodes(aggdirectargs, &mut to.aggdirectargs, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_nodes(aggorder, &mut to.aggorder, work);
+            copy_nodes(aggdistinct, &mut to.aggdistinct, work);
+            copy_boxed_node(aggfilter, &mut to.aggfilter, work);
+            to.aggstar = copied(aggstar);
+            to.aggvariadic = copied(aggvariadic);
+            to.aggkind = copied(aggkind);
+            to.agglevelsup = copied(agglevelsup);
+            to.aggsplit = copied(aggsplit);
+            to.aggno = copied(aggno);
+            to.aggtransno = copied(aggtransno);
+            to.location = copied(location);
+        }
+        (NodeRef::GroupingFunc(from), NodeMut::GroupingFunc(to)) => {
+            let protobuf::GroupingFunc {
+                xpr,
+                args,
+                refs,
+                agglevelsup,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_nodes(refs, &mut to.refs, work);
+            to.agglevelsup = copied(agglevelsup);
+            to.location = copied(location);
+        }
+        (NodeRef::WindowFunc(from), NodeMut::WindowFunc(to)) => {
+            let protobuf::WindowFunc {
+                xpr,
+                winfnoid,
+                wintype,
+                wincollid,
+                inputcollid,
+                args,
+                aggfilter,
+                run_condition,
+                winref,
+                winstar,
+                winagg,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.winfnoid = copied(winfnoid);
+            to.wintype = copied(wintype);
+            to.wincollid = copied(wincollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            copy_boxed_node(aggfilter, &mut to.aggfilter, work);
+            copy_nodes(run_condition, &mut to.run_condition, work);
+            to.winref = copied(winref);
+            to.winstar = copied(winstar);
+            to.winagg = copied(winagg);
+            to.location = copied(location);
+        }
+        (NodeRef::WindowFuncRunCondition(from), NodeMut::WindowFuncRunCondition(to)) => {
+            let protobuf::WindowFuncRunCondition {
+                xpr,
+                opno,
+                inputcollid,
+                wfunc_left,
+                arg,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.opno = copied(opno);
+            to.inputcollid = copied(inputcollid);
+            to.wfunc_left = copied(wfunc_left);
+            copy_boxed_node(arg, &mut to.arg, work);
+        }
+        (NodeRef::MergeSupportFunc(from), NodeMut::MergeSupportFunc(to)) => {
+            let protobuf::MergeSupportFunc {
+                xpr,
+                msftype,
+                msfcollid,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.msftype = copied(msftype);
+            to.msfcollid = copied(msfcollid);
+            to.location = copied(location);
+        }
+        (NodeRef::SubscriptingRef(from), NodeMut::SubscriptingRef(to)) => {
+            let protobuf::SubscriptingRef {
+                xpr,
+                refcontainertype,
+                refelemtype,
+                refrestype,
+                reftypmod,
+                refcollid,
+                refupperindexpr,
+                reflowerindexpr,
+                refexpr,
+                refassgnexpr,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.refcontainertype = copied(refcontainertype);
+            to.refelemtype = copied(refelemtype);
+            to.refrestype = copied(refrestype);
+            to.reftypmod = copied(reftypmod);
+            to.refcollid = copied(refcollid);
+            copy_nodes(refupperindexpr, &mut to.refupperindexpr, work);
+            copy_nodes(reflowerindexpr, &mut to.reflowerindexpr, work);
+            copy_boxed_node(refexpr, &mut to.refexpr, work);
+            copy_boxed_node(refassgnexpr, &mut to.refassgnexpr, work);
+        }
+        (NodeRef::FuncExpr(from), NodeMut::FuncExpr(to)) => {
+            let protobuf::FuncExpr {
+                xpr,
+                funcid,
+                funcresulttype,
+                funcretset,
+                funcvariadic,
+                funcformat,
+                funccollid,
+                inputcollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.funcid = copied(funcid);
+            to.funcresulttype = copied(funcresulttype);
+            to.funcretset = copied(funcretset);
+            to.funcvariadic = copied(funcvariadic);
+            to.funcformat = copied(funcformat);
+            to.funccollid = copied(funccollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::NamedArgExpr(from), NodeMut::NamedArgExpr(to)) => {
+            let protobuf::NamedArgExpr {
+                xpr,
+                arg,
+                name,
+                argnumber,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.name = copied(name);
+            to.argnumber = copied(argnumber);
+            to.location = copied(location);
+        }
+        (NodeRef::OpExpr(from), NodeMut::OpExpr(to)) => {
+            let protobuf::OpExpr {
+                xpr,
+                opno,
+                opresulttype,
+                opretset,
+                opcollid,
+                inputcollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.opno = copied(opno);
+            to.opresulttype = copied(opresulttype);
+            to.opretset = copied(opretset);
+            to.opcollid = copied(opcollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::DistinctExpr(from), NodeMut::DistinctExpr(to)) => {
+            let protobuf::DistinctExpr {
+                xpr,
+                opno,
+                opresulttype,
+                opretset,
+                opcollid,
+                inputcollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.opno = copied(opno);
+            to.opresulttype = copied(opresulttype);
+            to.opretset = copied(opretset);
+            to.opcollid = copied(opcollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::NullIfExpr(from), NodeMut::NullIfExpr(to)) => {
+            let protobuf::NullIfExpr {
+                xpr,
+                opno,
+                opresulttype,
+                opretset,
+                opcollid,
+                inputcollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.opno = copied(opno);
+            to.opresulttype = copied(opresulttype);
+            to.opretset = copied(opretset);
+            to.opcollid = copied(opcollid);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::ScalarArrayOpExpr(from), NodeMut::ScalarArrayOpExpr(to)) => {
+            let protobuf::ScalarArrayOpExpr {
+                xpr,
+                opno,
+                use_or,
+                inputcollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.opno = copied(opno);
+            to.use_or = copied(use_or);
+            to.inputcollid = copied(inputcollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::BoolExpr(from), NodeMut::BoolExpr(to)) => {
+            let protobuf::BoolExpr {
+                xpr,
+                boolop,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.boolop = copied(boolop);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::SubLink(from), NodeMut::SubLink(to)) => {
+            let protobuf::SubLink {
+                xpr,
+                sub_link_type,
+                sub_link_id,
+                testexpr,
+                oper_name,
+                subselect,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.sub_link_type = copied(sub_link_type);
+            to.sub_link_id = copied(sub_link_id);
+            copy_boxed_node(testexpr, &mut to.testexpr, work);
+            copy_nodes(oper_name, &mut to.oper_name, work);
+            copy_boxed_node(subselect, &mut to.subselect, work);
+            to.location = copied(location);
+        }
+        (NodeRef::SubPlan(from), NodeMut::SubPlan(to)) => {
+            let protobuf::SubPlan {
+                xpr,
+                sub_link_type,
+                testexpr,
+                param_ids,
+                plan_id,
+                plan_name,
+                first_col_type,
+                first_col_typmod,
+                first_col_collation,
+                use_hash_table,
+                unknown_eq_false,
+                parallel_safe,
+                set_param,
+                par_param,
+                args,
+                startup_cost,
+                per_call_cost,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.sub_link_type = copied(sub_link_type);
+            copy_boxed_node(testexpr, &mut to.testexpr, work);
+            copy_nodes(param_ids, &mut to.param_ids, work);
+            to.plan_id = copied(plan_id);
+            to.plan_name = copied(plan_name);
+            to.first_col_type = copied(first_col_type);
+            to.first_col_typmod = copied(first_col_typmod);
+            to.first_col_collation = copied(first_col_collation);
+            to.use_hash_table = copied(use_hash_table);
+            to.unknown_eq_false = copied(unknown_eq_false);
+            to.parallel_safe = copied(parallel_safe);
+            copy_nodes(set_param, &mut to.set_param, work);
+            copy_nodes(par_param, &mut to.par_param, work);
+            copy_nodes(args, &mut to.args, work);
+            to.startup_cost = copied(startup_cost);
+            to.per_call_cost = copied(per_call_cost);
+        }
+        (NodeRef::AlternativeSubPlan(from), NodeMut::AlternativeSubPlan(to)) => {
+            let protobuf::AlternativeSubPlan { xpr, subplans } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_nodes(subplans, &mut to.subplans, work);
+        }
+        (NodeRef::FieldSelect(from), NodeMut::FieldSelect(to)) => {
+            let protobuf::FieldSelect {
+                xpr,
+                arg,
+                fieldnum,
+                resulttype,
+                resulttypmod,
+                resultcollid,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.fieldnum = copied(fieldnum);
+            to.resulttype = copied(resulttype);
+            to.resulttypmod = copied(resulttypmod);
+            to.resultcollid = copied(resultcollid);
+        }
+        (NodeRef::FieldStore(from), NodeMut::FieldStore(to)) => {
+            let protobuf::FieldStore {
+                xpr,
+                arg,
+                newvals,
+                fieldnums,
+                resulttype,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            copy_nodes(newvals, &mut to.newvals, work);
+            copy_nodes(fieldnums, &mut to.fieldnums, work);
+            to.resulttype = copied(resulttype);
+        }
+        (NodeRef::RelabelType(from), NodeMut::RelabelType(to)) => {
+            let protobuf::RelabelType {
+                xpr,
+                arg,
+                resulttype,
+                resulttypmod,
+                resultcollid,
+                relabelformat,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.resulttype = copied(resulttype);
+            to.resulttypmod = copied(resulttypmod);
+            to.resultcollid = copied(resultcollid);
+            to.relabelformat = copied(relabelformat);
+            to.location = copied(location);
+        }
+        (NodeRef::CoerceViaIo(from), NodeMut::CoerceViaIo(to)) => {
+            let protobuf::CoerceViaIo {
+                xpr,
+                arg,
+                resulttype,
+                resultcollid,
+                coerceformat,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.resulttype = copied(resulttype);
+            to.resultcollid = copied(resultcollid);
+            to.coerceformat = copied(coerceformat);
+            to.location = copied(location);
+        }
+        (NodeRef::ArrayCoerceExpr(from), NodeMut::ArrayCoerceExpr(to)) => {
+            let protobuf::ArrayCoerceExpr {
+                xpr,
+                arg,
+                elemexpr,
+                resulttype,
+                resulttypmod,
+                resultcollid,
+                coerceformat,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            copy_boxed_node(elemexpr, &mut to.elemexpr, work);
+            to.resulttype = copied(resulttype);
+            to.resulttypmod = copied(resulttypmod);
+            to.resultcollid = copied(resultcollid);
+            to.coerceformat = copied(coerceformat);
+            to.location = copied(location);
+        }
+        (NodeRef::ConvertRowtypeExpr(from), NodeMut::ConvertRowtypeExpr(to)) => {
+            let protobuf::ConvertRowtypeExpr {
+                xpr,
+                arg,
+                resulttype,
+                convertformat,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.resulttype = copied(resulttype);
+            to.convertformat = copied(convertformat);
+            to.location = copied(location);
+        }
+        (NodeRef::CollateExpr(from), NodeMut::CollateExpr(to)) => {
+            let protobuf::CollateExpr {
+                xpr,
+                arg,
+                coll_oid,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.coll_oid = copied(coll_oid);
+            to.location = copied(location);
+        }
+        (NodeRef::CaseExpr(from), NodeMut::CaseExpr(to)) => {
+            let protobuf::CaseExpr {
+                xpr,
+                casetype,
+                casecollid,
+                arg,
+                args,
+                defresult,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.casetype = copied(casetype);
+            to.casecollid = copied(casecollid);
+            copy_boxed_node(arg, &mut to.arg, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_boxed_node(defresult, &mut to.defresult, work);
+            to.location = copied(location);
+        }
+        (NodeRef::CaseWhen(from), NodeMut::CaseWhen(to)) => {
+            let protobuf::CaseWhen {
+                xpr,
+                expr,
+                result,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(expr, &mut to.expr, work);
+            copy_boxed_node(result, &mut to.result, work);
+            to.location = copied(location);
+        }
+        (NodeRef::CaseTestExpr(from), NodeMut::CaseTestExpr(to)) => {
+            let protobuf::CaseTestExpr {
+                xpr,
+                type_id,
+                type_mod,
+                collation,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.type_id = copied(type_id);
+            to.type_mod = copied(type_mod);
+            to.collation = copied(collation);
+        }
+        (NodeRef::ArrayExpr(from), NodeMut::ArrayExpr(to)) => {
+            let protobuf::ArrayExpr {
+                xpr,
+                array_typeid,
+                array_collid,
+                element_typeid,
+                elements,
+                multidims,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.array_typeid = copied(array_typeid);
+            to.array_collid = copied(array_collid);
+            to.element_typeid = copied(element_typeid);
+            copy_nodes(elements, &mut to.elements, work);
+            to.multidims = copied(multidims);
+            to.location = copied(location);
+        }
+        (NodeRef::RowExpr(from), NodeMut::RowExpr(to)) => {
+            let protobuf::RowExpr {
+                xpr,
+                args,
+                row_typeid,
+                row_format,
+                colnames,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_nodes(args, &mut to.args, work);
+            to.row_typeid = copied(row_typeid);
+            to.row_format = copied(row_format);
+            copy_nodes(colnames, &mut to.colnames, work);
+            to.location = copied(location);
+        }
+        (NodeRef::RowCompareExpr(from), NodeMut::RowCompareExpr(to)) => {
+            let protobuf::RowCompareExpr {
+                xpr,
+                rctype,
+                opnos,
+                opfamilies,
+                inputcollids,
+                largs,
+                rargs,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.rctype = copied(rctype);
+            copy_nodes(opnos, &mut to.opnos, work);
+            copy_nodes(opfamilies, &mut to.opfamilies, work);
+            copy_nodes(inputcollids, &mut to.inputcollids, work);
+            copy_nodes(largs, &mut to.largs, work);
+            copy_nodes(rargs, &mut to.rargs, work);
+        }
+        (NodeRef::CoalesceExpr(from), NodeMut::CoalesceExpr(to)) => {
+            let protobuf::CoalesceExpr {
+                xpr,
+                coalescetype,
+                coalescecollid,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.coalescetype = copied(coalescetype);
+            to.coalescecollid = copied(coalescecollid);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::MinMaxExpr(from), NodeMut::MinMaxExpr(to)) => {
+            let protobuf::MinMaxExpr {
+                xpr,
+                minmaxtype,
+                minmaxcollid,
+                inputcollid,
+                op,
+                args,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.minmaxtype = copied(minmaxtype);
+            to.minmaxcollid = copied(minmaxcollid);
+            to.inputcollid = copied(inputcollid);
+            to.op = copied(op);
+            copy_nodes(args, &mut to.args, work);
+            to.location = copied(location);
+        }
+        (NodeRef::SqlvalueFunction(from), NodeMut::SqlvalueFunction(to)) => {
+            let protobuf::SqlValueFunction {
+                xpr,
+                op,
+                r#type,
+                typmod,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.op = copied(op);
+            to.r#type = copied(r#type);
+            to.typmod = copied(typmod);
+            to.location = copied(location);
+        }
+        (NodeRef::XmlExpr(from), NodeMut::XmlExpr(to)) => {
+            let protobuf::XmlExpr {
+                xpr,
+                op,
+                name,
+                named_args,
+                arg_names,
+                args,
+                xmloption,
+                indent,
+                r#type,
+                typmod,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.op = copied(op);
+            to.name = copied(name);
+            copy_nodes(named_args, &mut to.named_args, work);
+            copy_nodes(arg_names, &mut to.arg_names, work);
+            copy_nodes(args, &mut to.args, work);
+            to.xmloption = copied(xmloption);
+            to.indent = copied(indent);
+            to.r#type = copied(r#type);
+            to.typmod = copied(typmod);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonFormat(from), NodeMut::JsonFormat(to)) => {
+            let protobuf::JsonFormat {
+                format_type,
+                encoding,
+                location,
+            } = from;
+            to.format_type = copied(format_type);
+            to.encoding = copied(encoding);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonReturning(from), NodeMut::JsonReturning(to)) => {
+            let protobuf::JsonReturning {
+                format,
+                typid,
+                typmod,
+            } = from;
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.typid = copied(typid);
+            to.typmod = copied(typmod);
+        }
+        (NodeRef::JsonValueExpr(from), NodeMut::JsonValueExpr(to)) => {
+            let protobuf::JsonValueExpr {
+                raw_expr,
+                formatted_expr,
+                format,
+            } = from;
+            copy_boxed_node(raw_expr, &mut to.raw_expr, work);
+            copy_boxed_node(formatted_expr, &mut to.formatted_expr, work);
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::JsonConstructorExpr(from), NodeMut::JsonConstructorExpr(to)) => {
+            let protobuf::JsonConstructorExpr {
+                xpr,
+                r#type,
+                args,
+                func,
+                coercion,
+                returning,
+                absent_on_null,
+                unique,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.r#type = copied(r#type);
+            copy_nodes(args, &mut to.args, work);
+            copy_boxed_node(func, &mut to.func, work);
+            copy_boxed_node(coercion, &mut to.coercion, work);
+            if let Some(n) = returning {
+                let t = to.returning.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+            to.unique = copied(unique);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonIsPredicate(from), NodeMut::JsonIsPredicate(to)) => {
+            let protobuf::JsonIsPredicate {
+                expr,
+                format,
+                item_type,
+                unique_keys,
+                location,
+            } = from;
+            copy_boxed_node(expr, &mut to.expr, work);
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.item_type = copied(item_type);
+            to.unique_keys = copied(unique_keys);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonBehavior(from), NodeMut::JsonBehavior(to)) => {
+            let protobuf::JsonBehavior {
+                btype,
+                expr,
+                coerce,
+                location,
+            } = from;
+            to.btype = copied(btype);
+            copy_boxed_node(expr, &mut to.expr, work);
+            to.coerce = copied(coerce);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonExpr(from), NodeMut::JsonExpr(to)) => {
+            let protobuf::JsonExpr {
+                xpr,
+                op,
+                column_name,
+                formatted_expr,
+                format,
+                path_spec,
+                returning,
+                passing_names,
+                passing_values,
+                on_empty,
+                on_error,
+                use_io_coercion,
+                use_json_coercion,
+                wrapper,
+                omit_quotes,
+                collation,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.op = copied(op);
+            to.column_name = copied(column_name);
+            copy_boxed_node(formatted_expr, &mut to.formatted_expr, work);
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(path_spec, &mut to.path_spec, work);
+            if let Some(n) = returning {
+                let t = to.returning.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(passing_names, &mut to.passing_names, work);
+            copy_nodes(passing_values, &mut to.passing_values, work);
+            if let Some(n) = on_empty {
+                let t = to.on_empty.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = on_error {
+                let t = to.on_error.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.use_io_coercion = copied(use_io_coercion);
+            to.use_json_coercion = copied(use_json_coercion);
+            to.wrapper = copied(wrapper);
+            to.omit_quotes = copied(omit_quotes);
+            to.collation = copied(collation);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonTablePath(from), NodeMut::JsonTablePath(to)) => {
+            let protobuf::JsonTablePath { name } = from;
+            to.name = copied(name);
+        }
+        (NodeRef::JsonTablePathScan(from), NodeMut::JsonTablePathScan(to)) => {
+            let protobuf::JsonTablePathScan {
+                plan,
+                path,
+                error_on_error,
+                child,
+                col_min,
+                col_max,
+            } = from;
+            copy_boxed_node(plan, &mut to.plan, work);
+            if let Some(n) = path {
+                let t = to.path.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.error_on_error = copied(error_on_error);
+            copy_boxed_node(child, &mut to.child, work);
+            to.col_min = copied(col_min);
+            to.col_max = copied(col_max);
+        }
+        (NodeRef::JsonTableSiblingJoin(from), NodeMut::JsonTableSiblingJoin(to)) => {
+            let protobuf::JsonTableSiblingJoin { plan, lplan, rplan } = from;
+            copy_boxed_node(plan, &mut to.plan, work);
+            copy_boxed_node(lplan, &mut to.lplan, work);
+            copy_boxed_node(rplan, &mut to.rplan, work);
+        }
+        (NodeRef::NullTest(from), NodeMut::NullTest(to)) => {
+            let protobuf::NullTest {
+                xpr,
+                arg,
+                nulltesttype,
+                argisrow,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.nulltesttype = copied(nulltesttype);
+            to.argisrow = copied(argisrow);
+            to.location = copied(location);
+        }
+        (NodeRef::BooleanTest(from), NodeMut::BooleanTest(to)) => {
+            let protobuf::BooleanTest {
+                xpr,
+                arg,
+                booltesttype,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.booltesttype = copied(booltesttype);
+            to.location = copied(location);
+        }
+        (NodeRef::MergeAction(from), NodeMut::MergeAction(to)) => {
+            let protobuf::MergeAction {
+                match_kind,
+                command_type,
+                r#override,
+                qual,
+                target_list,
+                update_colnos,
+            } = from;
+            to.match_kind = copied(match_kind);
+            to.command_type = copied(command_type);
+            to.r#override = copied(r#override);
+            copy_boxed_node(qual, &mut to.qual, work);
+            copy_nodes(target_list, &mut to.target_list, work);
+            copy_nodes(update_colnos, &mut to.update_colnos, work);
+        }
+        (NodeRef::CoerceToDomain(from), NodeMut::CoerceToDomain(to)) => {
+            let protobuf::CoerceToDomain {
+                xpr,
+                arg,
+                resulttype,
+                resulttypmod,
+                resultcollid,
+                coercionformat,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.resulttype = copied(resulttype);
+            to.resulttypmod = copied(resulttypmod);
+            to.resultcollid = copied(resultcollid);
+            to.coercionformat = copied(coercionformat);
+            to.location = copied(location);
+        }
+        (NodeRef::CoerceToDomainValue(from), NodeMut::CoerceToDomainValue(to)) => {
+            let protobuf::CoerceToDomainValue {
+                xpr,
+                type_id,
+                type_mod,
+                collation,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.type_id = copied(type_id);
+            to.type_mod = copied(type_mod);
+            to.collation = copied(collation);
+            to.location = copied(location);
+        }
+        (NodeRef::SetToDefault(from), NodeMut::SetToDefault(to)) => {
+            let protobuf::SetToDefault {
+                xpr,
+                type_id,
+                type_mod,
+                collation,
+                location,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.type_id = copied(type_id);
+            to.type_mod = copied(type_mod);
+            to.collation = copied(collation);
+            to.location = copied(location);
+        }
+        (NodeRef::CurrentOfExpr(from), NodeMut::CurrentOfExpr(to)) => {
+            let protobuf::CurrentOfExpr {
+                xpr,
+                cvarno,
+                cursor_name,
+                cursor_param,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.cvarno = copied(cvarno);
+            to.cursor_name = copied(cursor_name);
+            to.cursor_param = copied(cursor_param);
+        }
+        (NodeRef::NextValueExpr(from), NodeMut::NextValueExpr(to)) => {
+            let protobuf::NextValueExpr {
+                xpr,
+                seqid,
+                type_id,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            to.seqid = copied(seqid);
+            to.type_id = copied(type_id);
+        }
+        (NodeRef::InferenceElem(from), NodeMut::InferenceElem(to)) => {
+            let protobuf::InferenceElem {
+                xpr,
+                expr,
+                infercollid,
+                inferopclass,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(expr, &mut to.expr, work);
+            to.infercollid = copied(infercollid);
+            to.inferopclass = copied(inferopclass);
+        }
+        (NodeRef::TargetEntry(from), NodeMut::TargetEntry(to)) => {
+            let protobuf::TargetEntry {
+                xpr,
+                expr,
+                resno,
+                resname,
+                ressortgroupref,
+                resorigtbl,
+                resorigcol,
+                resjunk,
+            } = from;
+            copy_boxed_node(xpr, &mut to.xpr, work);
+            copy_boxed_node(expr, &mut to.expr, work);
+            to.resno = copied(resno);
+            to.resname = copied(resname);
+            to.ressortgroupref = copied(ressortgroupref);
+            to.resorigtbl = copied(resorigtbl);
+            to.resorigcol = copied(resorigcol);
+            to.resjunk = copied(resjunk);
+        }
+        (NodeRef::RangeTblRef(from), NodeMut::RangeTblRef(to)) => {
+            let protobuf::RangeTblRef { rtindex } = from;
+            to.rtindex = copied(rtindex);
+        }
+        (NodeRef::JoinExpr(from), NodeMut::JoinExpr(to)) => {
+            let protobuf::JoinExpr {
+                jointype,
+                is_natural,
+                larg,
+                rarg,
+                using_clause,
+                join_using_alias,
+                quals,
+                alias,
+                rtindex,
+            } = from;
+            to.jointype = copied(jointype);
+            to.is_natural = copied(is_natural);
+            copy_boxed_node(larg, &mut to.larg, work);
+            copy_boxed_node(rarg, &mut to.rarg, work);
+            copy_nodes(using_clause, &mut to.using_clause, work);
+            if let Some(n) = join_using_alias {
+                let t = to.join_using_alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(quals, &mut to.quals, work);
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.rtindex = copied(rtindex);
+        }
+        (NodeRef::FromExpr(from), NodeMut::FromExpr(to)) => {
+            let protobuf::FromExpr { fromlist, quals } = from;
+            copy_nodes(fromlist, &mut to.fromlist, work);
+            copy_boxed_node(quals, &mut to.quals, work);
+        }
+        (NodeRef::OnConflictExpr(from), NodeMut::OnConflictExpr(to)) => {
+            let protobuf::OnConflictExpr {
+                action,
+                arbiter_elems,
+                arbiter_where,
+                constraint,
+                on_conflict_set,
+                on_conflict_where,
+                excl_rel_index,
+                excl_rel_tlist,
+            } = from;
+            to.action = copied(action);
+            copy_nodes(arbiter_elems, &mut to.arbiter_elems, work);
+            copy_boxed_node(arbiter_where, &mut to.arbiter_where, work);
+            to.constraint = copied(constraint);
+            copy_nodes(on_conflict_set, &mut to.on_conflict_set, work);
+            copy_boxed_node(on_conflict_where, &mut to.on_conflict_where, work);
+            to.excl_rel_index = copied(excl_rel_index);
+            copy_nodes(excl_rel_tlist, &mut to.excl_rel_tlist, work);
+        }
+        (NodeRef::Query(from), NodeMut::Query(to)) => {
+            let protobuf::Query {
+                command_type,
+                query_source,
+                can_set_tag,
+                utility_stmt,
+                result_relation,
+                has_aggs,
+                has_window_funcs,
+                has_target_srfs,
+                has_sub_links,
+                has_distinct_on,
+                has_recursive,
+                has_modifying_cte,
+                has_for_update,
+                has_row_security,
+                is_return,
+                cte_list,
+                rtable,
+                rteperminfos,
+                jointree,
+                merge_action_list,
+                merge_target_relation,
+                merge_join_condition,
+                target_list,
+                r#override,
+                on_conflict,
+                returning_list,
+                group_clause,
+                group_distinct,
+                grouping_sets,
+                having_qual,
+                window_clause,
+                distinct_clause,
+                sort_clause,
+                limit_offset,
+                limit_count,
+                limit_option,
+                row_marks,
+                set_operations,
+                constraint_deps,
+                with_check_options,
+                stmt_location,
+                stmt_len,
+            } = from;
+            to.command_type = copied(command_type);
+            to.query_source = copied(query_source);
+            to.can_set_tag = copied(can_set_tag);
+            copy_boxed_node(utility_stmt, &mut to.utility_stmt, work);
+            to.result_relation = copied(result_relation);
+            to.has_aggs = copied(has_aggs);
+            to.has_window_funcs = copied(has_window_funcs);
+            to.has_target_srfs = copied(has_target_srfs);
+            to.has_sub_links = copied(has_sub_links);
+            to.has_distinct_on = copied(has_distinct_on);
+            to.has_recursive = copied(has_recursive);
+            to.has_modifying_cte = copied(has_modifying_cte);
+            to.has_for_update = copied(has_for_update);
+            to.has_row_security = copied(has_row_security);
+            to.is_return = copied(is_return);
+            copy_nodes(cte_list, &mut to.cte_list, work);
+            copy_nodes(rtable, &mut to.rtable, work);
+            copy_nodes(rteperminfos, &mut to.rteperminfos, work);
+            if let Some(n) = jointree {
+                let t = to.jointree.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(merge_action_list, &mut to.merge_action_list, work);
+            to.merge_target_relation = copied(merge_target_relation);
+            copy_boxed_node(merge_join_condition, &mut to.merge_join_condition, work);
+            copy_nodes(target_list, &mut to.target_list, work);
+            to.r#override = copied(r#override);
+            if let Some(n) = on_conflict {
+                let t = to.on_conflict.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(returning_list, &mut to.returning_list, work);
+            copy_nodes(group_clause, &mut to.group_clause, work);
+            to.group_distinct = copied(group_distinct);
+            copy_nodes(grouping_sets, &mut to.grouping_sets, work);
+            copy_boxed_node(having_qual, &mut to.having_qual, work);
+            copy_nodes(window_clause, &mut to.window_clause, work);
+            copy_nodes(distinct_clause, &mut to.distinct_clause, work);
+            copy_nodes(sort_clause, &mut to.sort_clause, work);
+            copy_boxed_node(limit_offset, &mut to.limit_offset, work);
+            copy_boxed_node(limit_count, &mut to.limit_count, work);
+            to.limit_option = copied(limit_option);
+            copy_nodes(row_marks, &mut to.row_marks, work);
+            copy_boxed_node(set_operations, &mut to.set_operations, work);
+            copy_nodes(constraint_deps, &mut to.constraint_deps, work);
+            copy_nodes(with_check_options, &mut to.with_check_options, work);
+            to.stmt_location = copied(stmt_location);
+            to.stmt_len = copied(stmt_len);
+        }
+        (NodeRef::TypeName(from), NodeMut::TypeName(to)) => {
+            let protobuf::TypeName {
+                names,
+                type_oid,
+                setof,
+                pct_type,
+                typmods,
+                typemod,
+                array_bounds,
+                location,
+            } = from;
+            copy_nodes(names, &mut to.names, work);
+            to.type_oid = copied(type_oid);
+            to.setof = copied(setof);
+            to.pct_type = copied(pct_type);
+            copy_nodes(typmods, &mut to.typmods, work);
+            to.typemod = copied(typemod);
+            copy_nodes(array_bounds, &mut to.array_bounds, work);
+            to.location = copied(location);
+        }
+        (NodeRef::ColumnRef(from), NodeMut::ColumnRef(to)) => {
+            let protobuf::ColumnRef { fields, location } = from;
+            copy_nodes(fields, &mut to.fields, work);
+            to.location = copied(location);
+        }
+        (NodeRef::ParamRef(from), NodeMut::ParamRef(to)) => {
+            let protobuf::ParamRef { number, location } = from;
+            to.number = copied(number);
+            to.location = copied(location);
+        }
+        (NodeRef::AExpr(from), NodeMut::AExpr(to)) => {
+            let protobuf::AExpr {
+                kind,
+                name,
+                lexpr,
+                rexpr,
+                location,
+            } = from;
+            to.kind = copied(kind);
+            copy_nodes(name, &mut to.name, work);
+            copy_boxed_node(lexpr, &mut to.lexpr, work);
+            copy_boxed_node(rexpr, &mut to.rexpr, work);
+            to.location = copied(location);
+        }
+        (NodeRef::TypeCast(from), NodeMut::TypeCast(to)) => {
+            let protobuf::TypeCast {
+                arg,
+                type_name,
+                location,
+            } = from;
+            copy_boxed_node(arg, &mut to.arg, work);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::CollateClause(from), NodeMut::CollateClause(to)) => {
+            let protobuf::CollateClause {
+                arg,
+                collname,
+                location,
+            } = from;
+            copy_boxed_node(arg, &mut to.arg, work);
+            copy_nodes(collname, &mut to.collname, work);
+            to.location = copied(location);
+        }
+        (NodeRef::RoleSpec(from), NodeMut::RoleSpec(to)) => {
+            let protobuf::RoleSpec {
+                roletype,
+                rolename,
+                location,
+            } = from;
+            to.roletype = copied(roletype);
+            to.rolename = copied(rolename);
+            to.location = copied(location);
+        }
+        (NodeRef::FuncCall(from), NodeMut::FuncCall(to)) => {
+            let protobuf::FuncCall {
+                funcname,
+                args,
+                agg_order,
+                agg_filter,
+                over,
+                agg_within_group,
+                agg_star,
+                agg_distinct,
+                func_variadic,
+                funcformat,
+                location,
+            } = from;
+            copy_nodes(funcname, &mut to.funcname, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_nodes(agg_order, &mut to.agg_order, work);
+            copy_boxed_node(agg_filter, &mut to.agg_filter, work);
+            if let Some(n) = over {
+                let t = to.over.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.agg_within_group = copied(agg_within_group);
+            to.agg_star = copied(agg_star);
+            to.agg_distinct = copied(agg_distinct);
+            to.func_variadic = copied(func_variadic);
+            to.funcformat = copied(funcformat);
+            to.location = copied(location);
+        }
+        (NodeRef::AStar(_), NodeMut::AStar(_)) => {}
+        (NodeRef::AIndices(from), NodeMut::AIndices(to)) => {
+            let protobuf::AIndices {
+                is_slice,
+                lidx,
+                uidx,
+            } = from;
+            to.is_slice = copied(is_slice);
+            copy_boxed_node(lidx, &mut to.lidx, work);
+            copy_boxed_node(uidx, &mut to.uidx, work);
+        }
+        (NodeRef::AIndirection(from), NodeMut::AIndirection(to)) => {
+            let protobuf::AIndirection { arg, indirection } = from;
+            copy_boxed_node(arg, &mut to.arg, work);
+            copy_nodes(indirection, &mut to.indirection, work);
+        }
+        (NodeRef::AArrayExpr(from), NodeMut::AArrayExpr(to)) => {
+            let protobuf::AArrayExpr { elements, location } = from;
+            copy_nodes(elements, &mut to.elements, work);
+            to.location = copied(location);
+        }
+        (NodeRef::ResTarget(from), NodeMut::ResTarget(to)) => {
+            let protobuf::ResTarget {
+                name,
+                indirection,
+                val,
+                location,
+            } = from;
+            to.name = copied(name);
+            copy_nodes(indirection, &mut to.indirection, work);
+            copy_boxed_node(val, &mut to.val, work);
+            to.location = copied(location);
+        }
+        (NodeRef::MultiAssignRef(from), NodeMut::MultiAssignRef(to)) => {
+            let protobuf::MultiAssignRef {
+                source,
+                colno,
+                ncolumns,
+            } = from;
+            copy_boxed_node(source, &mut to.source, work);
+            to.colno = copied(colno);
+            to.ncolumns = copied(ncolumns);
+        }
+        (NodeRef::SortBy(from), NodeMut::SortBy(to)) => {
+            let protobuf::SortBy {
+                node,
+                sortby_dir,
+                sortby_nulls,
+                use_op,
+                location,
+            } = from;
+            copy_boxed_node(node, &mut to.node, work);
+            to.sortby_dir = copied(sortby_dir);
+            to.sortby_nulls = copied(sortby_nulls);
+            copy_nodes(use_op, &mut to.use_op, work);
+            to.location = copied(location);
+        }
+        (NodeRef::WindowDef(from), NodeMut::WindowDef(to)) => {
+            let protobuf::WindowDef {
+                name,
+                refname,
+                partition_clause,
+                order_clause,
+                frame_options,
+                start_offset,
+                end_offset,
+                location,
+            } = from;
+            to.name = copied(name);
+            to.refname = copied(refname);
+            copy_nodes(partition_clause, &mut to.partition_clause, work);
+            copy_nodes(order_clause, &mut to.order_clause, work);
+            to.frame_options = copied(frame_options);
+            copy_boxed_node(start_offset, &mut to.start_offset, work);
+            copy_boxed_node(end_offset, &mut to.end_offset, work);
+            to.location = copied(location);
+        }
+        (NodeRef::RangeSubselect(from), NodeMut::RangeSubselect(to)) => {
+            let protobuf::RangeSubselect {
+                lateral,
+                subquery,
+                alias,
+            } = from;
+            to.lateral = copied(lateral);
+            copy_boxed_node(subquery, &mut to.subquery, work);
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::RangeFunction(from), NodeMut::RangeFunction(to)) => {
+            let protobuf::RangeFunction {
+                lateral,
+                ordinality,
+                is_rowsfrom,
+                functions,
+                alias,
+                coldeflist,
+            } = from;
+            to.lateral = copied(lateral);
+            to.ordinality = copied(ordinality);
+            to.is_rowsfrom = copied(is_rowsfrom);
+            copy_nodes(functions, &mut to.functions, work);
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(coldeflist, &mut to.coldeflist, work);
+        }
+        (NodeRef::RangeTableFunc(from), NodeMut::RangeTableFunc(to)) => {
+            let protobuf::RangeTableFunc {
+                lateral,
+                docexpr,
+                rowexpr,
+                namespaces,
+                columns,
+                alias,
+                location,
+            } = from;
+            to.lateral = copied(lateral);
+            copy_boxed_node(docexpr, &mut to.docexpr, work);
+            copy_boxed_node(rowexpr, &mut to.rowexpr, work);
+            copy_nodes(namespaces, &mut to.namespaces, work);
+            copy_nodes(columns, &mut to.columns, work);
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::RangeTableFuncCol(from), NodeMut::RangeTableFuncCol(to)) => {
+            let protobuf::RangeTableFuncCol {
+                colname,
+                type_name,
+                for_ordinality,
+                is_not_null,
+                colexpr,
+                coldefexpr,
+                location,
+            } = from;
+            to.colname = copied(colname);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.for_ordinality = copied(for_ordinality);
+            to.is_not_null = copied(is_not_null);
+            copy_boxed_node(colexpr, &mut to.colexpr, work);
+            copy_boxed_node(coldefexpr, &mut to.coldefexpr, work);
+            to.location = copied(location);
+        }
+        (NodeRef::RangeTableSample(from), NodeMut::RangeTableSample(to)) => {
+            let protobuf::RangeTableSample {
+                relation,
+                method,
+                args,
+                repeatable,
+                location,
+            } = from;
+            copy_boxed_node(relation, &mut to.relation, work);
+            copy_nodes(method, &mut to.method, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_boxed_node(repeatable, &mut to.repeatable, work);
+            to.location = copied(location);
+        }
+        (NodeRef::ColumnDef(from), NodeMut::ColumnDef(to)) => {
+            let protobuf::ColumnDef {
+                colname,
+                type_name,
+                compression,
+                inhcount,
+                is_local,
+                is_not_null,
+                is_from_type,
+                storage,
+                storage_name,
+                raw_default,
+                cooked_default,
+                identity,
+                identity_sequence,
+                generated,
+                coll_clause,
+                coll_oid,
+                constraints,
+                fdwoptions,
+                location,
+            } = from;
+            to.colname = copied(colname);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.compression = copied(compression);
+            to.inhcount = copied(inhcount);
+            to.is_local = copied(is_local);
+            to.is_not_null = copied(is_not_null);
+            to.is_from_type = copied(is_from_type);
+            to.storage = copied(storage);
+            to.storage_name = copied(storage_name);
+            copy_boxed_node(raw_default, &mut to.raw_default, work);
+            copy_boxed_node(cooked_default, &mut to.cooked_default, work);
+            to.identity = copied(identity);
+            if let Some(n) = identity_sequence {
+                let t = to.identity_sequence.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.generated = copied(generated);
+            if let Some(n) = coll_clause {
+                let t = to.coll_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.coll_oid = copied(coll_oid);
+            copy_nodes(constraints, &mut to.constraints, work);
+            copy_nodes(fdwoptions, &mut to.fdwoptions, work);
+            to.location = copied(location);
+        }
+        (NodeRef::TableLikeClause(from), NodeMut::TableLikeClause(to)) => {
+            let protobuf::TableLikeClause {
+                relation,
+                options,
+                relation_oid,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.options = copied(options);
+            to.relation_oid = copied(relation_oid);
+        }
+        (NodeRef::IndexElem(from), NodeMut::IndexElem(to)) => {
+            let protobuf::IndexElem {
+                name,
+                expr,
+                indexcolname,
+                collation,
+                opclass,
+                opclassopts,
+                ordering,
+                nulls_ordering,
+            } = from;
+            to.name = copied(name);
+            copy_boxed_node(expr, &mut to.expr, work);
+            to.indexcolname = copied(indexcolname);
+            copy_nodes(collation, &mut to.collation, work);
+            copy_nodes(opclass, &mut to.opclass, work);
+            copy_nodes(opclassopts, &mut to.opclassopts, work);
+            to.ordering = copied(ordering);
+            to.nulls_ordering = copied(nulls_ordering);
+        }
+        (NodeRef::DefElem(from), NodeMut::DefElem(to)) => {
+            let protobuf::DefElem {
+                defnamespace,
+                defname,
+                arg,
+                defaction,
+                location,
+            } = from;
+            to.defnamespace = copied(defnamespace);
+            to.defname = copied(defname);
+            copy_boxed_node(arg, &mut to.arg, work);
+            to.defaction = copied(defaction);
+            to.location = copied(location);
+        }
+        (NodeRef::LockingClause(from), NodeMut::LockingClause(to)) => {
+            let protobuf::LockingClause {
+                locked_rels,
+                strength,
+                wait_policy,
+            } = from;
+            copy_nodes(locked_rels, &mut to.locked_rels, work);
+            to.strength = copied(strength);
+            to.wait_policy = copied(wait_policy);
+        }
+        (NodeRef::XmlSerialize(from), NodeMut::XmlSerialize(to)) => {
+            let protobuf::XmlSerialize {
+                xmloption,
+                expr,
+                type_name,
+                indent,
+                location,
+            } = from;
+            to.xmloption = copied(xmloption);
+            copy_boxed_node(expr, &mut to.expr, work);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.indent = copied(indent);
+            to.location = copied(location);
+        }
+        (NodeRef::PartitionElem(from), NodeMut::PartitionElem(to)) => {
+            let protobuf::PartitionElem {
+                name,
+                expr,
+                collation,
+                opclass,
+                location,
+            } = from;
+            to.name = copied(name);
+            copy_boxed_node(expr, &mut to.expr, work);
+            copy_nodes(collation, &mut to.collation, work);
+            copy_nodes(opclass, &mut to.opclass, work);
+            to.location = copied(location);
+        }
+        (NodeRef::PartitionSpec(from), NodeMut::PartitionSpec(to)) => {
+            let protobuf::PartitionSpec {
+                strategy,
+                part_params,
+                location,
+            } = from;
+            to.strategy = copied(strategy);
+            copy_nodes(part_params, &mut to.part_params, work);
+            to.location = copied(location);
+        }
+        (NodeRef::PartitionBoundSpec(from), NodeMut::PartitionBoundSpec(to)) => {
+            let protobuf::PartitionBoundSpec {
+                strategy,
+                is_default,
+                modulus,
+                remainder,
+                listdatums,
+                lowerdatums,
+                upperdatums,
+                location,
+            } = from;
+            to.strategy = copied(strategy);
+            to.is_default = copied(is_default);
+            to.modulus = copied(modulus);
+            to.remainder = copied(remainder);
+            copy_nodes(listdatums, &mut to.listdatums, work);
+            copy_nodes(lowerdatums, &mut to.lowerdatums, work);
+            copy_nodes(upperdatums, &mut to.upperdatums, work);
+            to.location = copied(location);
+        }
+        (NodeRef::PartitionRangeDatum(from), NodeMut::PartitionRangeDatum(to)) => {
+            let protobuf::PartitionRangeDatum {
+                kind,
+                value,
+                location,
+            } = from;
+            to.kind = copied(kind);
+            copy_boxed_node(value, &mut to.value, work);
+            to.location = copied(location);
+        }
+        (NodeRef::SinglePartitionSpec(_), NodeMut::SinglePartitionSpec(_)) => {}
+        (NodeRef::PartitionCmd(from), NodeMut::PartitionCmd(to)) => {
+            let protobuf::PartitionCmd {
+                name,
+                bound,
+                concurrent,
+            } = from;
+            if let Some(n) = name {
+                let t = to.name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = bound {
+                let t = to.bound.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.concurrent = copied(concurrent);
+        }
+        (NodeRef::RangeTblEntry(from), NodeMut::RangeTblEntry(to)) => {
+            let protobuf::RangeTblEntry {
+                alias,
+                eref,
+                rtekind,
+                relid,
+                inh,
+                relkind,
+                rellockmode,
+                perminfoindex,
+                tablesample,
+                subquery,
+                security_barrier,
+                jointype,
+                joinmergedcols,
+                joinaliasvars,
+                joinleftcols,
+                joinrightcols,
+                join_using_alias,
+                functions,
+                funcordinality,
+                tablefunc,
+                values_lists,
+                ctename,
+                ctelevelsup,
+                self_reference,
+                coltypes,
+                coltypmods,
+                colcollations,
+                enrname,
+                enrtuples,
+                lateral,
+                in_from_cl,
+                security_quals,
+            } = from;
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = eref {
+                let t = to.eref.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.rtekind = copied(rtekind);
+            to.relid = copied(relid);
+            to.inh = copied(inh);
+            to.relkind = copied(relkind);
+            to.rellockmode = copied(rellockmode);
+            to.perminfoindex = copied(perminfoindex);
+            if let Some(n) = tablesample {
+                let t = to.tablesample.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = subquery {
+                let t = to.subquery.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.security_barrier = copied(security_barrier);
+            to.jointype = copied(jointype);
+            to.joinmergedcols = copied(joinmergedcols);
+            copy_nodes(joinaliasvars, &mut to.joinaliasvars, work);
+            copy_nodes(joinleftcols, &mut to.joinleftcols, work);
+            copy_nodes(joinrightcols, &mut to.joinrightcols, work);
+            if let Some(n) = join_using_alias {
+                let t = to.join_using_alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(functions, &mut to.functions, work);
+            to.funcordinality = copied(funcordinality);
+            if let Some(n) = tablefunc {
+                let t = to.tablefunc.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(values_lists, &mut to.values_lists, work);
+            to.ctename = copied(ctename);
+            to.ctelevelsup = copied(ctelevelsup);
+            to.self_reference = copied(self_reference);
+            copy_nodes(coltypes, &mut to.coltypes, work);
+            copy_nodes(coltypmods, &mut to.coltypmods, work);
+            copy_nodes(colcollations, &mut to.colcollations, work);
+            to.enrname = copied(enrname);
+            to.enrtuples = copied(enrtuples);
+            to.lateral = copied(lateral);
+            to.in_from_cl = copied(in_from_cl);
+            copy_nodes(security_quals, &mut to.security_quals, work);
+        }
+        (NodeRef::RtepermissionInfo(from), NodeMut::RtepermissionInfo(to)) => {
+            let protobuf::RtePermissionInfo {
+                relid,
+                inh,
+                required_perms,
+                check_as_user,
+                selected_cols,
+                inserted_cols,
+                updated_cols,
+            } = from;
+            to.relid = copied(relid);
+            to.inh = copied(inh);
+            to.required_perms = copied(required_perms);
+            to.check_as_user = copied(check_as_user);
+            to.selected_cols = copied(selected_cols);
+            to.inserted_cols = copied(inserted_cols);
+            to.updated_cols = copied(updated_cols);
+        }
+        (NodeRef::RangeTblFunction(from), NodeMut::RangeTblFunction(to)) => {
+            let protobuf::RangeTblFunction {
+                funcexpr,
+                funccolcount,
+                funccolnames,
+                funccoltypes,
+                funccoltypmods,
+                funccolcollations,
+                funcparams,
+            } = from;
+            copy_boxed_node(funcexpr, &mut to.funcexpr, work);
+            to.funccolcount = copied(funccolcount);
+            copy_nodes(funccolnames, &mut to.funccolnames, work);
+            copy_nodes(funccoltypes, &mut to.funccoltypes, work);
+            copy_nodes(funccoltypmods, &mut to.funccoltypmods, work);
+            copy_nodes(funccolcollations, &mut to.funccolcollations, work);
+            to.funcparams = copied(funcparams);
+        }
+        (NodeRef::TableSampleClause(from), NodeMut::TableSampleClause(to)) => {
+            let protobuf::TableSampleClause {
+                tsmhandler,
+                args,
+                repeatable,
+            } = from;
+            to.tsmhandler = copied(tsmhandler);
+            copy_nodes(args, &mut to.args, work);
+            copy_boxed_node(repeatable, &mut to.repeatable, work);
+        }
+        (NodeRef::WithCheckOption(from), NodeMut::WithCheckOption(to)) => {
+            let protobuf::WithCheckOption {
+                kind,
+                relname,
+                polname,
+                qual,
+                cascaded,
+            } = from;
+            to.kind = copied(kind);
+            to.relname = copied(relname);
+            to.polname = copied(polname);
+            copy_boxed_node(qual, &mut to.qual, work);
+            to.cascaded = copied(cascaded);
+        }
+        (NodeRef::SortGroupClause(from), NodeMut::SortGroupClause(to)) => {
+            let protobuf::SortGroupClause {
+                tle_sort_group_ref,
+                eqop,
+                sortop,
+                nulls_first,
+                hashable,
+            } = from;
+            to.tle_sort_group_ref = copied(tle_sort_group_ref);
+            to.eqop = copied(eqop);
+            to.sortop = copied(sortop);
+            to.nulls_first = copied(nulls_first);
+            to.hashable = copied(hashable);
+        }
+        (NodeRef::GroupingSet(from), NodeMut::GroupingSet(to)) => {
+            let protobuf::GroupingSet {
+                kind,
+                content,
+                location,
+            } = from;
+            to.kind = copied(kind);
+            copy_nodes(content, &mut to.content, work);
+            to.location = copied(location);
+        }
+        (NodeRef::WindowClause(from), NodeMut::WindowClause(to)) => {
+            let protobuf::WindowClause {
+                name,
+                refname,
+                partition_clause,
+                order_clause,
+                frame_options,
+                start_offset,
+                end_offset,
+                start_in_range_func,
+                end_in_range_func,
+                in_range_coll,
+                in_range_asc,
+                in_range_nulls_first,
+                winref,
+                copied_order,
+            } = from;
+            to.name = copied(name);
+            to.refname = copied(refname);
+            copy_nodes(partition_clause, &mut to.partition_clause, work);
+            copy_nodes(order_clause, &mut to.order_clause, work);
+            to.frame_options = copied(frame_options);
+            copy_boxed_node(start_offset, &mut to.start_offset, work);
+            copy_boxed_node(end_offset, &mut to.end_offset, work);
+            to.start_in_range_func = copied(start_in_range_func);
+            to.end_in_range_func = copied(end_in_range_func);
+            to.in_range_coll = copied(in_range_coll);
+            to.in_range_asc = copied(in_range_asc);
+            to.in_range_nulls_first = copied(in_range_nulls_first);
+            to.winref = copied(winref);
+            to.copied_order = copied(copied_order);
+        }
+        (NodeRef::RowMarkClause(from), NodeMut::RowMarkClause(to)) => {
+            let protobuf::RowMarkClause {
+                rti,
+                strength,
+                wait_policy,
+                pushed_down,
+            } = from;
+            to.rti = copied(rti);
+            to.strength = copied(strength);
+            to.wait_policy = copied(wait_policy);
+            to.pushed_down = copied(pushed_down);
+        }
+        (NodeRef::WithClause(from), NodeMut::WithClause(to)) => {
+            let protobuf::WithClause {
+                ctes,
+                recursive,
+                location,
+            } = from;
+            copy_nodes(ctes, &mut to.ctes, work);
+            to.recursive = copied(recursive);
+            to.location = copied(location);
+        }
+        (NodeRef::InferClause(from), NodeMut::InferClause(to)) => {
+            let protobuf::InferClause {
+                index_elems,
+                where_clause,
+                conname,
+                location,
+            } = from;
+            copy_nodes(index_elems, &mut to.index_elems, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            to.conname = copied(conname);
+            to.location = copied(location);
+        }
+        (NodeRef::OnConflictClause(from), NodeMut::OnConflictClause(to)) => {
+            let protobuf::OnConflictClause {
+                action,
+                infer,
+                target_list,
+                where_clause,
+                location,
+            } = from;
+            to.action = copied(action);
+            if let Some(n) = infer {
+                let t = to.infer.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(target_list, &mut to.target_list, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            to.location = copied(location);
+        }
+        (NodeRef::CtesearchClause(from), NodeMut::CtesearchClause(to)) => {
+            let protobuf::CteSearchClause {
+                search_col_list,
+                search_breadth_first,
+                search_seq_column,
+                location,
+            } = from;
+            copy_nodes(search_col_list, &mut to.search_col_list, work);
+            to.search_breadth_first = copied(search_breadth_first);
+            to.search_seq_column = copied(search_seq_column);
+            to.location = copied(location);
+        }
+        (NodeRef::CtecycleClause(from), NodeMut::CtecycleClause(to)) => {
+            let protobuf::CteCycleClause {
+                cycle_col_list,
+                cycle_mark_column,
+                cycle_mark_value,
+                cycle_mark_default,
+                cycle_path_column,
+                location,
+                cycle_mark_type,
+                cycle_mark_typmod,
+                cycle_mark_collation,
+                cycle_mark_neop,
+            } = from;
+            copy_nodes(cycle_col_list, &mut to.cycle_col_list, work);
+            to.cycle_mark_column = copied(cycle_mark_column);
+            copy_boxed_node(cycle_mark_value, &mut to.cycle_mark_value, work);
+            copy_boxed_node(cycle_mark_default, &mut to.cycle_mark_default, work);
+            to.cycle_path_column = copied(cycle_path_column);
+            to.location = copied(location);
+            to.cycle_mark_type = copied(cycle_mark_type);
+            to.cycle_mark_typmod = copied(cycle_mark_typmod);
+            to.cycle_mark_collation = copied(cycle_mark_collation);
+            to.cycle_mark_neop = copied(cycle_mark_neop);
+        }
+        (NodeRef::CommonTableExpr(from), NodeMut::CommonTableExpr(to)) => {
+            let protobuf::CommonTableExpr {
+                ctename,
+                aliascolnames,
+                ctematerialized,
+                ctequery,
+                search_clause,
+                cycle_clause,
+                location,
+                cterecursive,
+                cterefcount,
+                ctecolnames,
+                ctecoltypes,
+                ctecoltypmods,
+                ctecolcollations,
+            } = from;
+            to.ctename = copied(ctename);
+            copy_nodes(aliascolnames, &mut to.aliascolnames, work);
+            to.ctematerialized = copied(ctematerialized);
+            copy_boxed_node(ctequery, &mut to.ctequery, work);
+            if let Some(n) = search_clause {
+                let t = to.search_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = cycle_clause {
+                let t = to.cycle_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+            to.cterecursive = copied(cterecursive);
+            to.cterefcount = copied(cterefcount);
+            copy_nodes(ctecolnames, &mut to.ctecolnames, work);
+            copy_nodes(ctecoltypes, &mut to.ctecoltypes, work);
+            copy_nodes(ctecoltypmods, &mut to.ctecoltypmods, work);
+            copy_nodes(ctecolcollations, &mut to.ctecolcollations, work);
+        }
+        (NodeRef::MergeWhenClause(from), NodeMut::MergeWhenClause(to)) => {
+            let protobuf::MergeWhenClause {
+                match_kind,
+                command_type,
+                r#override,
+                condition,
+                target_list,
+                values,
+            } = from;
+            to.match_kind = copied(match_kind);
+            to.command_type = copied(command_type);
+            to.r#override = copied(r#override);
+            copy_boxed_node(condition, &mut to.condition, work);
+            copy_nodes(target_list, &mut to.target_list, work);
+            copy_nodes(values, &mut to.values, work);
+        }
+        (NodeRef::TriggerTransition(from), NodeMut::TriggerTransition(to)) => {
+            let protobuf::TriggerTransition {
+                name,
+                is_new,
+                is_table,
+            } = from;
+            to.name = copied(name);
+            to.is_new = copied(is_new);
+            to.is_table = copied(is_table);
+        }
+        (NodeRef::JsonOutput(from), NodeMut::JsonOutput(to)) => {
+            let protobuf::JsonOutput {
+                type_name,
+                returning,
+            } = from;
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = returning {
+                let t = to.returning.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::JsonArgument(from), NodeMut::JsonArgument(to)) => {
+            let protobuf::JsonArgument { val, name } = from;
+            if let Some(n) = val {
+                let t = to.val.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.name = copied(name);
+        }
+        (NodeRef::JsonFuncExpr(from), NodeMut::JsonFuncExpr(to)) => {
+            let protobuf::JsonFuncExpr {
+                op,
+                column_name,
+                context_item,
+                pathspec,
+                passing,
+                output,
+                on_empty,
+                on_error,
+                wrapper,
+                quotes,
+                location,
+            } = from;
+            to.op = copied(op);
+            to.column_name = copied(column_name);
+            if let Some(n) = context_item {
+                let t = to.context_item.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(pathspec, &mut to.pathspec, work);
+            copy_nodes(passing, &mut to.passing, work);
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = on_empty {
+                let t = to.on_empty.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = on_error {
+                let t = to.on_error.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.wrapper = copied(wrapper);
+            to.quotes = copied(quotes);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonTablePathSpec(from), NodeMut::JsonTablePathSpec(to)) => {
+            let protobuf::JsonTablePathSpec {
+                string,
+                name,
+                name_location,
+                location,
+            } = from;
+            copy_boxed_node(string, &mut to.string, work);
+            to.name = copied(name);
+            to.name_location = copied(name_location);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonTable(from), NodeMut::JsonTable(to)) => {
+            let protobuf::JsonTable {
+                context_item,
+                pathspec,
+                passing,
+                columns,
+                on_error,
+                alias,
+                lateral,
+                location,
+            } = from;
+            if let Some(n) = context_item {
+                let t = to.context_item.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = pathspec {
+                let t = to.pathspec.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(passing, &mut to.passing, work);
+            copy_nodes(columns, &mut to.columns, work);
+            if let Some(n) = on_error {
+                let t = to.on_error.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = alias {
+                let t = to.alias.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.lateral = copied(lateral);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonTableColumn(from), NodeMut::JsonTableColumn(to)) => {
+            let protobuf::JsonTableColumn {
+                coltype,
+                name,
+                type_name,
+                pathspec,
+                format,
+                wrapper,
+                quotes,
+                columns,
+                on_empty,
+                on_error,
+                location,
+            } = from;
+            to.coltype = copied(coltype);
+            to.name = copied(name);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = pathspec {
+                let t = to.pathspec.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.wrapper = copied(wrapper);
+            to.quotes = copied(quotes);
+            copy_nodes(columns, &mut to.columns, work);
+            if let Some(n) = on_empty {
+                let t = to.on_empty.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = on_error {
+                let t = to.on_error.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::JsonKeyValue(from), NodeMut::JsonKeyValue(to)) => {
+            let protobuf::JsonKeyValue { key, value } = from;
+            copy_boxed_node(key, &mut to.key, work);
+            if let Some(n) = value {
+                let t = to.value.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::JsonParseExpr(from), NodeMut::JsonParseExpr(to)) => {
+            let protobuf::JsonParseExpr {
+                expr,
+                output,
+                unique_keys,
+                location,
+            } = from;
+            if let Some(n) = expr {
+                let t = to.expr.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.unique_keys = copied(unique_keys);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonScalarExpr(from), NodeMut::JsonScalarExpr(to)) => {
+            let protobuf::JsonScalarExpr {
+                expr,
+                output,
+                location,
+            } = from;
+            copy_boxed_node(expr, &mut to.expr, work);
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::JsonSerializeExpr(from), NodeMut::JsonSerializeExpr(to)) => {
+            let protobuf::JsonSerializeExpr {
+                expr,
+                output,
+                location,
+            } = from;
+            if let Some(n) = expr {
+                let t = to.expr.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::JsonObjectConstructor(from), NodeMut::JsonObjectConstructor(to)) => {
+            let protobuf::JsonObjectConstructor {
+                exprs,
+                output,
+                absent_on_null,
+                unique,
+                location,
+            } = from;
+            copy_nodes(exprs, &mut to.exprs, work);
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+            to.unique = copied(unique);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonArrayConstructor(from), NodeMut::JsonArrayConstructor(to)) => {
+            let protobuf::JsonArrayConstructor {
+                exprs,
+                output,
+                absent_on_null,
+                location,
+            } = from;
+            copy_nodes(exprs, &mut to.exprs, work);
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonArrayQueryConstructor(from), NodeMut::JsonArrayQueryConstructor(to)) => {
+            let protobuf::JsonArrayQueryConstructor {
+                query,
+                output,
+                format,
+                absent_on_null,
+                location,
+            } = from;
+            copy_boxed_node(query, &mut to.query, work);
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = format {
+                let t = to.format.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+            to.location = copied(location);
+        }
+        (NodeRef::JsonAggConstructor(from), NodeMut::JsonAggConstructor(to)) => {
+            let protobuf::JsonAggConstructor {
+                output,
+                agg_filter,
+                agg_order,
+                over,
+                location,
+            } = from;
+            if let Some(n) = output {
+                let t = to.output.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(agg_filter, &mut to.agg_filter, work);
+            copy_nodes(agg_order, &mut to.agg_order, work);
+            if let Some(n) = over {
+                let t = to.over.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::JsonObjectAgg(from), NodeMut::JsonObjectAgg(to)) => {
+            let protobuf::JsonObjectAgg {
+                constructor,
+                arg,
+                absent_on_null,
+                unique,
+            } = from;
+            if let Some(n) = constructor {
+                let t = to.constructor.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = arg {
+                let t = to.arg.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+            to.unique = copied(unique);
+        }
+        (NodeRef::JsonArrayAgg(from), NodeMut::JsonArrayAgg(to)) => {
+            let protobuf::JsonArrayAgg {
+                constructor,
+                arg,
+                absent_on_null,
+            } = from;
+            if let Some(n) = constructor {
+                let t = to.constructor.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = arg {
+                let t = to.arg.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.absent_on_null = copied(absent_on_null);
+        }
+        (NodeRef::RawStmt(from), NodeMut::RawStmt(to)) => {
+            let protobuf::RawStmt {
+                stmt,
+                stmt_location,
+                stmt_len,
+            } = from;
+            copy_boxed_node(stmt, &mut to.stmt, work);
+            to.stmt_location = copied(stmt_location);
+            to.stmt_len = copied(stmt_len);
+        }
+        (NodeRef::InsertStmt(from), NodeMut::InsertStmt(to)) => {
+            let protobuf::InsertStmt {
+                relation,
+                cols,
+                select_stmt,
+                on_conflict_clause,
+                returning_list,
+                with_clause,
+                r#override,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(cols, &mut to.cols, work);
+            copy_boxed_node(select_stmt, &mut to.select_stmt, work);
+            if let Some(n) = on_conflict_clause {
+                let t = to.on_conflict_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(returning_list, &mut to.returning_list, work);
+            if let Some(n) = with_clause {
+                let t = to.with_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.r#override = copied(r#override);
+        }
+        (NodeRef::DeleteStmt(from), NodeMut::DeleteStmt(to)) => {
+            let protobuf::DeleteStmt {
+                relation,
+                using_clause,
+                where_clause,
+                returning_list,
+                with_clause,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(using_clause, &mut to.using_clause, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            copy_nodes(returning_list, &mut to.returning_list, work);
+            if let Some(n) = with_clause {
+                let t = to.with_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::UpdateStmt(from), NodeMut::UpdateStmt(to)) => {
+            let protobuf::UpdateStmt {
+                relation,
+                target_list,
+                where_clause,
+                from_clause,
+                returning_list,
+                with_clause,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(target_list, &mut to.target_list, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            copy_nodes(from_clause, &mut to.from_clause, work);
+            copy_nodes(returning_list, &mut to.returning_list, work);
+            if let Some(n) = with_clause {
+                let t = to.with_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::MergeStmt(from), NodeMut::MergeStmt(to)) => {
+            let protobuf::MergeStmt {
+                relation,
+                source_relation,
+                join_condition,
+                merge_when_clauses,
+                returning_list,
+                with_clause,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(source_relation, &mut to.source_relation, work);
+            copy_boxed_node(join_condition, &mut to.join_condition, work);
+            copy_nodes(merge_when_clauses, &mut to.merge_when_clauses, work);
+            copy_nodes(returning_list, &mut to.returning_list, work);
+            if let Some(n) = with_clause {
+                let t = to.with_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::SelectStmt(from), NodeMut::SelectStmt(to)) => {
+            let protobuf::SelectStmt {
+                distinct_clause,
+                into_clause,
+                target_list,
+                from_clause,
+                where_clause,
+                group_clause,
+                group_distinct,
+                having_clause,
+                window_clause,
+                values_lists,
+                sort_clause,
+                limit_offset,
+                limit_count,
+                limit_option,
+                locking_clause,
+                with_clause,
+                op,
+                all,
+                larg,
+                rarg,
+            } = from;
+            copy_nodes(distinct_clause, &mut to.distinct_clause, work);
+            if let Some(n) = into_clause {
+                let t = to.into_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(target_list, &mut to.target_list, work);
+            copy_nodes(from_clause, &mut to.from_clause, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            copy_nodes(group_clause, &mut to.group_clause, work);
+            to.group_distinct = copied(group_distinct);
+            copy_boxed_node(having_clause, &mut to.having_clause, work);
+            copy_nodes(window_clause, &mut to.window_clause, work);
+            copy_nodes(values_lists, &mut to.values_lists, work);
+            copy_nodes(sort_clause, &mut to.sort_clause, work);
+            copy_boxed_node(limit_offset, &mut to.limit_offset, work);
+            copy_boxed_node(limit_count, &mut to.limit_count, work);
+            to.limit_option = copied(limit_option);
+            copy_nodes(locking_clause, &mut to.locking_clause, work);
+            if let Some(n) = with_clause {
+                let t = to.with_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.op = copied(op);
+            to.all = copied(all);
+            if let Some(n) = larg {
+                let t = to.larg.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = rarg {
+                let t = to.rarg.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::SetOperationStmt(from), NodeMut::SetOperationStmt(to)) => {
+            let protobuf::SetOperationStmt {
+                op,
+                all,
+                larg,
+                rarg,
+                col_types,
+                col_typmods,
+                col_collations,
+                group_clauses,
+            } = from;
+            to.op = copied(op);
+            to.all = copied(all);
+            copy_boxed_node(larg, &mut to.larg, work);
+            copy_boxed_node(rarg, &mut to.rarg, work);
+            copy_nodes(col_types, &mut to.col_types, work);
+            copy_nodes(col_typmods, &mut to.col_typmods, work);
+            copy_nodes(col_collations, &mut to.col_collations, work);
+            copy_nodes(group_clauses, &mut to.group_clauses, work);
+        }
+        (NodeRef::ReturnStmt(from), NodeMut::ReturnStmt(to)) => {
+            let protobuf::ReturnStmt { returnval } = from;
+            copy_boxed_node(returnval, &mut to.returnval, work);
+        }
+        (NodeRef::PlassignStmt(from), NodeMut::PlassignStmt(to)) => {
+            let protobuf::PlAssignStmt {
+                name,
+                indirection,
+                nnames,
+                val,
+                location,
+            } = from;
+            to.name = copied(name);
+            copy_nodes(indirection, &mut to.indirection, work);
+            to.nnames = copied(nnames);
+            if let Some(n) = val {
+                let t = to.val.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::CreateSchemaStmt(from), NodeMut::CreateSchemaStmt(to)) => {
+            let protobuf::CreateSchemaStmt {
+                schemaname,
+                authrole,
+                schema_elts,
+                if_not_exists,
+            } = from;
+            to.schemaname = copied(schemaname);
+            if let Some(n) = authrole {
+                let t = to.authrole.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(schema_elts, &mut to.schema_elts, work);
+            to.if_not_exists = copied(if_not_exists);
+        }
+        (NodeRef::AlterTableStmt(from), NodeMut::AlterTableStmt(to)) => {
+            let protobuf::AlterTableStmt {
+                relation,
+                cmds,
+                objtype,
+                missing_ok,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(cmds, &mut to.cmds, work);
+            to.objtype = copied(objtype);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::ReplicaIdentityStmt(from), NodeMut::ReplicaIdentityStmt(to)) => {
+            let protobuf::ReplicaIdentityStmt {
+                identity_type,
+                name,
+            } = from;
+            to.identity_type = copied(identity_type);
+            to.name = copied(name);
+        }
+        (NodeRef::AlterTableCmd(from), NodeMut::AlterTableCmd(to)) => {
+            let protobuf::AlterTableCmd {
+                subtype,
+                name,
+                num,
+                newowner,
+                def,
+                behavior,
+                missing_ok,
+                recurse,
+            } = from;
+            to.subtype = copied(subtype);
+            to.name = copied(name);
+            to.num = copied(num);
+            if let Some(n) = newowner {
+                let t = to.newowner.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(def, &mut to.def, work);
+            to.behavior = copied(behavior);
+            to.missing_ok = copied(missing_ok);
+            to.recurse = copied(recurse);
+        }
+        (NodeRef::AlterCollationStmt(from), NodeMut::AlterCollationStmt(to)) => {
+            let protobuf::AlterCollationStmt { collname } = from;
+            copy_nodes(collname, &mut to.collname, work);
+        }
+        (NodeRef::AlterDomainStmt(from), NodeMut::AlterDomainStmt(to)) => {
+            let protobuf::AlterDomainStmt {
+                subtype,
+                type_name,
+                name,
+                def,
+                behavior,
+                missing_ok,
+            } = from;
+            to.subtype = copied(subtype);
+            copy_nodes(type_name, &mut to.type_name, work);
+            to.name = copied(name);
+            copy_boxed_node(def, &mut to.def, work);
+            to.behavior = copied(behavior);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::GrantStmt(from), NodeMut::GrantStmt(to)) => {
+            let protobuf::GrantStmt {
+                is_grant,
+                targtype,
+                objtype,
+                objects,
+                privileges,
+                grantees,
+                grant_option,
+                grantor,
+                behavior,
+            } = from;
+            to.is_grant = copied(is_grant);
+            to.targtype = copied(targtype);
+            to.objtype = copied(objtype);
+            copy_nodes(objects, &mut to.objects, work);
+            copy_nodes(privileges, &mut to.privileges, work);
+            copy_nodes(grantees, &mut to.grantees, work);
+            to.grant_option = copied(grant_option);
+            if let Some(n) = grantor {
+                let t = to.grantor.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.behavior = copied(behavior);
+        }
+        (NodeRef::ObjectWithArgs(from), NodeMut::ObjectWithArgs(to)) => {
+            let protobuf::ObjectWithArgs {
+                objname,
+                objargs,
+                objfuncargs,
+                args_unspecified,
+            } = from;
+            copy_nodes(objname, &mut to.objname, work);
+            copy_nodes(objargs, &mut to.objargs, work);
+            copy_nodes(objfuncargs, &mut to.objfuncargs, work);
+            to.args_unspecified = copied(args_unspecified);
+        }
+        (NodeRef::AccessPriv(from), NodeMut::AccessPriv(to)) => {
+            let protobuf::AccessPriv { priv_name, cols } = from;
+            to.priv_name = copied(priv_name);
+            copy_nodes(cols, &mut to.cols, work);
+        }
+        (NodeRef::GrantRoleStmt(from), NodeMut::GrantRoleStmt(to)) => {
+            let protobuf::GrantRoleStmt {
+                granted_roles,
+                grantee_roles,
+                is_grant,
+                opt,
+                grantor,
+                behavior,
+            } = from;
+            copy_nodes(granted_roles, &mut to.granted_roles, work);
+            copy_nodes(grantee_roles, &mut to.grantee_roles, work);
+            to.is_grant = copied(is_grant);
+            copy_nodes(opt, &mut to.opt, work);
+            if let Some(n) = grantor {
+                let t = to.grantor.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.behavior = copied(behavior);
+        }
+        (NodeRef::AlterDefaultPrivilegesStmt(from), NodeMut::AlterDefaultPrivilegesStmt(to)) => {
+            let protobuf::AlterDefaultPrivilegesStmt { options, action } = from;
+            copy_nodes(options, &mut to.options, work);
+            if let Some(n) = action {
+                let t = to.action.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::CopyStmt(from), NodeMut::CopyStmt(to)) => {
+            let protobuf::CopyStmt {
+                relation,
+                query,
+                attlist,
+                is_from,
+                is_program,
+                filename,
+                options,
+                where_clause,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(query, &mut to.query, work);
+            copy_nodes(attlist, &mut to.attlist, work);
+            to.is_from = copied(is_from);
+            to.is_program = copied(is_program);
+            to.filename = copied(filename);
+            copy_nodes(options, &mut to.options, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+        }
+        (NodeRef::VariableSetStmt(from), NodeMut::VariableSetStmt(to)) => {
+            let protobuf::VariableSetStmt {
+                kind,
+                name,
+                args,
+                is_local,
+            } = from;
+            to.kind = copied(kind);
+            to.name = copied(name);
+            copy_nodes(args, &mut to.args, work);
+            to.is_local = copied(is_local);
+        }
+        (NodeRef::VariableShowStmt(from), NodeMut::VariableShowStmt(to)) => {
+            let protobuf::VariableShowStmt { name } = from;
+            to.name = copied(name);
+        }
+        (NodeRef::CreateStmt(from), NodeMut::CreateStmt(to)) => {
+            let protobuf::CreateStmt {
+                relation,
+                table_elts,
+                inh_relations,
+                partbound,
+                partspec,
+                of_typename,
+                constraints,
+                options,
+                oncommit,
+                tablespacename,
+                access_method,
+                if_not_exists,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(table_elts, &mut to.table_elts, work);
+            copy_nodes(inh_relations, &mut to.inh_relations, work);
+            if let Some(n) = partbound {
+                let t = to.partbound.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = partspec {
+                let t = to.partspec.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = of_typename {
+                let t = to.of_typename.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(constraints, &mut to.constraints, work);
+            copy_nodes(options, &mut to.options, work);
+            to.oncommit = copied(oncommit);
+            to.tablespacename = copied(tablespacename);
+            to.access_method = copied(access_method);
+            to.if_not_exists = copied(if_not_exists);
+        }
+        (NodeRef::Constraint(from), NodeMut::Constraint(to)) => {
+            let protobuf::Constraint {
+                contype,
+                conname,
+                deferrable,
+                initdeferred,
+                skip_validation,
+                initially_valid,
+                is_no_inherit,
+                raw_expr,
+                cooked_expr,
+                generated_when,
+                inhcount,
+                nulls_not_distinct,
+                keys,
+                including,
+                exclusions,
+                options,
+                indexname,
+                indexspace,
+                reset_default_tblspc,
+                access_method,
+                where_clause,
+                pktable,
+                fk_attrs,
+                pk_attrs,
+                fk_matchtype,
+                fk_upd_action,
+                fk_del_action,
+                fk_del_set_cols,
+                old_conpfeqop,
+                old_pktable_oid,
+                location,
+            } = from;
+            to.contype = copied(contype);
+            to.conname = copied(conname);
+            to.deferrable = copied(deferrable);
+            to.initdeferred = copied(initdeferred);
+            to.skip_validation = copied(skip_validation);
+            to.initially_valid = copied(initially_valid);
+            to.is_no_inherit = copied(is_no_inherit);
+            copy_boxed_node(raw_expr, &mut to.raw_expr, work);
+            to.cooked_expr = copied(cooked_expr);
+            to.generated_when = copied(generated_when);
+            to.inhcount = copied(inhcount);
+            to.nulls_not_distinct = copied(nulls_not_distinct);
+            copy_nodes(keys, &mut to.keys, work);
+            copy_nodes(including, &mut to.including, work);
+            copy_nodes(exclusions, &mut to.exclusions, work);
+            copy_nodes(options, &mut to.options, work);
+            to.indexname = copied(indexname);
+            to.indexspace = copied(indexspace);
+            to.reset_default_tblspc = copied(reset_default_tblspc);
+            to.access_method = copied(access_method);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            if let Some(n) = pktable {
+                let t = to.pktable.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(fk_attrs, &mut to.fk_attrs, work);
+            copy_nodes(pk_attrs, &mut to.pk_attrs, work);
+            to.fk_matchtype = copied(fk_matchtype);
+            to.fk_upd_action = copied(fk_upd_action);
+            to.fk_del_action = copied(fk_del_action);
+            copy_nodes(fk_del_set_cols, &mut to.fk_del_set_cols, work);
+            copy_nodes(old_conpfeqop, &mut to.old_conpfeqop, work);
+            to.old_pktable_oid = copied(old_pktable_oid);
+            to.location = copied(location);
+        }
+        (NodeRef::CreateTableSpaceStmt(from), NodeMut::CreateTableSpaceStmt(to)) => {
+            let protobuf::CreateTableSpaceStmt {
+                tablespacename,
+                owner,
+                location,
+                options,
+            } = from;
+            to.tablespacename = copied(tablespacename);
+            if let Some(n) = owner {
+                let t = to.owner.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::DropTableSpaceStmt(from), NodeMut::DropTableSpaceStmt(to)) => {
+            let protobuf::DropTableSpaceStmt {
+                tablespacename,
+                missing_ok,
+            } = from;
+            to.tablespacename = copied(tablespacename);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::AlterTableSpaceOptionsStmt(from), NodeMut::AlterTableSpaceOptionsStmt(to)) => {
+            let protobuf::AlterTableSpaceOptionsStmt {
+                tablespacename,
+                options,
+                is_reset,
+            } = from;
+            to.tablespacename = copied(tablespacename);
+            copy_nodes(options, &mut to.options, work);
+            to.is_reset = copied(is_reset);
+        }
+        (NodeRef::AlterTableMoveAllStmt(from), NodeMut::AlterTableMoveAllStmt(to)) => {
+            let protobuf::AlterTableMoveAllStmt {
+                orig_tablespacename,
+                objtype,
+                roles,
+                new_tablespacename,
+                nowait,
+            } = from;
+            to.orig_tablespacename = copied(orig_tablespacename);
+            to.objtype = copied(objtype);
+            copy_nodes(roles, &mut to.roles, work);
+            to.new_tablespacename = copied(new_tablespacename);
+            to.nowait = copied(nowait);
+        }
+        (NodeRef::CreateExtensionStmt(from), NodeMut::CreateExtensionStmt(to)) => {
+            let protobuf::CreateExtensionStmt {
+                extname,
+                if_not_exists,
+                options,
+            } = from;
+            to.extname = copied(extname);
+            to.if_not_exists = copied(if_not_exists);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterExtensionStmt(from), NodeMut::AlterExtensionStmt(to)) => {
+            let protobuf::AlterExtensionStmt { extname, options } = from;
+            to.extname = copied(extname);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterExtensionContentsStmt(from), NodeMut::AlterExtensionContentsStmt(to)) => {
+            let protobuf::AlterExtensionContentsStmt {
+                extname,
+                action,
+                objtype,
+                object,
+            } = from;
+            to.extname = copied(extname);
+            to.action = copied(action);
+            to.objtype = copied(objtype);
+            copy_boxed_node(object, &mut to.object, work);
+        }
+        (NodeRef::CreateFdwStmt(from), NodeMut::CreateFdwStmt(to)) => {
+            let protobuf::CreateFdwStmt {
+                fdwname,
+                func_options,
+                options,
+            } = from;
+            to.fdwname = copied(fdwname);
+            copy_nodes(func_options, &mut to.func_options, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterFdwStmt(from), NodeMut::AlterFdwStmt(to)) => {
+            let protobuf::AlterFdwStmt {
+                fdwname,
+                func_options,
+                options,
+            } = from;
+            to.fdwname = copied(fdwname);
+            copy_nodes(func_options, &mut to.func_options, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::CreateForeignServerStmt(from), NodeMut::CreateForeignServerStmt(to)) => {
+            let protobuf::CreateForeignServerStmt {
+                servername,
+                servertype,
+                version,
+                fdwname,
+                if_not_exists,
+                options,
+            } = from;
+            to.servername = copied(servername);
+            to.servertype = copied(servertype);
+            to.version = copied(version);
+            to.fdwname = copied(fdwname);
+            to.if_not_exists = copied(if_not_exists);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterForeignServerStmt(from), NodeMut::AlterForeignServerStmt(to)) => {
+            let protobuf::AlterForeignServerStmt {
+                servername,
+                version,
+                options,
+                has_version,
+            } = from;
+            to.servername = copied(servername);
+            to.version = copied(version);
+            copy_nodes(options, &mut to.options, work);
+            to.has_version = copied(has_version);
+        }
+        (NodeRef::CreateForeignTableStmt(from), NodeMut::CreateForeignTableStmt(to)) => {
+            let protobuf::CreateForeignTableStmt {
+                base_stmt,
+                servername,
+                options,
+            } = from;
+            if let Some(n) = base_stmt {
+                let t = to.base_stmt.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.servername = copied(servername);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::CreateUserMappingStmt(from), NodeMut::CreateUserMappingStmt(to)) => {
+            let protobuf::CreateUserMappingStmt {
+                user,
+                servername,
+                if_not_exists,
+                options,
+            } = from;
+            if let Some(n) = user {
+                let t = to.user.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.servername = copied(servername);
+            to.if_not_exists = copied(if_not_exists);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterUserMappingStmt(from), NodeMut::AlterUserMappingStmt(to)) => {
+            let protobuf::AlterUserMappingStmt {
+                user,
+                servername,
+                options,
+            } = from;
+            if let Some(n) = user {
+                let t = to.user.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.servername = copied(servername);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::DropUserMappingStmt(from), NodeMut::DropUserMappingStmt(to)) => {
+            let protobuf::DropUserMappingStmt {
+                user,
+                servername,
+                missing_ok,
+            } = from;
+            if let Some(n) = user {
+                let t = to.user.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.servername = copied(servername);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::ImportForeignSchemaStmt(from), NodeMut::ImportForeignSchemaStmt(to)) => {
+            let protobuf::ImportForeignSchemaStmt {
+                server_name,
+                remote_schema,
+                local_schema,
+                list_type,
+                table_list,
+                options,
+            } = from;
+            to.server_name = copied(server_name);
+            to.remote_schema = copied(remote_schema);
+            to.local_schema = copied(local_schema);
+            to.list_type = copied(list_type);
+            copy_nodes(table_list, &mut to.table_list, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::CreatePolicyStmt(from), NodeMut::CreatePolicyStmt(to)) => {
+            let protobuf::CreatePolicyStmt {
+                policy_name,
+                table,
+                cmd_name,
+                permissive,
+                roles,
+                qual,
+                with_check,
+            } = from;
+            to.policy_name = copied(policy_name);
+            if let Some(n) = table {
+                let t = to.table.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.cmd_name = copied(cmd_name);
+            to.permissive = copied(permissive);
+            copy_nodes(roles, &mut to.roles, work);
+            copy_boxed_node(qual, &mut to.qual, work);
+            copy_boxed_node(with_check, &mut to.with_check, work);
+        }
+        (NodeRef::AlterPolicyStmt(from), NodeMut::AlterPolicyStmt(to)) => {
+            let protobuf::AlterPolicyStmt {
+                policy_name,
+                table,
+                roles,
+                qual,
+                with_check,
+            } = from;
+            to.policy_name = copied(policy_name);
+            if let Some(n) = table {
+                let t = to.table.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(roles, &mut to.roles, work);
+            copy_boxed_node(qual, &mut to.qual, work);
+            copy_boxed_node(with_check, &mut to.with_check, work);
+        }
+        (NodeRef::CreateAmStmt(from), NodeMut::CreateAmStmt(to)) => {
+            let protobuf::CreateAmStmt {
+                amname,
+                handler_name,
+                amtype,
+            } = from;
+            to.amname = copied(amname);
+            copy_nodes(handler_name, &mut to.handler_name, work);
+            to.amtype = copied(amtype);
+        }
+        (NodeRef::CreateTrigStmt(from), NodeMut::CreateTrigStmt(to)) => {
+            let protobuf::CreateTrigStmt {
+                replace,
+                isconstraint,
+                trigname,
+                relation,
+                funcname,
+                args,
+                row,
+                timing,
+                events,
+                columns,
+                when_clause,
+                transition_rels,
+                deferrable,
+                initdeferred,
+                constrrel,
+            } = from;
+            to.replace = copied(replace);
+            to.isconstraint = copied(isconstraint);
+            to.trigname = copied(trigname);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(funcname, &mut to.funcname, work);
+            copy_nodes(args, &mut to.args, work);
+            to.row = copied(row);
+            to.timing = copied(timing);
+            to.events = copied(events);
+            copy_nodes(columns, &mut to.columns, work);
+            copy_boxed_node(when_clause, &mut to.when_clause, work);
+            copy_nodes(transition_rels, &mut to.transition_rels, work);
+            to.deferrable = copied(deferrable);
+            to.initdeferred = copied(initdeferred);
+            if let Some(n) = constrrel {
+                let t = to.constrrel.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::CreateEventTrigStmt(from), NodeMut::CreateEventTrigStmt(to)) => {
+            let protobuf::CreateEventTrigStmt {
+                trigname,
+                eventname,
+                whenclause,
+                funcname,
+            } = from;
+            to.trigname = copied(trigname);
+            to.eventname = copied(eventname);
+            copy_nodes(whenclause, &mut to.whenclause, work);
+            copy_nodes(funcname, &mut to.funcname, work);
+        }
+        (NodeRef::AlterEventTrigStmt(from), NodeMut::AlterEventTrigStmt(to)) => {
+            let protobuf::AlterEventTrigStmt {
+                trigname,
+                tgenabled,
+            } = from;
+            to.trigname = copied(trigname);
+            to.tgenabled = copied(tgenabled);
+        }
+        (NodeRef::CreatePlangStmt(from), NodeMut::CreatePlangStmt(to)) => {
+            let protobuf::CreatePLangStmt {
+                replace,
+                plname,
+                plhandler,
+                plinline,
+                plvalidator,
+                pltrusted,
+            } = from;
+            to.replace = copied(replace);
+            to.plname = copied(plname);
+            copy_nodes(plhandler, &mut to.plhandler, work);
+            copy_nodes(plinline, &mut to.plinline, work);
+            copy_nodes(plvalidator, &mut to.plvalidator, work);
+            to.pltrusted = copied(pltrusted);
+        }
+        (NodeRef::CreateRoleStmt(from), NodeMut::CreateRoleStmt(to)) => {
+            let protobuf::CreateRoleStmt {
+                stmt_type,
+                role,
+                options,
+            } = from;
+            to.stmt_type = copied(stmt_type);
+            to.role = copied(role);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterRoleStmt(from), NodeMut::AlterRoleStmt(to)) => {
+            let protobuf::AlterRoleStmt {
+                role,
+                options,
+                action,
+            } = from;
+            if let Some(n) = role {
+                let t = to.role.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(options, &mut to.options, work);
+            to.action = copied(action);
+        }
+        (NodeRef::AlterRoleSetStmt(from), NodeMut::AlterRoleSetStmt(to)) => {
+            let protobuf::AlterRoleSetStmt {
+                role,
+                database,
+                setstmt,
+            } = from;
+            if let Some(n) = role {
+                let t = to.role.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.database = copied(database);
+            if let Some(n) = setstmt {
+                let t = to.setstmt.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::DropRoleStmt(from), NodeMut::DropRoleStmt(to)) => {
+            let protobuf::DropRoleStmt { roles, missing_ok } = from;
+            copy_nodes(roles, &mut to.roles, work);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::CreateSeqStmt(from), NodeMut::CreateSeqStmt(to)) => {
+            let protobuf::CreateSeqStmt {
+                sequence,
+                options,
+                owner_id,
+                for_identity,
+                if_not_exists,
+            } = from;
+            if let Some(n) = sequence {
+                let t = to.sequence.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(options, &mut to.options, work);
+            to.owner_id = copied(owner_id);
+            to.for_identity = copied(for_identity);
+            to.if_not_exists = copied(if_not_exists);
+        }
+        (NodeRef::AlterSeqStmt(from), NodeMut::AlterSeqStmt(to)) => {
+            let protobuf::AlterSeqStmt {
+                sequence,
+                options,
+                for_identity,
+                missing_ok,
+            } = from;
+            if let Some(n) = sequence {
+                let t = to.sequence.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(options, &mut to.options, work);
+            to.for_identity = copied(for_identity);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::DefineStmt(from), NodeMut::DefineStmt(to)) => {
+            let protobuf::DefineStmt {
+                kind,
+                oldstyle,
+                defnames,
+                args,
+                definition,
+                if_not_exists,
+                replace,
+            } = from;
+            to.kind = copied(kind);
+            to.oldstyle = copied(oldstyle);
+            copy_nodes(defnames, &mut to.defnames, work);
+            copy_nodes(args, &mut to.args, work);
+            copy_nodes(definition, &mut to.definition, work);
+            to.if_not_exists = copied(if_not_exists);
+            to.replace = copied(replace);
+        }
+        (NodeRef::CreateDomainStmt(from), NodeMut::CreateDomainStmt(to)) => {
+            let protobuf::CreateDomainStmt {
+                domainname,
+                type_name,
+                coll_clause,
+                constraints,
+            } = from;
+            copy_nodes(domainname, &mut to.domainname, work);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = coll_clause {
+                let t = to.coll_clause.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(constraints, &mut to.constraints, work);
+        }
+        (NodeRef::CreateOpClassStmt(from), NodeMut::CreateOpClassStmt(to)) => {
+            let protobuf::CreateOpClassStmt {
+                opclassname,
+                opfamilyname,
+                amname,
+                datatype,
+                items,
+                is_default,
+            } = from;
+            copy_nodes(opclassname, &mut to.opclassname, work);
+            copy_nodes(opfamilyname, &mut to.opfamilyname, work);
+            to.amname = copied(amname);
+            if let Some(n) = datatype {
+                let t = to.datatype.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(items, &mut to.items, work);
+            to.is_default = copied(is_default);
+        }
+        (NodeRef::CreateOpClassItem(from), NodeMut::CreateOpClassItem(to)) => {
+            let protobuf::CreateOpClassItem {
+                itemtype,
+                name,
+                number,
+                order_family,
+                class_args,
+                storedtype,
+            } = from;
+            to.itemtype = copied(itemtype);
+            if let Some(n) = name {
+                let t = to.name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.number = copied(number);
+            copy_nodes(order_family, &mut to.order_family, work);
+            copy_nodes(class_args, &mut to.class_args, work);
+            if let Some(n) = storedtype {
+                let t = to.storedtype.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::CreateOpFamilyStmt(from), NodeMut::CreateOpFamilyStmt(to)) => {
+            let protobuf::CreateOpFamilyStmt {
+                opfamilyname,
+                amname,
+            } = from;
+            copy_nodes(opfamilyname, &mut to.opfamilyname, work);
+            to.amname = copied(amname);
+        }
+        (NodeRef::AlterOpFamilyStmt(from), NodeMut::AlterOpFamilyStmt(to)) => {
+            let protobuf::AlterOpFamilyStmt {
+                opfamilyname,
+                amname,
+                is_drop,
+                items,
+            } = from;
+            copy_nodes(opfamilyname, &mut to.opfamilyname, work);
+            to.amname = copied(amname);
+            to.is_drop = copied(is_drop);
+            copy_nodes(items, &mut to.items, work);
+        }
+        (NodeRef::DropStmt(from), NodeMut::DropStmt(to)) => {
+            let protobuf::DropStmt {
+                objects,
+                remove_type,
+                behavior,
+                missing_ok,
+                concurrent,
+            } = from;
+            copy_nodes(objects, &mut to.objects, work);
+            to.remove_type = copied(remove_type);
+            to.behavior = copied(behavior);
+            to.missing_ok = copied(missing_ok);
+            to.concurrent = copied(concurrent);
+        }
+        (NodeRef::TruncateStmt(from), NodeMut::TruncateStmt(to)) => {
+            let protobuf::TruncateStmt {
+                relations,
+                restart_seqs,
+                behavior,
+            } = from;
+            copy_nodes(relations, &mut to.relations, work);
+            to.restart_seqs = copied(restart_seqs);
+            to.behavior = copied(behavior);
+        }
+        (NodeRef::CommentStmt(from), NodeMut::CommentStmt(to)) => {
+            let protobuf::CommentStmt {
+                objtype,
+                object,
+                comment,
+            } = from;
+            to.objtype = copied(objtype);
+            copy_boxed_node(object, &mut to.object, work);
+            to.comment = copied(comment);
+        }
+        (NodeRef::SecLabelStmt(from), NodeMut::SecLabelStmt(to)) => {
+            let protobuf::SecLabelStmt {
+                objtype,
+                object,
+                provider,
+                label,
+            } = from;
+            to.objtype = copied(objtype);
+            copy_boxed_node(object, &mut to.object, work);
+            to.provider = copied(provider);
+            to.label = copied(label);
+        }
+        (NodeRef::DeclareCursorStmt(from), NodeMut::DeclareCursorStmt(to)) => {
+            let protobuf::DeclareCursorStmt {
+                portalname,
+                options,
+                query,
+            } = from;
+            to.portalname = copied(portalname);
+            to.options = copied(options);
+            copy_boxed_node(query, &mut to.query, work);
+        }
+        (NodeRef::ClosePortalStmt(from), NodeMut::ClosePortalStmt(to)) => {
+            let protobuf::ClosePortalStmt { portalname } = from;
+            to.portalname = copied(portalname);
+        }
+        (NodeRef::FetchStmt(from), NodeMut::FetchStmt(to)) => {
+            let protobuf::FetchStmt {
+                direction,
+                how_many,
+                portalname,
+                ismove,
+            } = from;
+            to.direction = copied(direction);
+            to.how_many = copied(how_many);
+            to.portalname = copied(portalname);
+            to.ismove = copied(ismove);
+        }
+        (NodeRef::IndexStmt(from), NodeMut::IndexStmt(to)) => {
+            let protobuf::IndexStmt {
+                idxname,
+                relation,
+                access_method,
+                table_space,
+                index_params,
+                index_including_params,
+                options,
+                where_clause,
+                exclude_op_names,
+                idxcomment,
+                index_oid,
+                old_number,
+                old_create_subid,
+                old_first_relfilelocator_subid,
+                unique,
+                nulls_not_distinct,
+                primary,
+                isconstraint,
+                deferrable,
+                initdeferred,
+                transformed,
+                concurrent,
+                if_not_exists,
+                reset_default_tblspc,
+            } = from;
+            to.idxname = copied(idxname);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.access_method = copied(access_method);
+            to.table_space = copied(table_space);
+            copy_nodes(index_params, &mut to.index_params, work);
+            copy_nodes(index_including_params, &mut to.index_including_params, work);
+            copy_nodes(options, &mut to.options, work);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            copy_nodes(exclude_op_names, &mut to.exclude_op_names, work);
+            to.idxcomment = copied(idxcomment);
+            to.index_oid = copied(index_oid);
+            to.old_number = copied(old_number);
+            to.old_create_subid = copied(old_create_subid);
+            to.old_first_relfilelocator_subid = copied(old_first_relfilelocator_subid);
+            to.unique = copied(unique);
+            to.nulls_not_distinct = copied(nulls_not_distinct);
+            to.primary = copied(primary);
+            to.isconstraint = copied(isconstraint);
+            to.deferrable = copied(deferrable);
+            to.initdeferred = copied(initdeferred);
+            to.transformed = copied(transformed);
+            to.concurrent = copied(concurrent);
+            to.if_not_exists = copied(if_not_exists);
+            to.reset_default_tblspc = copied(reset_default_tblspc);
+        }
+        (NodeRef::CreateStatsStmt(from), NodeMut::CreateStatsStmt(to)) => {
+            let protobuf::CreateStatsStmt {
+                defnames,
+                stat_types,
+                exprs,
+                relations,
+                stxcomment,
+                transformed,
+                if_not_exists,
+            } = from;
+            copy_nodes(defnames, &mut to.defnames, work);
+            copy_nodes(stat_types, &mut to.stat_types, work);
+            copy_nodes(exprs, &mut to.exprs, work);
+            copy_nodes(relations, &mut to.relations, work);
+            to.stxcomment = copied(stxcomment);
+            to.transformed = copied(transformed);
+            to.if_not_exists = copied(if_not_exists);
+        }
+        (NodeRef::StatsElem(from), NodeMut::StatsElem(to)) => {
+            let protobuf::StatsElem { name, expr } = from;
+            to.name = copied(name);
+            copy_boxed_node(expr, &mut to.expr, work);
+        }
+        (NodeRef::AlterStatsStmt(from), NodeMut::AlterStatsStmt(to)) => {
+            let protobuf::AlterStatsStmt {
+                defnames,
+                stxstattarget,
+                missing_ok,
+            } = from;
+            copy_nodes(defnames, &mut to.defnames, work);
+            copy_boxed_node(stxstattarget, &mut to.stxstattarget, work);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::CreateFunctionStmt(from), NodeMut::CreateFunctionStmt(to)) => {
+            let protobuf::CreateFunctionStmt {
+                is_procedure,
+                replace,
+                funcname,
+                parameters,
+                return_type,
+                options,
+                sql_body,
+            } = from;
+            to.is_procedure = copied(is_procedure);
+            to.replace = copied(replace);
+            copy_nodes(funcname, &mut to.funcname, work);
+            copy_nodes(parameters, &mut to.parameters, work);
+            if let Some(n) = return_type {
+                let t = to.return_type.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(options, &mut to.options, work);
+            copy_boxed_node(sql_body, &mut to.sql_body, work);
+        }
+        (NodeRef::FunctionParameter(from), NodeMut::FunctionParameter(to)) => {
+            let protobuf::FunctionParameter {
+                name,
+                arg_type,
+                mode,
+                defexpr,
+            } = from;
+            to.name = copied(name);
+            if let Some(n) = arg_type {
+                let t = to.arg_type.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.mode = copied(mode);
+            copy_boxed_node(defexpr, &mut to.defexpr, work);
+        }
+        (NodeRef::AlterFunctionStmt(from), NodeMut::AlterFunctionStmt(to)) => {
+            let protobuf::AlterFunctionStmt {
+                objtype,
+                func,
+                actions,
+            } = from;
+            to.objtype = copied(objtype);
+            if let Some(n) = func {
+                let t = to.func.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(actions, &mut to.actions, work);
+        }
+        (NodeRef::DoStmt(from), NodeMut::DoStmt(to)) => {
+            let protobuf::DoStmt { args } = from;
+            copy_nodes(args, &mut to.args, work);
+        }
+        (NodeRef::InlineCodeBlock(from), NodeMut::InlineCodeBlock(to)) => {
+            let protobuf::InlineCodeBlock {
+                source_text,
+                lang_oid,
+                lang_is_trusted,
+                atomic,
+            } = from;
+            to.source_text = copied(source_text);
+            to.lang_oid = copied(lang_oid);
+            to.lang_is_trusted = copied(lang_is_trusted);
+            to.atomic = copied(atomic);
+        }
+        (NodeRef::CallStmt(from), NodeMut::CallStmt(to)) => {
+            let protobuf::CallStmt {
+                funccall,
+                funcexpr,
+                outargs,
+            } = from;
+            if let Some(n) = funccall {
+                let t = to.funccall.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = funcexpr {
+                let t = to.funcexpr.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(outargs, &mut to.outargs, work);
+        }
+        (NodeRef::CallContext(from), NodeMut::CallContext(to)) => {
+            let protobuf::CallContext { atomic } = from;
+            to.atomic = copied(atomic);
+        }
+        (NodeRef::RenameStmt(from), NodeMut::RenameStmt(to)) => {
+            let protobuf::RenameStmt {
+                rename_type,
+                relation_type,
+                relation,
+                object,
+                subname,
+                newname,
+                behavior,
+                missing_ok,
+            } = from;
+            to.rename_type = copied(rename_type);
+            to.relation_type = copied(relation_type);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(object, &mut to.object, work);
+            to.subname = copied(subname);
+            to.newname = copied(newname);
+            to.behavior = copied(behavior);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::AlterObjectDependsStmt(from), NodeMut::AlterObjectDependsStmt(to)) => {
+            let protobuf::AlterObjectDependsStmt {
+                object_type,
+                relation,
+                object,
+                extname,
+                remove,
+            } = from;
+            to.object_type = copied(object_type);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(object, &mut to.object, work);
+            if let Some(n) = extname {
+                let t = to.extname.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.remove = copied(remove);
+        }
+        (NodeRef::AlterObjectSchemaStmt(from), NodeMut::AlterObjectSchemaStmt(to)) => {
+            let protobuf::AlterObjectSchemaStmt {
+                object_type,
+                relation,
+                object,
+                newschema,
+                missing_ok,
+            } = from;
+            to.object_type = copied(object_type);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(object, &mut to.object, work);
+            to.newschema = copied(newschema);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::AlterOwnerStmt(from), NodeMut::AlterOwnerStmt(to)) => {
+            let protobuf::AlterOwnerStmt {
+                object_type,
+                relation,
+                object,
+                newowner,
+            } = from;
+            to.object_type = copied(object_type);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(object, &mut to.object, work);
+            if let Some(n) = newowner {
+                let t = to.newowner.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::AlterOperatorStmt(from), NodeMut::AlterOperatorStmt(to)) => {
+            let protobuf::AlterOperatorStmt { opername, options } = from;
+            if let Some(n) = opername {
+                let t = to.opername.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterTypeStmt(from), NodeMut::AlterTypeStmt(to)) => {
+            let protobuf::AlterTypeStmt { type_name, options } = from;
+            copy_nodes(type_name, &mut to.type_name, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::RuleStmt(from), NodeMut::RuleStmt(to)) => {
+            let protobuf::RuleStmt {
+                relation,
+                rulename,
+                where_clause,
+                event,
+                instead,
+                actions,
+                replace,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.rulename = copied(rulename);
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            to.event = copied(event);
+            to.instead = copied(instead);
+            copy_nodes(actions, &mut to.actions, work);
+            to.replace = copied(replace);
+        }
+        (NodeRef::NotifyStmt(from), NodeMut::NotifyStmt(to)) => {
+            let protobuf::NotifyStmt {
+                conditionname,
+                payload,
+            } = from;
+            to.conditionname = copied(conditionname);
+            to.payload = copied(payload);
+        }
+        (NodeRef::ListenStmt(from), NodeMut::ListenStmt(to)) => {
+            let protobuf::ListenStmt { conditionname } = from;
+            to.conditionname = copied(conditionname);
+        }
+        (NodeRef::UnlistenStmt(from), NodeMut::UnlistenStmt(to)) => {
+            let protobuf::UnlistenStmt { conditionname } = from;
+            to.conditionname = copied(conditionname);
+        }
+        (NodeRef::TransactionStmt(from), NodeMut::TransactionStmt(to)) => {
+            let protobuf::TransactionStmt {
+                kind,
+                options,
+                savepoint_name,
+                gid,
+                chain,
+                location,
+            } = from;
+            to.kind = copied(kind);
+            copy_nodes(options, &mut to.options, work);
+            to.savepoint_name = copied(savepoint_name);
+            to.gid = copied(gid);
+            to.chain = copied(chain);
+            to.location = copied(location);
+        }
+        (NodeRef::CompositeTypeStmt(from), NodeMut::CompositeTypeStmt(to)) => {
+            let protobuf::CompositeTypeStmt {
+                typevar,
+                coldeflist,
+            } = from;
+            if let Some(n) = typevar {
+                let t = to.typevar.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(coldeflist, &mut to.coldeflist, work);
+        }
+        (NodeRef::CreateEnumStmt(from), NodeMut::CreateEnumStmt(to)) => {
+            let protobuf::CreateEnumStmt { type_name, vals } = from;
+            copy_nodes(type_name, &mut to.type_name, work);
+            copy_nodes(vals, &mut to.vals, work);
+        }
+        (NodeRef::CreateRangeStmt(from), NodeMut::CreateRangeStmt(to)) => {
+            let protobuf::CreateRangeStmt { type_name, params } = from;
+            copy_nodes(type_name, &mut to.type_name, work);
+            copy_nodes(params, &mut to.params, work);
+        }
+        (NodeRef::AlterEnumStmt(from), NodeMut::AlterEnumStmt(to)) => {
+            let protobuf::AlterEnumStmt {
+                type_name,
+                old_val,
+                new_val,
+                new_val_neighbor,
+                new_val_is_after,
+                skip_if_new_val_exists,
+            } = from;
+            copy_nodes(type_name, &mut to.type_name, work);
+            to.old_val = copied(old_val);
+            to.new_val = copied(new_val);
+            to.new_val_neighbor = copied(new_val_neighbor);
+            to.new_val_is_after = copied(new_val_is_after);
+            to.skip_if_new_val_exists = copied(skip_if_new_val_exists);
+        }
+        (NodeRef::ViewStmt(from), NodeMut::ViewStmt(to)) => {
+            let protobuf::ViewStmt {
+                view,
+                aliases,
+                query,
+                replace,
+                options,
+                with_check_option,
+            } = from;
+            if let Some(n) = view {
+                let t = to.view.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_nodes(aliases, &mut to.aliases, work);
+            copy_boxed_node(query, &mut to.query, work);
+            to.replace = copied(replace);
+            copy_nodes(options, &mut to.options, work);
+            to.with_check_option = copied(with_check_option);
+        }
+        (NodeRef::LoadStmt(from), NodeMut::LoadStmt(to)) => {
+            let protobuf::LoadStmt { filename } = from;
+            to.filename = copied(filename);
+        }
+        (NodeRef::CreatedbStmt(from), NodeMut::CreatedbStmt(to)) => {
+            let protobuf::CreatedbStmt { dbname, options } = from;
+            to.dbname = copied(dbname);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterDatabaseStmt(from), NodeMut::AlterDatabaseStmt(to)) => {
+            let protobuf::AlterDatabaseStmt { dbname, options } = from;
+            to.dbname = copied(dbname);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (
+            NodeRef::AlterDatabaseRefreshCollStmt(from),
+            NodeMut::AlterDatabaseRefreshCollStmt(to),
+        ) => {
+            let protobuf::AlterDatabaseRefreshCollStmt { dbname } = from;
+            to.dbname = copied(dbname);
+        }
+        (NodeRef::AlterDatabaseSetStmt(from), NodeMut::AlterDatabaseSetStmt(to)) => {
+            let protobuf::AlterDatabaseSetStmt { dbname, setstmt } = from;
+            to.dbname = copied(dbname);
+            if let Some(n) = setstmt {
+                let t = to.setstmt.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::DropdbStmt(from), NodeMut::DropdbStmt(to)) => {
+            let protobuf::DropdbStmt {
+                dbname,
+                missing_ok,
+                options,
+            } = from;
+            to.dbname = copied(dbname);
+            to.missing_ok = copied(missing_ok);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterSystemStmt(from), NodeMut::AlterSystemStmt(to)) => {
+            let protobuf::AlterSystemStmt { setstmt } = from;
+            if let Some(n) = setstmt {
+                let t = to.setstmt.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::ClusterStmt(from), NodeMut::ClusterStmt(to)) => {
+            let protobuf::ClusterStmt {
+                relation,
+                indexname,
+                params,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.indexname = copied(indexname);
+            copy_nodes(params, &mut to.params, work);
+        }
+        (NodeRef::VacuumStmt(from), NodeMut::VacuumStmt(to)) => {
+            let protobuf::VacuumStmt {
+                options,
+                rels,
+                is_vacuumcmd,
+            } = from;
+            copy_nodes(options, &mut to.options, work);
+            copy_nodes(rels, &mut to.rels, work);
+            to.is_vacuumcmd = copied(is_vacuumcmd);
+        }
+        (NodeRef::VacuumRelation(from), NodeMut::VacuumRelation(to)) => {
+            let protobuf::VacuumRelation {
+                relation,
+                oid,
+                va_cols,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.oid = copied(oid);
+            copy_nodes(va_cols, &mut to.va_cols, work);
+        }
+        (NodeRef::ExplainStmt(from), NodeMut::ExplainStmt(to)) => {
+            let protobuf::ExplainStmt { query, options } = from;
+            copy_boxed_node(query, &mut to.query, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::CreateTableAsStmt(from), NodeMut::CreateTableAsStmt(to)) => {
+            let protobuf::CreateTableAsStmt {
+                query,
+                into,
+                objtype,
+                is_select_into,
+                if_not_exists,
+            } = from;
+            copy_boxed_node(query, &mut to.query, work);
+            if let Some(n) = into {
+                let t = to.into.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.objtype = copied(objtype);
+            to.is_select_into = copied(is_select_into);
+            to.if_not_exists = copied(if_not_exists);
+        }
+        (NodeRef::RefreshMatViewStmt(from), NodeMut::RefreshMatViewStmt(to)) => {
+            let protobuf::RefreshMatViewStmt {
+                concurrent,
+                skip_data,
+                relation,
+            } = from;
+            to.concurrent = copied(concurrent);
+            to.skip_data = copied(skip_data);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::CheckPointStmt(_), NodeMut::CheckPointStmt(_)) => {}
+        (NodeRef::DiscardStmt(from), NodeMut::DiscardStmt(to)) => {
+            let protobuf::DiscardStmt { target } = from;
+            to.target = copied(target);
+        }
+        (NodeRef::LockStmt(from), NodeMut::LockStmt(to)) => {
+            let protobuf::LockStmt {
+                relations,
+                mode,
+                nowait,
+            } = from;
+            copy_nodes(relations, &mut to.relations, work);
+            to.mode = copied(mode);
+            to.nowait = copied(nowait);
+        }
+        (NodeRef::ConstraintsSetStmt(from), NodeMut::ConstraintsSetStmt(to)) => {
+            let protobuf::ConstraintsSetStmt {
+                constraints,
+                deferred,
+            } = from;
+            copy_nodes(constraints, &mut to.constraints, work);
+            to.deferred = copied(deferred);
+        }
+        (NodeRef::ReindexStmt(from), NodeMut::ReindexStmt(to)) => {
+            let protobuf::ReindexStmt {
+                kind,
+                relation,
+                name,
+                params,
+            } = from;
+            to.kind = copied(kind);
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.name = copied(name);
+            copy_nodes(params, &mut to.params, work);
+        }
+        (NodeRef::CreateConversionStmt(from), NodeMut::CreateConversionStmt(to)) => {
+            let protobuf::CreateConversionStmt {
+                conversion_name,
+                for_encoding_name,
+                to_encoding_name,
+                func_name,
+                def,
+            } = from;
+            copy_nodes(conversion_name, &mut to.conversion_name, work);
+            to.for_encoding_name = copied(for_encoding_name);
+            to.to_encoding_name = copied(to_encoding_name);
+            copy_nodes(func_name, &mut to.func_name, work);
+            to.def = copied(def);
+        }
+        (NodeRef::CreateCastStmt(from), NodeMut::CreateCastStmt(to)) => {
+            let protobuf::CreateCastStmt {
+                sourcetype,
+                targettype,
+                func,
+                context,
+                inout,
+            } = from;
+            if let Some(n) = sourcetype {
+                let t = to.sourcetype.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = targettype {
+                let t = to.targettype.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = func {
+                let t = to.func.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.context = copied(context);
+            to.inout = copied(inout);
+        }
+        (NodeRef::CreateTransformStmt(from), NodeMut::CreateTransformStmt(to)) => {
+            let protobuf::CreateTransformStmt {
+                replace,
+                type_name,
+                lang,
+                fromsql,
+                tosql,
+            } = from;
+            to.replace = copied(replace);
+            if let Some(n) = type_name {
+                let t = to.type_name.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.lang = copied(lang);
+            if let Some(n) = fromsql {
+                let t = to.fromsql.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            if let Some(n) = tosql {
+                let t = to.tosql.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::PrepareStmt(from), NodeMut::PrepareStmt(to)) => {
+            let protobuf::PrepareStmt {
+                name,
+                argtypes,
+                query,
+            } = from;
+            to.name = copied(name);
+            copy_nodes(argtypes, &mut to.argtypes, work);
+            copy_boxed_node(query, &mut to.query, work);
+        }
+        (NodeRef::ExecuteStmt(from), NodeMut::ExecuteStmt(to)) => {
+            let protobuf::ExecuteStmt { name, params } = from;
+            to.name = copied(name);
+            copy_nodes(params, &mut to.params, work);
+        }
+        (NodeRef::DeallocateStmt(from), NodeMut::DeallocateStmt(to)) => {
+            let protobuf::DeallocateStmt {
+                name,
+                isall,
+                location,
+            } = from;
+            to.name = copied(name);
+            to.isall = copied(isall);
+            to.location = copied(location);
+        }
+        (NodeRef::DropOwnedStmt(from), NodeMut::DropOwnedStmt(to)) => {
+            let protobuf::DropOwnedStmt { roles, behavior } = from;
+            copy_nodes(roles, &mut to.roles, work);
+            to.behavior = copied(behavior);
+        }
+        (NodeRef::ReassignOwnedStmt(from), NodeMut::ReassignOwnedStmt(to)) => {
+            let protobuf::ReassignOwnedStmt { roles, newrole } = from;
+            copy_nodes(roles, &mut to.roles, work);
+            if let Some(n) = newrole {
+                let t = to.newrole.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+        }
+        (NodeRef::AlterTsdictionaryStmt(from), NodeMut::AlterTsdictionaryStmt(to)) => {
+            let protobuf::AlterTsDictionaryStmt { dictname, options } = from;
+            copy_nodes(dictname, &mut to.dictname, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterTsconfigurationStmt(from), NodeMut::AlterTsconfigurationStmt(to)) => {
+            let protobuf::AlterTsConfigurationStmt {
+                kind,
+                cfgname,
+                tokentype,
+                dicts,
+                r#override,
+                replace,
+                missing_ok,
+            } = from;
+            to.kind = copied(kind);
+            copy_nodes(cfgname, &mut to.cfgname, work);
+            copy_nodes(tokentype, &mut to.tokentype, work);
+            copy_nodes(dicts, &mut to.dicts, work);
+            to.r#override = copied(r#override);
+            to.replace = copied(replace);
+            to.missing_ok = copied(missing_ok);
+        }
+        (NodeRef::PublicationTable(from), NodeMut::PublicationTable(to)) => {
+            let protobuf::PublicationTable {
+                relation,
+                where_clause,
+                columns,
+            } = from;
+            if let Some(n) = relation {
+                let t = to.relation.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            copy_boxed_node(where_clause, &mut to.where_clause, work);
+            copy_nodes(columns, &mut to.columns, work);
+        }
+        (NodeRef::PublicationObjSpec(from), NodeMut::PublicationObjSpec(to)) => {
+            let protobuf::PublicationObjSpec {
+                pubobjtype,
+                name,
+                pubtable,
+                location,
+            } = from;
+            to.pubobjtype = copied(pubobjtype);
+            to.name = copied(name);
+            if let Some(n) = pubtable {
+                let t = to.pubtable.insert(Default::default());
+                work.push((n.to_ref(), t.to_mut()));
+            }
+            to.location = copied(location);
+        }
+        (NodeRef::CreatePublicationStmt(from), NodeMut::CreatePublicationStmt(to)) => {
+            let protobuf::CreatePublicationStmt {
+                pubname,
+                options,
+                pubobjects,
+                for_all_tables,
+            } = from;
+            to.pubname = copied(pubname);
+            copy_nodes(options, &mut to.options, work);
+            copy_nodes(pubobjects, &mut to.pubobjects, work);
+            to.for_all_tables = copied(for_all_tables);
+        }
+        (NodeRef::AlterPublicationStmt(from), NodeMut::AlterPublicationStmt(to)) => {
+            let protobuf::AlterPublicationStmt {
+                pubname,
+                options,
+                pubobjects,
+                for_all_tables,
+                action,
+            } = from;
+            to.pubname = copied(pubname);
+            copy_nodes(options, &mut to.options, work);
+            copy_nodes(pubobjects, &mut to.pubobjects, work);
+            to.for_all_tables = copied(for_all_tables);
+            to.action = copied(action);
+        }
+        (NodeRef::CreateSubscriptionStmt(from), NodeMut::CreateSubscriptionStmt(to)) => {
+            let protobuf::CreateSubscriptionStmt {
+                subname,
+                conninfo,
+                publication,
+                options,
+            } = from;
+            to.subname = copied(subname);
+            to.conninfo = copied(conninfo);
+            copy_nodes(publication, &mut to.publication, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::AlterSubscriptionStmt(from), NodeMut::AlterSubscriptionStmt(to)) => {
+            let protobuf::AlterSubscriptionStmt {
+                kind,
+                subname,
+                conninfo,
+                publication,
+                options,
+            } = from;
+            to.kind = copied(kind);
+            to.subname = copied(subname);
+            to.conninfo = copied(conninfo);
+            copy_nodes(publication, &mut to.publication, work);
+            copy_nodes(options, &mut to.options, work);
+        }
+        (NodeRef::DropSubscriptionStmt(from), NodeMut::DropSubscriptionStmt(to)) => {
+            let protobuf::DropSubscriptionStmt {
+                subname,
+                missing_ok,
+                behavior,
+            } = from;
+            to.subname = copied(subname);
+            to.missing_ok = copied(missing_ok);
+            to.behavior = copied(behavior);
+        }
+        (NodeRef::Integer(from), NodeMut::Integer(to)) => {
+            let protobuf::Integer { ival } = from;
+            to.ival = copied(ival);
+        }
+        (NodeRef::Float(from), NodeMut::Float(to)) => {
+            let protobuf::Float { fval } = from;
+            to.fval = copied(fval);
+        }
+        (NodeRef::Boolean(from), NodeMut::Boolean(to)) => {
+            let protobuf::Boolean { boolval } = from;
+            to.boolval = copied(boolval);
+        }
+        (NodeRef::String(from), NodeMut::String(to)) => {
+            let protobuf::String { sval } = from;
+            to.sval = copied(sval);
+        }
+        (NodeRef::BitString(from), NodeMut::BitString(to)) => {
+            let protobuf::BitString { bsval } = from;
+            to.bsval = copied(bsval);
+        }
+        (NodeRef::List(from), NodeMut::List(to)) => {
+            let protobuf::List { items } = from;
+            copy_nodes(items, &mut to.items, work);
+        }
+        (NodeRef::IntList(from), NodeMut::IntList(to)) => {
+            let protobuf::IntList { items } = from;
+            copy_nodes(items, &mut to.items, work);
+        }
+        (NodeRef::OidList(from), NodeMut::OidList(to)) => {
+            let protobuf::OidList { items } = from;
+            copy_nodes(items, &mut to.items, work);
+        }
+        (NodeRef::AConst(from), NodeMut::AConst(to)) => {
+            let protobuf::AConst {
+                isnull,
+                location,
+                val,
+            } = from;
+            to.isnull = copied(isnull);
+            to.location = copied(location);
+            if let Some(v) = val {
+                match v {
+                    protobuf::a_const::Val::Ival(n) => {
+                        let slot = protobuf::a_const::Val::Ival(Default::default());
+                        let protobuf::a_const::Val::Ival(t) = to.val.insert(slot) else {
+                            unreachable!("the oneof was just set to Ival");
+                        };
+                        work.push((n.to_ref(), t.to_mut()));
+                    }
+                    protobuf::a_const::Val::Fval(n) => {
+                        let slot = protobuf::a_const::Val::Fval(Default::default());
+                        let protobuf::a_const::Val::Fval(t) = to.val.insert(slot) else {
+                            unreachable!("the oneof was just set to Fval");
+                        };
+                        work.push((n.to_ref(), t.to_mut()));
+                    }
+                    protobuf::a_const::Val::Boolval(n) => {
+                        let slot = protobuf::a_const::Val::Boolval(Default::default());
+                        let protobuf::a_const::Val::Boolval(t) = to.val.insert(slot) else {
+                            unreachable!("the oneof was just set to Boolval");
+                        };
+                        work.push((n.to_ref(), t.to_mut()));
+                    }
+                    protobuf::a_const::Val::Sval(n) => {
+                        let slot = protobuf::a_const::Val::Sval(Default::default());
+                        let protobuf::a_const::Val::Sval(t) = to.val.insert(slot) else {
+                            unreachable!("the oneof was just set to Sval");
+                        };
+                        work.push((n.to_ref(), t.to_mut()));
+                    }
+                    protobuf::a_const::Val::Bsval(n) => {
+                        let slot = protobuf::a_const::Val::Bsval(Default::default());
+                        let protobuf::a_const::Val::Bsval(t) = to.val.insert(slot) else {
+                            unreachable!("the oneof was just set to Bsval");
+                        };
+                        work.push((n.to_ref(), t.to_mut()));
+                    }
+                }
+            }
+        }
+        _ => unreachable!("to_enum pairs each message with a shell of its own variant"),
+    }
+}
+
+/// Copy a `Node`: set `to` to an empty message of `from`'s variant and pair
+/// the two on `work`.
+fn copy_node<'a, 'b>(
+    from: &'a protobuf::Node,
+    to: &'b mut protobuf::Node,
+    work: &mut CopyWork<'a, 'b>,
+) {
+    if let Some(n) = &from.node {
+        let n = n.to_ref();
+        work.push((n, to.node.insert(n.shell()).to_mut()));
+    }
+}
+
+/// Copy an optional `Node` field.
+fn copy_boxed_node<'a, 'b>(
+    from: &'a Option<Box<protobuf::Node>>,
+    to: &'b mut Option<Box<protobuf::Node>>,
+    work: &mut CopyWork<'a, 'b>,
+) {
+    if let Some(n) = from {
+        copy_node(n, to.insert(Box::default()), work);
+    }
+}
+
+/// Copy a list of `Node`s.
+fn copy_nodes<'a, 'b>(
+    from: &'a [protobuf::Node],
+    to: &'b mut Vec<protobuf::Node>,
+    work: &mut CopyWork<'a, 'b>,
+) {
+    to.resize_with(from.len(), Default::default);
+    for (n, t) in from.iter().zip(to) {
+        copy_node(n, t, work);
+    }
+}
+
+/// A copy of a value that holds no message.
+fn copied<T: Leaf + Clone>(value: &T) -> T {
+    value.clone()
+}
 
 impl protobuf::Alias {
     /// This message as a [`NodeRef::Alias`].
