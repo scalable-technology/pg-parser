@@ -281,8 +281,20 @@ impl<'a> Render<'a> {
     }
 
     fn cycle_constant(&mut self, node: &'a Node) -> Result<()> {
-        let NodeRef::AConst(value) = node_ref(node)? else {
-            return Err(unsupported("expected CYCLE constant"));
+        let value = match node_ref(node)? {
+            NodeRef::AConst(value) => value,
+            // AexprConst's typed string literals are TypeCasts of a string.
+            NodeRef::TypeCast(cast) => {
+                let arg = cast.arg.as_deref().map(node_ref).transpose()?;
+                let (Some(NodeRef::AConst(arg)), Some(ty)) = (arg, &cast.type_name) else {
+                    return Err(unsupported("expected CYCLE constant"));
+                };
+                let (false, Some(p::a_const::Val::Sval(arg))) = (arg.isnull, &arg.val) else {
+                    return Err(unsupported("typed CYCLE constant"));
+                };
+                return typename::literal(self, ty, &arg.sval);
+            }
+            _ => return Err(unsupported("expected CYCLE constant")),
         };
         // CYCLE takes AexprConst, which has no leading sign production.
         match &value.val {

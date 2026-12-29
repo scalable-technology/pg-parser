@@ -84,12 +84,14 @@ fn target(node: &p::Node) -> Result<&p::ResTarget> {
 
 fn column<'a>(r: &mut Render<'a>, target: &'a p::ResTarget) -> Result<()> {
     r.ident(&target.name)?;
-    for field in &target.indirection {
+    for (i, field) in target.indirection.iter().enumerate() {
         match node_ref(field)? {
             NodeRef::String(field) => {
                 r.text(".");
                 r.ident(&field.sval)?;
             }
+            // The raw grammar's check_indirection allows `.*` only last.
+            NodeRef::AStar(_) if i + 1 == target.indirection.len() => r.text(".*"),
             NodeRef::AIndices(index)
                 if index.is_slice || (index.lidx.is_none() && index.uidx.is_some()) =>
             {

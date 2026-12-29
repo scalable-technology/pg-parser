@@ -29,13 +29,13 @@ context:total unsupported=6
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
 operand:merge-returning unsupported=160
-operand:merge-insert unsupported=82
+operand:merge-insert unsupported=80
 operand:merge-conditions unsupported=160
 operand:merge-subquery-source unsupported=80
 operand:merge-overriding unsupported=80
-operand:merge-with unsupported=289
+operand:merge-with unsupported=184
 operand:merge-only unsupported=0
-operand:total unsupported=851
+operand:total unsupported=744
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:merge-returning unsupported=0

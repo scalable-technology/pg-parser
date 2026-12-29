@@ -58,13 +58,18 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
     {
         return Err(unsupported("inconsistent SELECT flags"));
     }
+    let mut skip_locked = false;
     for lock in &s.locking_clause {
         let NodeRef::LockingClause(lock) = node_ref(lock)? else {
             return Err(unsupported("SELECT locking kind"));
         };
-        if limit == L::WithTies && lock.wait_policy == p::LockWaitPolicy::LockWaitSkip as i32 {
-            return Err(unsupported("WITH TIES with SKIP LOCKED"));
-        }
+        skip_locked |= lock.wait_policy == p::LockWaitPolicy::LockWaitSkip as i32;
+    }
+    // insertSelectOptions rejects SKIP LOCKED only when it is present as WITH
+    // TIES is applied, so locking added outside the parentheses is accepted.
+    let wrap = limit == L::WithTies && skip_locked;
+    if wrap {
+        r.text("(");
     }
     if let Some(w) = &s.with_clause {
         r.reference(w.to_ref());
@@ -239,6 +244,9 @@ fn select<'a>(r: &mut Render<'a>, s: &'a p::SelectStmt) -> Result<()> {
             r.value(count)?;
             r.text(")");
         }
+    }
+    if wrap {
+        r.text(")");
     }
     for lock in &s.locking_clause {
         r.text(" ");

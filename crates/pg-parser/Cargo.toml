@@ -2,7 +2,7 @@
 name = "pg-parser"
 description = "Pure-Rust PostgreSQL 17 SQL and PL/pgSQL parser, lexer, splitter, and deparser"
 # Keep the crate usable when copied outside this workspace.
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/scalable-technology/pg-parser"

@@ -59,27 +59,27 @@ op:total unsupported=6
 
 # Family operand: each of the 2018 operand kinds in each {} slot of the form =
 # slots x 2018 cases per line.
-operand:xmlconcat unsupported=250
-operand:xmlelement unsupported=125
+operand:xmlconcat unsupported=184
+operand:xmlelement unsupported=92
 operand:xmlelement-bare unsupported=0
-operand:xmlelement-attributes unsupported=250
-operand:xmlelement-full unsupported=375
-operand:xmlforest unsupported=250
-operand:xmlparse unsupported=125
-operand:xmlparse-preserve unsupported=126
-operand:xmlparse-strip unsupported=126
-operand:xmlpi unsupported=125
+operand:xmlelement-attributes unsupported=184
+operand:xmlelement-full unsupported=276
+operand:xmlforest unsupported=184
+operand:xmlparse unsupported=92
+operand:xmlparse-preserve unsupported=93
+operand:xmlparse-strip unsupported=93
+operand:xmlpi unsupported=92
 operand:xmlpi-bare unsupported=0
-operand:xmlroot unsupported=250
-operand:xmlroot-no-value unsupported=125
-operand:xmlroot-standalone-no unsupported=250
-operand:xmlroot-standalone-no-value unsupported=125
-operand:xmlserialize unsupported=125
-operand:xmlserialize-indent unsupported=125
-operand:xmlserialize-typmods unsupported=375
-operand:xmlexists unsupported=244
-operand:xmlexists-by-ref unsupported=122
-operand:total unsupported=3493
+operand:xmlroot unsupported=184
+operand:xmlroot-no-value unsupported=92
+operand:xmlroot-standalone-no unsupported=184
+operand:xmlroot-standalone-no-value unsupported=92
+operand:xmlserialize unsupported=92
+operand:xmlserialize-indent unsupported=92
+operand:xmlserialize-typmods unsupported=276
+operand:xmlexists unsupported=178
+operand:xmlexists-by-ref unsupported=89
+operand:total unsupported=2569
 
 # Family kw: each of the 491 kwlist.h keywords after the form, lower and upper case,
 # bare and completed = 1964 cases per line.
