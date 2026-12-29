@@ -30,15 +30,15 @@ context:json-agg-over unsupported=0
 context:total unsupported=0
 
 # Family operand: each kind in each slot of the row (its slot kinds' kinds).
-operand:over-partition-order unsupported=242
+operand:over-partition-order unsupported=206
 operand:window-clause unsupported=64
-operand:frame-rows-between unsupported=160
-operand:frame-range-exclude unsupported=112
-operand:frame-groups unsupported=80
+operand:frame-rows-between unsupported=0
+operand:frame-range-exclude unsupported=76
+operand:frame-groups unsupported=0
 operand:window-existing unsupported=64
-operand:filter-over unsupported=112
-operand:json-agg-over unsupported=340
-operand:total unsupported=1174
+operand:filter-over unsupported=76
+operand:json-agg-over unsupported=228
+operand:total unsupported=714
 
 # Family kw: 491 kwlist.h keywords x 2 spellings x bare/completed = 1964 cases per line.
 kw:over-partition-order unsupported=2
