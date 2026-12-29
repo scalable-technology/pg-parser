@@ -5,7 +5,7 @@ statement splitter, and deparser. It uses `#![forbid(unsafe_code)]` and has
 zero C dependencies.
 
 - Minimum supported Rust version (MSRV) is **1.83** for the library.
-- The [dependency allowlist](https://github.com/tyrauber/pg-parser/blob/main/ci/pg-parser-deps.txt) has exactly **10 crates**
+- The [dependency allowlist](https://github.com/scalable-technology/pg-parser/blob/main/ci/pg-parser-deps.txt) has exactly **10 crates**
   with all features, including `pg-parser` itself.
 - Builds natively for `wasm32-unknown-unknown` with or without default
   features. The linked, stripped parse-only Wasm module is **1.31 MB raw /
@@ -66,7 +66,7 @@ Treat every parse error as a rejection. Unsupported syntax fails closed with
 `Error::Unsupported`, regardless of whether PostgreSQL accepts the input.
 Deparsing DDL and utility statements also returns `Error::Unsupported`.
 DDL and utility deparsing are planned for v0.2.0. See the
-[security policy](https://github.com/tyrauber/pg-parser/blob/main/SECURITY.md) for guidance on untrusted input.
+[security policy](https://github.com/scalable-technology/pg-parser/blob/main/SECURITY.md) for guidance on untrusted input.
 
 ## PostgreSQL 17.4 parity and benchmarks
 
@@ -80,10 +80,10 @@ parse trees (**5.38×**). The in-repo parse workload measured **5.83×**. On the
 regress workload, scanning reached **128.13 MB/s** versus **30.31 MB/s**. The
 C parser-based splitter was **2.53×** as fast as the Rust parser-based splitter.
 
-See the [full benchmark results](https://github.com/tyrauber/pg-parser/blob/main/docs/BENCHMARKS.md) for workload counts,
+See the [full benchmark results](https://github.com/scalable-technology/pg-parser/blob/main/docs/BENCHMARKS.md) for workload counts,
 latency, throughput, and the Wasm build settings.
 
-See the [repository](https://github.com/tyrauber/pg-parser) for architecture, oracle tests,
+See the [repository](https://github.com/scalable-technology/pg-parser) for architecture, oracle tests,
 and development instructions.
 
 ## License

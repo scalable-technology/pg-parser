@@ -39,5 +39,5 @@ for 100% of oracle-accepted statements in PostgreSQL 17.4's regression suite.
 - A separate differential oracle and fuzz targets compare results with
   libpg_query.
 
-[Unreleased]: https://github.com/tyrauber/pg-parser/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/tyrauber/pg-parser/releases/tag/v0.1.0
+[Unreleased]: https://github.com/scalable-technology/pg-parser/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/scalable-technology/pg-parser/releases/tag/v0.1.0
