@@ -7,10 +7,7 @@ zero C dependencies.
 - Minimum supported Rust version (MSRV) is **1.83** for the library.
 - The [dependency allowlist](ci/pg-parser-deps.txt) has exactly **10 crates**
   with all features, including `pg-parser` itself.
-- Builds natively for `wasm32-unknown-unknown` with or without default
-  features. The linked, stripped parse-only Wasm module is **1.31 MB raw /
-  334 KB gzipped** with default features (1,311,683 / 334,161 bytes).
-  Without default features it is 1,312,575 / 334,611 bytes.
+- Builds natively for `wasm32-unknown-unknown` with or without default features.
 
 ## Usage
 
@@ -19,9 +16,22 @@ zero C dependencies.
 pg-parser = "0.1"
 ```
 
-The default `serde` feature enables serialization for the SQL tree. Set
-`default-features = false` to build without serde. The public parsing and
-inspection functions work with either feature set.
+The default build enables three Cargo features.
+
+- `serde` enables serialization and deserialization for SQL trees and tokens.
+- `deparse` enables SQL rendering functions and methods.
+- `plpgsql` enables the PL/pgSQL routine parser and its JSON output.
+
+Set `default-features = false` for SQL parsing, scanning, splitting, tree
+inspection, and compatibility helpers. Add back features as needed.
+For example, this enables SQL rendering on its own.
+
+```toml
+[dependencies]
+pg-parser = { version = "0.1", default-features = false, features = ["deparse"] }
+```
+
+The following example uses the `deparse` feature.
 
 ```rust
 use pg_parser::{normalize, parse, split_with_parser};

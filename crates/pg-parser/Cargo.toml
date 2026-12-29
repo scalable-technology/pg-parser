@@ -11,7 +11,7 @@ authors = ["Scalable Technology, Inc. <developer@scalable.technology>"]
 keywords = ["postgresql", "postgres", "sql", "parser", "plpgsql"]
 categories = ["parsing", "database"]
 readme = "README.md"
-# The lowest Rust that builds the library, both feature sets (checked in CI).
+# The lowest Rust that builds the library (checked in CI).
 # The crate's own unit tests need a newer compiler.
 rust-version = "1.83"
 # Ship only the library. LICENSE and THIRD_PARTY_NOTICES.md are copies of the
@@ -19,8 +19,10 @@ rust-version = "1.83"
 include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [features]
-default = ["serde"]
+default = ["serde", "deparse", "plpgsql"]
 serde = ["dep:serde"]
+deparse = []
+plpgsql = []
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"], optional = true }

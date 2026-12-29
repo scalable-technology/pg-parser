@@ -479,6 +479,7 @@ impl<'a> Parser<'a> {
     /// Parse `PLpgSQL_Expr` after the synthetic leading `SELECT` token.
     /// Rejects `INTO`, set operations, and `FOR <lock>` before
     /// `LIMIT`/`OFFSET`/`FETCH`.
+    #[cfg(feature = "plpgsql")]
     #[inline(never)]
     pub(super) fn parse_plpgsql_expr_body(&mut self) -> Result<()> {
         let mut simple = self.read_simple_select();

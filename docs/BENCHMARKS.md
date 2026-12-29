@@ -144,13 +144,19 @@ The release build uses `opt-level = "s"`, LTO, and symbol stripping. The module
 exports `parse(ptr, len)`, which accepts UTF-8 SQL in linear memory and returns
 the statement count or `-1` on error. The sizes cover this parse-only interface.
 
-| `pg-parser` features | Raw `.wasm` bytes | `gzip -9` bytes |
+| `pg-parser` features | Raw `.wasm` bytes | `gzip -9 -n` bytes |
 | --- | ---: | ---: |
-| Default (`serde`) | 1,311,683 | 334,161 |
-| `--no-default-features` | 1,312,575 | 334,611 |
+| Default (`serde,deparse,plpgsql`) | 1,290,180 | 337,376 |
+| `--no-default-features` | 1,382,101 | 345,234 |
+| `--no-default-features --features deparse` | 1,352,977 | 341,907 |
 
-Run from the repository root with Python 3 and gzip. The script builds both
-variants in a temporary directory under `/tmp` and removes it on exit.
+The default profile produced the smallest artifact with rustc 1.100.0
+(`0ef1bc386`). The parse-only interface lets the linker discard unused
+code. Measure the exports and feature profile your application uses to
+determine its linked size.
+
+Run from the repository root with Python 3 and gzip. The script builds all
+three profiles in a temporary directory under `/tmp` and removes it on exit.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -175,8 +181,8 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [features]
-default = ["serde"]
-serde = ["pg-parser/serde"]
+default = ["pg-parser/default"]
+deparse = ["pg-parser/deparse"]
 
 [dependencies]
 pg-parser = {{ path = {pg_parser_crate}, default-features = false }}
@@ -203,18 +209,24 @@ pub unsafe extern "C" fn parse(ptr: *const u8, len: usize) -> i32 {
 }
 """)
     env = os.environ.copy()
+    env.pop("CARGO_TARGET_DIR", None)
     env.pop("DOCS_RS", None)
     env.pop("RUSTC_WRAPPER", None)
     target = root / "target.noindex"
-    env["CARGO_TARGET_DIR"] = str(target)
+    env.update(RUSTC_WRAPPER="", CARGO_TARGET_DIR=str(target))
     wasm = target / "wasm32-unknown-unknown/release/pg_parser_wasm_size.wasm"
-    for features in ([], ["--no-default-features"]):
+    profiles = (
+        ("default", []),
+        ("no default features", ["--no-default-features"]),
+        ("deparse only", ["--no-default-features", "--features", "deparse"]),
+    )
+    for profile, features in profiles:
         subprocess.run(
             ["cargo", "build", "--release", "--target", "wasm32-unknown-unknown", *features],
             cwd=root, env=env, check=True,
         )
         with wasm.open("rb") as module:
             compressed = subprocess.check_output(["gzip", "-9", "-n"], stdin=module)
-        print(features or "default", wasm.stat().st_size, len(compressed), flush=True)
+        print(profile, wasm.stat().st_size, len(compressed), flush=True)
 PY
 ```

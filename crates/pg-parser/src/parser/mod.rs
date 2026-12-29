@@ -123,8 +123,8 @@ use crate::PG_VERSION_NUM;
 ///
 /// [`protobuf`](Self::protobuf) is the `pg_query.proto` tree, equal to
 /// `pg_query::parse(sql)?.protobuf`, so `parse(sql)?.protobuf.stmts` reads
-/// the same as with pg_query. Render it back to SQL with
-/// [`deparse`](Self::deparse) (Unsupported until Milestone 6).
+/// the same as with pg_query. When the `deparse` feature is enabled (the
+/// default), render it back to SQL with `ParseResult::deparse`.
 ///
 /// Use [`ParseResult::new`] to wrap an existing tree. Code outside this crate
 /// cannot build the non-exhaustive struct with a literal:
@@ -396,6 +396,7 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
 /// Unlike top-level `SELECT`, this rejects `INTO`, set operations
 /// (`UNION`/`INTERSECT`/`EXCEPT`), and `FOR <lock>` before
 /// `LIMIT`/`OFFSET`/`FETCH`.
+#[cfg(feature = "plpgsql")]
 pub(crate) fn parse_plpgsql_expr(sql: &str) -> Result<()> {
     let wrapped = format!("SELECT {sql}");
     crate::input::reject_nul(&wrapped)?;
