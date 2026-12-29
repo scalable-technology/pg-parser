@@ -120,14 +120,6 @@ pub enum Bucket {
     /// deep input, or (see [`depth_evidence`]) both reject and pg-parser,
     /// unbounded, rejects too.
     Depth,
-    /// Parse and the checks built on it: the one known parity gap, report
-    /// jtlkpl. The oracle accepts
-    /// a shallow tree, pg-parser hits `max_depth`, pg-parser unbounded
-    /// returns exactly the oracle's tree, and the input has the known shape:
-    /// a run of more than `max_depth` prefix signs on a numeric constant
-    /// ([`sign_run`]), `- - ... - 1`. gram.y folds each minus into the
-    /// constant. Any other premature depth limit is a `Mismatch`.
-    KnownGap,
     /// Deparse only: the oracle rejects the input or it holds a statement
     /// other than SELECT, INSERT, UPDATE, DELETE or MERGE, so there is no
     /// tree in the deparser's scope.
@@ -144,13 +136,12 @@ pub enum Bucket {
 }
 
 impl Bucket {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 11;
     pub const NAMES: [&'static str; Self::COUNT] = [
         "equal",
         "rejected",
         "unsupported",
         "depth",
-        "known-gap",
         "not-candidate",
         "oracle-abort",
         "invalid-utf8",
@@ -293,13 +284,11 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
                 };
             }
             // The outer SQL is parsed first: a depth limit that parse's own
-            // check proves (`Depth`, or the known gap) is that bucket here.
-            // A depth limit inside a PL/pgSQL body gets no such pass.
+            // check proves (`Depth`) is that bucket here. A depth limit
+            // inside a PL/pgSQL body gets no such pass.
             if let Err(pg_parser::Error::RecursionLimit { .. }) = pure {
-                if let Ok(bucket @ (Bucket::Depth | Bucket::KnownGap)) =
-                    check_inner(Check::Parse, sql)
-                {
-                    return Ok(bucket);
+                if let Ok(Bucket::Depth) = check_inner(Check::Parse, sql) {
+                    return Ok(Bucket::Depth);
                 }
             }
             match crate::diff_plpgsql(sql) {
@@ -350,7 +339,7 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
 /// the rest. The reference's verdict is its parse error or its refusal of a
 /// NUL byte; any other oracle error has no verdict. `Unsupported` is a counted
 /// gap, never a pass. A depth limit is no verdict of its own: parse of the
-/// same input must prove it (`Depth`, the known gap) or find a counted gap.
+/// same input must prove it (`Depth`) or find a counted gap.
 ///
 /// A NUL byte never reaches the oracle: C cannot take it, and
 /// `pg_query::normalize` 6.1.1 panics on it (`CString::new(..).unwrap()`)
@@ -380,7 +369,7 @@ fn check_compat<T: PartialEq + fmt::Debug>(
     match (oracle, pure(sql)) {
         (_, Err(E::Unsupported { .. })) => Ok(Bucket::Unsupported),
         (oracle, Err(pe @ E::RecursionLimit { .. })) => match check_inner(Check::Parse, sql) {
-            Ok(bucket @ (Bucket::Depth | Bucket::KnownGap | Bucket::Unsupported)) => Ok(bucket),
+            Ok(bucket @ (Bucket::Depth | Bucket::Unsupported)) => Ok(bucket),
             Ok(bucket) => fail(
                 Bucket::Mismatch,
                 format!(
@@ -465,7 +454,7 @@ fn check_split_parser(sql: &str) -> Result<Bucket, Failure> {
         ),
         // pg-parser rejects what the oracle splits: parse's buckets decide,
         // statement by statement, whether that is allowed (`Unsupported`,
-        // proven `Depth`, the known gap) or a failure.
+        // proven `Depth`) or a failure.
         (Ok(statements), Err(pe)) => {
             let mut allowed = None;
             for statement in statements {
@@ -500,9 +489,14 @@ fn check_split_parser(sql: &str) -> Result<Bucket, Failure> {
 /// - the oracle rejects and unbounded pg-parser accepts: a fail-open that the
 ///   bound was hiding.
 /// - the oracle accepts and unbounded pg-parser returns its exact tree:
-///   [`Bucket::KnownGap`] only when [`sign_run`] finds the known shape.
-///   Without it, the bound fired too early: a mismatch. Any other result
-///   stays a mismatch.
+///   [`Bucket::Depth`] only when the brackets, the tree and the minus runs
+///   together are deeper than `max_depth` (report afcwg8: `(` x256 around
+///   `~1` is 256 bracket levels and one prefix operator level, in a tree 4
+///   Nodes deep). Each bracket opens a level, a run of prefix minus folded
+///   into a constant opens one per [`SIGNS_PER_LEVEL`] ([`minus_levels`]),
+///   and each other level pg-parser opens (a prefix operator, a nested
+///   statement) is under a Node of the tree. Within that sum, the bound
+///   fired too early: a mismatch. Any other result stays a mismatch.
 fn depth_evidence(
     sql: &str,
     oracle: &Result<pg_query::protobuf::ParseResult, pg_query::Error>,
@@ -534,14 +528,22 @@ fn depth_evidence(
         (Ok(tree), Ok(pure)) => match crate::compare_trees(&pure, tree) {
             Ok(()) => {
                 let max = pg_parser::ParserOptions::default().max_depth;
-                let run = sign_run(sql);
-                if run > max {
-                    Ok(Bucket::KnownGap)
+                let brackets = match crate::bracket_depth(sql) {
+                    Ok(brackets) => brackets,
+                    Err(e) => return fail(Bucket::OracleError, format!("bracket depth: {e}")),
+                };
+                let nodes = match crate::node_depth(tree) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return fail(Bucket::OracleError, format!("tree depth: {e}")),
+                };
+                let minus = minus_levels(sql);
+                if brackets + nodes + minus > max {
+                    Ok(Bucket::Depth)
                 } else {
                     fail(
                         Bucket::Mismatch,
                         format!(
-                            "premature depth limit: unbounded, pg_parser returns the oracle's tree, and the longest prefix sign run on a constant is {run} (not past {max}, so not jtlkpl)"
+                            "premature depth limit: unbounded, pg_parser returns the oracle's tree, and brackets {brackets} deep, a tree {nodes} Nodes deep and {minus} minus levels are not past {max}"
                         ),
                     )
                 }
@@ -552,79 +554,35 @@ fn depth_evidence(
     }
 }
 
-/// The longest run of prefix `-`/`+` tokens that ends on a numeric constant,
-/// in the oracle's tokens: the shape of the known gap (jtlkpl), `- - - 1`.
-/// When the token before a run can end an operand (`1 - - 1`), the run's
-/// first sign is binary and is not counted. Unscannable input has no run.
-fn sign_run(sql: &str) -> usize {
-    use pg_query::protobuf::{KeywordKind, ScanToken, Token};
+/// How many prefix minus tokens in a row share one of pg-parser's nesting
+/// levels: `SIGNS_PER_LEVEL` in pg-parser's parser/operators.rs (report
+/// jtlkpl), which `tests/fuzz_diff.rs` pins.
+pub const SIGNS_PER_LEVEL: usize = 16;
+
+/// The levels pg-parser opens for runs of minus tokens, from the oracle's
+/// tokens with comments left out: one per [`SIGNS_PER_LEVEL`] of each run,
+/// rounded up. It counts a binary minus that heads a run and runs that are
+/// never open at once, so it is at most a few levels high, never low.
+/// Unscannable input has none.
+pub fn minus_levels(sql: &str) -> usize {
+    use pg_query::protobuf::Token;
     let Ok(scanned) = pg_query::scan(sql) else {
         return 0;
     };
-    let is = |token: &ScanToken, kinds: &[Token]| kinds.iter().any(|k| token.token == *k as i32);
-    let sign = |token: &ScanToken| is(token, &[Token::Ascii45, Token::Ascii43]);
-    // Constants, names, `)`, `]`, any keyword that can be a name, and the
-    // reserved keywords that are values.
-    let ends_operand = |token: &ScanToken| {
-        is(
-            token,
-            &[
-                Token::Iconst,
-                Token::Fconst,
-                Token::Sconst,
-                Token::Usconst,
-                Token::Bconst,
-                Token::Xconst,
-                Token::Ident,
-                Token::Uident,
-                Token::Param,
-                Token::Ascii41,
-                Token::Ascii93,
-                Token::NullP,
-                Token::TrueP,
-                Token::FalseP,
-                Token::EndP,
-                Token::CurrentCatalog,
-                Token::CurrentDate,
-                Token::CurrentRole,
-                Token::CurrentTime,
-                Token::CurrentTimestamp,
-                Token::CurrentUser,
-                Token::Localtime,
-                Token::Localtimestamp,
-                Token::SessionUser,
-                Token::User,
-            ],
-        ) || !matches!(
-            token.keyword_kind(),
-            KeywordKind::NoKeyword | KeywordKind::ReservedKeyword
-        )
-    };
-    let tokens: Vec<_> = scanned
-        .tokens
-        .iter()
-        .filter(|token| !is(token, &[Token::SqlComment, Token::CComment]))
-        .collect();
-    let mut longest = 0;
-    let mut i = 0;
-    while i < tokens.len() {
-        if !sign(tokens[i]) {
-            i += 1;
+    let is = |token: &pg_query::protobuf::ScanToken, kind: Token| token.token == kind as i32;
+    let (mut levels, mut run) = (0, 0usize);
+    for token in &scanned.tokens {
+        if is(token, Token::SqlComment) || is(token, Token::CComment) {
             continue;
         }
-        let start = i;
-        while tokens.get(i).is_some_and(|token| sign(token)) {
-            i += 1;
+        if is(token, Token::Ascii45) {
+            run += 1;
+            continue;
         }
-        let binary = start > 0 && ends_operand(tokens[start - 1]);
-        if tokens
-            .get(i)
-            .is_some_and(|token| is(token, &[Token::Iconst, Token::Fconst]))
-        {
-            longest = longest.max(i - start - usize::from(binary));
-        }
+        levels += run.div_ceil(SIGNS_PER_LEVEL);
+        run = 0;
     }
-    longest
+    levels + run.div_ceil(SIGNS_PER_LEVEL)
 }
 
 /// Whether `pg_query::parse_plpgsql(sql)` would abort the process. The

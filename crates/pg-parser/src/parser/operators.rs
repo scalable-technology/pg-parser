@@ -62,8 +62,10 @@
 //!
 //! **Depth.** A prefix operator opens a nesting level ([`Parser::enter`])
 //! and closes it when it is reduced, as a `(` does: PostgreSQL's parser
-//! stack holds each one, so `- - ... - 1` and `~ ~ ... ~ a` are bounded
-//! like `((...(1)))`. An
+//! stack holds each one, so `~ ~ ... ~ a` is bounded like `((...(1)))`.
+//! A run of prefix minus tokens opens one level per [`SIGNS_PER_LEVEL`]
+//! (report jtlkpl): gram.y folds each into a numeric constant, so
+//! `- - ... - 1` stays a shallow tree that PostgreSQL accepts. An
 //! `A_Expr` is one node higher than its tallest operand
 //! ([`Parser::height`]), and one higher than `max_depth` is
 //! [`Error::RecursionLimit`] at its operator token. So `1 + 1 + ...` past
@@ -474,6 +476,9 @@ struct Pending<'a> {
     rank: usize,
     /// The byte offset of its token: the `A_Expr`'s location.
     offset: usize,
+    /// A prefix minus token: its place in the run of them on top of the
+    /// stack, from 1 ([`SIGNS_PER_LEVEL`]). 0 for every other operator.
+    signs: usize,
 }
 
 impl<'a> Pending<'a> {
@@ -484,9 +489,29 @@ impl<'a> Pending<'a> {
             prefix,
             rank,
             offset,
+            signs: 0,
         })
     }
+
+    /// It opened a nesting level ([`Parser::enter`]), which its reduction
+    /// closes: every prefix operator but the minus tokens of a run past
+    /// the first of each [`SIGNS_PER_LEVEL`].
+    fn opened_level(&self) -> bool {
+        self.prefix && self.signs.saturating_sub(1) % SIGNS_PER_LEVEL == 0
+    }
 }
+
+/// How many prefix minus tokens in a row share one nesting level (report
+/// jtlkpl). gram.y's `doNegate` folds a minus into a numeric constant, so
+/// PostgreSQL accepts `- - ... - 1` with 9995 of them (then its parser
+/// stack, `YYMAXDEPTH` 10000, is "memory exhausted"), and the tree stays 3
+/// Nodes deep. The run waits on the heap stack, never on the call stack, so
+/// a level per minus bounds nothing but the run itself, at `max_depth`. One
+/// level per 16 bounds it at 4096 (for the default 256): a minus that does
+/// not fold is an `A_Expr` and its tree height is bounded as any other, and
+/// 16 parser stack entries a level keeps every input this parser accepts
+/// well inside PostgreSQL's 10000.
+const SIGNS_PER_LEVEL: usize = 16;
 
 /// The state of one [`Parser::parse_expr`], on the heap: the operands read,
 /// each with its height, and the operators not reduced yet.
@@ -971,9 +996,26 @@ impl<'a> Parser<'a> {
             }
             (OpName::Not, "NOT")
         } else if let Some((name, symbol)) = prefix_operator(self.sql, token) {
-            self.enter(token)?;
+            let signs = match ops.pending.last() {
+                _ if name != "-" => 0,
+                Some(
+                    below @ Pending {
+                        prefix: true,
+                        name: OpName::Token("-"),
+                        ..
+                    },
+                ) => below.signs + 1,
+                _ => 1,
+            };
+            if signs.saturating_sub(1) % SIGNS_PER_LEVEL == 0 {
+                self.enter(token)?;
+            }
             self.bump();
-            (OpName::Token(name), symbol)
+            let op = Pending::new(OpName::Token(name), symbol, true, token.span.start)
+                .ok_or_else(|| internal(token.span.start, "a prefix rule has no precedence"))?;
+            ops.pending.push(Pending { signs, ..op });
+            ops.more = true;
+            return Ok(());
         } else {
             // b_expr has no DEFAULT: `a_expr: DEFAULT` is an a_expr rule,
             // not a c_expr, so in a lower bound it starts no operand (the
@@ -1249,6 +1291,7 @@ impl<'a> Parser<'a> {
                 ops.pending.push(Pending {
                     name,
                     prefix: false,
+                    signs: 0,
                     rank,
                     offset,
                 });
@@ -1271,6 +1314,7 @@ impl<'a> Parser<'a> {
         ops.pending.push(Pending {
             name,
             prefix: false,
+            signs: 0,
             rank,
             offset,
         });
@@ -1340,6 +1384,7 @@ impl<'a> Parser<'a> {
         ops.pending.push(Pending {
             name: OpName::Pattern(pattern),
             prefix: false,
+            signs: 0,
             rank,
             offset: token.span.start,
         });
@@ -1442,6 +1487,7 @@ impl<'a> Parser<'a> {
                 lower: true,
             }),
             prefix: false,
+            signs: 0,
             rank,
             offset: token.span.start,
         });
@@ -1589,6 +1635,7 @@ impl<'a> Parser<'a> {
                 element: first,
             }),
             prefix: false,
+            signs: 0,
             rank,
             offset: op.span.start,
         });
@@ -1977,6 +2024,7 @@ impl<'a> Parser<'a> {
                     ops.pending.push(Pending {
                         name: OpName::Distinct(kind),
                         prefix: false,
+                        signs: 0,
                         rank,
                         offset: token.span.start,
                     });
@@ -2128,6 +2176,7 @@ impl<'a> Parser<'a> {
             ops.pending.push(Pending {
                 name: OpName::AtTimeZone,
                 prefix: false,
+                signs: 0,
                 rank,
                 offset,
             });
@@ -2478,7 +2527,9 @@ impl<'a> Parser<'a> {
         };
         let location = offset_i32(op.offset)?;
         let (left, left_height) = if op.prefix {
-            self.leave();
+            if op.opened_level() {
+                self.leave();
+            }
             if matches!(op.name, OpName::Token("-")) && negate(&mut right, location) {
                 ops.operands.push((right, right_height));
                 return Ok(());
@@ -2791,6 +2842,7 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::super::{parse, parse_with_options, ParserOptions};
+    use super::SIGNS_PER_LEVEL;
     use crate::error::Error;
     use crate::protobuf::{
         a_const, node, AConst, AExpr, AExprKind, BoolExpr, BoolExprType, BoolTestType, Boolean,
@@ -6599,12 +6651,30 @@ mod tests {
         // A prefix operator opens a level, and its A_Expr is one higher.
         assert_eq!(limit("SELECT -a", 0), Some(7));
         assert_eq!(limit("SELECT -a", 1), None);
-        assert_eq!(limit("SELECT - -a", 1), Some(9));
+        // A run of minus opens one level per SIGNS_PER_LEVEL (jtlkpl): the
+        // second minus opens none, so the tree bound stops `- -a` at the
+        // outer minus.
+        assert_eq!(limit("SELECT - -a", 1), Some(7));
         assert_eq!(limit("SELECT - -a", 2), None);
         // A folded constant is no node: `- -1` is the constant, height 0,
-        // but each minus still opens a level.
-        assert_eq!(limit("SELECT - -1", 1), Some(9));
-        assert_eq!(limit("SELECT - -1", 2), None);
+        // and its run of two opens one level.
+        assert_eq!(limit("SELECT - -1", 0), Some(7));
+        assert_eq!(limit("SELECT - -1", 1), None);
+        let run = |n: usize| format!("SELECT {}1", "- ".repeat(n));
+        assert_eq!(limit(&run(SIGNS_PER_LEVEL), 1), None);
+        assert_eq!(
+            limit(&run(SIGNS_PER_LEVEL + 1), 1),
+            Some(7 + 2 * SIGNS_PER_LEVEL)
+        );
+        assert_eq!(
+            limit(&run(2 * SIGNS_PER_LEVEL + 1), 2),
+            Some(7 + 4 * SIGNS_PER_LEVEL)
+        );
+        // A `-` that is not a prefix one ends the run: `1 - - 1` has one.
+        assert_eq!(limit("SELECT 1 - - 1", 1), None);
+        // So does any other prefix operator: `- ~ - 1` is three levels.
+        assert_eq!(limit("SELECT - ~ - 1", 2), Some(11));
+        assert_eq!(limit("SELECT - ~ - 1", 3), None);
         // `1 + (-a)`: the minus opens a level inside the operand, and the
         // tree is two high.
         assert_eq!(limit("SELECT 1 + -a", 1), Some(9));
@@ -6806,7 +6876,7 @@ mod tests {
     ///
     /// - `plus_chain`: `1 + 1 + ...`, `n` terms, a left-deep tree;
     /// - `minus_chain`: `- - ... 1`, `n` prefix minus (folded into the
-    ///   constant, so one node, but `n` levels);
+    ///   constant, so one node, and one level per [`SIGNS_PER_LEVEL`]);
     /// - `minus_name_chain`: `- - ... a`, `n` A_Expr nodes;
     /// - `paren_plus`: `(1 + (1 + (...)))`, `n` levels, `n` nodes;
     /// - `minus_paren`: `-(-(...(1)))`, two levels per repeat;
@@ -7122,8 +7192,9 @@ mod tests {
         for (shape, at_bound) in [
             // 257 terms are 256 `+`, 256 high.
             ("plus_chain", max + 1),
-            // 256 minus are 256 levels.
-            ("minus_chain", max),
+            // 4096 minus are 256 levels (jtlkpl), one per SIGNS_PER_LEVEL.
+            ("minus_chain", max * SIGNS_PER_LEVEL),
+            // 256 minus are 256 nodes.
             ("minus_name_chain", max),
             // 256 levels, 256 nodes.
             ("paren_plus", max),
@@ -7252,14 +7323,14 @@ mod tests {
             }
         }
         // The 10^5-term chain stops at its 257th `+`; the 10^5 minus chain
-        // at its 257th minus.
+        // at its 4097th minus, the first of its 257th level.
         assert_eq!(
             outcome_in_child("plus_chain 100000"),
             limit_at(7 + 4 * max + 2)
         );
         assert_eq!(
             outcome_in_child("minus_chain 100000"),
-            limit_at(7 + 2 * max)
+            limit_at(7 + 2 * max * SIGNS_PER_LEVEL)
         );
         // The 10^5 prefix Op chain stops at its 257th `~`; the `||` chain
         // at its 257th `||`.

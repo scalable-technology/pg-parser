@@ -53,20 +53,20 @@ fn assert_clean(cases: usize, failed: &[String]) {
 }
 
 /// The campaign's coverage ratchet, per check: at least this many inputs both
-/// accept and compare `Equal`, and at most this many are `Unsupported` or
-/// `KnownGap`. Losing an accepted comparison to a gap, the known gap or a
-/// mutual rejection fails the run. When pg-parser gains coverage, tighten the
+/// accept and compare `Equal`, and at most this many are `Unsupported`.
+/// Losing an accepted comparison to a gap or a mutual rejection fails the
+/// run. When pg-parser gains coverage, tighten the
 /// numbers to the new table. A corpus or generator change re-baselines them,
 /// with the old and new table in the commit message.
-const RATCHET: [(Check, u64, u64, u64); 8] = [
-    (Check::Scan, 515, 0, 0),
-    (Check::SplitScanner, 522, 0, 0),
-    (Check::SplitParser, 197, 35, 0),
-    (Check::Parse, 185, 22, 1),
-    (Check::Plpgsql, 181, 9, 0),
-    (Check::Deparse, 178, 0, 0),
-    (Check::Normalize, 205, 32, 1),
-    (Check::Fingerprint, 195, 34, 5),
+const RATCHET: [(Check, u64, u64); 8] = [
+    (Check::Scan, 515, 0),
+    (Check::SplitScanner, 522, 0),
+    (Check::SplitParser, 197, 35),
+    (Check::Parse, 186, 22),
+    (Check::Plpgsql, 181, 9),
+    (Check::Deparse, 178, 0),
+    (Check::Normalize, 206, 32),
+    (Check::Fingerprint, 200, 34),
 ];
 
 #[test]
@@ -78,7 +78,7 @@ fn five_thousand_differential_mutations() {
     let table = stats.table(start.elapsed());
     println!("{table}");
     assert!(findings.is_empty(), "{}", findings.report(DEFAULT_SEED));
-    for (check, equal, unsupported, known_gap) in RATCHET {
+    for (check, equal, unsupported) in RATCHET {
         let row = &stats.buckets[check as usize];
         let name = check.name();
         assert_eq!(row.iter().sum::<u64>(), 626, "{name}\n{table}");
@@ -89,10 +89,6 @@ fn five_thousand_differential_mutations() {
         assert!(
             row[Bucket::Unsupported as usize] <= unsupported,
             "{name}: unsupported rose above {unsupported}\n{table}"
-        );
-        assert!(
-            row[Bucket::KnownGap as usize] <= known_gap,
-            "{name}: known-gap rose above {known_gap}\n{table}"
         );
     }
 }
@@ -590,76 +586,168 @@ fn oracle_abort_guard_is_exact() {
     }
 }
 
-/// `- - ... - 1`: PG17 folds every minus into the constant and accepts any
-/// count, pg-parser charges one `max_depth` level for each (report jtlkpl).
-/// When that is fixed this test fails: remove it and [`Bucket::KnownGap`].
+/// `- - ... - 1` (report jtlkpl): PG17's `doNegate` folds every minus into
+/// the constant, so the tree is 3 Nodes deep; pg-parser opens one level per
+/// `SIGNS_PER_LEVEL` minus and returns the same tree, past `max_depth`
+/// minus and in the mixed `- ... 1 */ - ... 1` run. 4096 minus are 256
+/// levels; one more is `Depth`, proven by the minus levels
+/// ([`pg_parser_oracle::fuzz::minus_levels`]), which this pins to the
+/// parser's own constant.
 #[test]
-fn known_gap_unary_minus_fold_still_reproduces() {
+fn unary_minus_runs_fold_like_do_negate() {
     let max = pg_parser::ParserOptions::default().max_depth;
-    let minus = |n: usize| format!("SELECT {}1", "- ".repeat(n));
-    assert_eq!(check(Check::Parse, &minus(max)).ok(), Some(Bucket::Equal));
+    let per = pg_parser_oracle::fuzz::SIGNS_PER_LEVEL;
+    let minus = |n: usize| "- ".repeat(n);
+    for sql in [
+        format!("SELECT {}1", minus(max + 1)),
+        format!("SELECT {}1", minus(300)),
+        format!("SELECT {}1.5", minus(301)),
+        format!("SELECT 1 {}1", minus(300)),
+        format!("SELECT {}1 */ {}1", minus(300), minus(300)),
+        format!("SELECT {}1 * {}2 AS x", minus(1000), minus(999)),
+        format!("SELECT - /* c */ {}1", minus(300)),
+        format!("SELECT {}1", minus(max * per)),
+    ] {
+        let head: String = sql.chars().take(40).collect();
+        assert!(pg_parser::parse(&sql).is_ok(), "{head}");
+        for which in TEXT_CHECKS {
+            assert_eq!(
+                check(which, &sql).map_err(|f| f.to_string()),
+                Ok(Bucket::Equal),
+                "{} {head}",
+                which.name()
+            );
+        }
+    }
+    let past = format!("SELECT {}1", minus(max * per + 1));
+    assert!(pg_query::parse(&past).is_ok());
+    assert_eq!(
+        pg_parser::parse(&past).err(),
+        Some(pg_parser::Error::RecursionLimit {
+            limit: max,
+            offset: 7 + 2 * max * per
+        })
+    );
+    assert_eq!(pg_parser_oracle::fuzz::minus_levels(&past), max + 1);
     for which in [Check::Parse, Check::Normalize, Check::Fingerprint] {
-        assert_eq!(check(which, &minus(max)).ok(), Some(Bucket::Equal));
         assert_eq!(
-            check(which, &minus(max + 1)).ok(),
-            Some(Bucket::KnownGap),
+            check(which, &past).ok(),
+            Some(Bucket::Depth),
             "{}",
             which.name()
         );
     }
-    // The same signature with a deep tree is proven depth, not the gap.
-    let not = format!("SELECT {}true", "NOT ".repeat(max + 1));
-    assert_eq!(check(Check::Parse, &not).ok(), Some(Bucket::Depth));
-    // A binary minus heads the run: `max + 1` signs are `max` unary ones.
-    let binary = |n: usize| format!("SELECT 1 {}1", "- ".repeat(n));
-    assert_eq!(
-        check(Check::Parse, &binary(max + 1)).ok(),
-        Some(Bucket::Equal)
-    );
-    assert_eq!(
-        check(Check::Parse, &binary(max + 2)).ok(),
-        Some(Bucket::KnownGap)
-    );
 }
 
-/// Only the known shape may enter [`Bucket::KnownGap`]. Here the oracle's tree
-/// is shallow, the brackets are within `max_depth`, and unbounded pg-parser
-/// returns the oracle's exact tree, yet pg-parser stops at `max_depth`. That is
-/// every condition of the known gap but its shape: the sign run is 150, not
-/// past `max_depth`. It is a premature depth limit, a `Mismatch` on every
-/// check that reaches parse.
+/// Report afcwg8: 256 brackets use every level, so one operator inside them
+/// is RecursionLimit though PG17 accepts the 4-Node tree. Brackets plus tree
+/// depth past `max_depth` prove that `Depth`, on every check that reaches
+/// parse; with no operator, or with one bracket fewer, it parses `Equal`.
 #[test]
-fn premature_depth_limit_outside_the_known_shape_is_a_mismatch() {
+fn bracket_bound_around_an_operator_is_depth() {
     let max = pg_parser::ParserOptions::default().max_depth;
+    let wrap = |n: usize, inner: &str| format!("SELECT {}{inner}{}", "(".repeat(n), ")".repeat(n));
+    // A binary operator opens no level; one over a prefix operator does.
+    for inner in ["~1", "-1", "- - 1", "NOT true", "1 */ ~1"] {
+        let sql = wrap(max, inner);
+        assert!(pg_query::parse(&sql).is_ok(), "{inner}");
+        assert!(
+            matches!(
+                pg_parser::parse(&sql),
+                Err(pg_parser::Error::RecursionLimit { .. })
+            ),
+            "{inner}"
+        );
+        for which in [
+            Check::Parse,
+            Check::SplitParser,
+            Check::Normalize,
+            Check::Fingerprint,
+        ] {
+            assert_eq!(
+                check(which, &sql).map_err(|f| f.to_string()),
+                Ok(Bucket::Depth),
+                "{} {inner}",
+                which.name()
+            );
+        }
+        assert_eq!(
+            check(Check::Parse, &wrap(max - 1, inner)).ok(),
+            Some(Bucket::Equal)
+        );
+    }
+    for inner in ["1", "1 */ 1"] {
+        assert_eq!(
+            check(Check::Parse, &wrap(max, inner)).ok(),
+            Some(Bucket::Equal)
+        );
+    }
+    // 256 brackets split by a binary `*/`, a prefix `~` innermost.
+    let half = max / 2;
+    let split = format!(
+        "SELECT {}1 */ {}~1{}",
+        "(".repeat(half),
+        "(".repeat(half),
+        ")".repeat(max)
+    );
+    assert_eq!(check(Check::Parse, &split).ok(), Some(Bucket::Depth));
+}
+
+/// The depth rule needs all three terms. Here unbounded pg-parser returns
+/// the oracle's exact tree, yet pg-parser stops at `max_depth`: 250
+/// brackets and an 8-level minus run are 258 levels, and brackets plus tree
+/// alone are not past 256. With the minus levels the sum proves it `Depth`.
+#[test]
+fn depth_evidence_sums_brackets_tree_and_minus_levels() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    let per = pg_parser_oracle::fuzz::SIGNS_PER_LEVEL;
     let sql = format!(
         "SELECT {}{}1{}",
-        "(".repeat(150),
-        "- ".repeat(150),
-        ")".repeat(150)
+        "(".repeat(250),
+        "- ".repeat(8 * per),
+        ")".repeat(250)
     );
-    assert!(pg_parser_oracle::bracket_depth(&sql).unwrap() <= max);
-    assert!(pg_query::parse(&sql).is_ok());
+    let brackets = pg_parser_oracle::bracket_depth(&sql).unwrap();
+    let oracle = pg_query::parse(&sql).expect("oracle").protobuf;
+    let nodes = pg_parser_oracle::node_depth(&oracle).unwrap();
+    assert!(brackets + nodes <= max, "{brackets} + {nodes}");
+    assert!(brackets + nodes + pg_parser_oracle::fuzz::minus_levels(&sql) > max);
     assert!(matches!(
         pg_parser::parse(&sql),
         Err(pg_parser::Error::RecursionLimit { .. })
     ));
     let unbounded = pg_parser::ParserOptions { max_depth: 1 << 16 };
     let unbounded = pg_parser::parser::parse_with_options(&sql, unbounded).expect("unbounded");
-    let oracle = pg_query::parse(&sql).expect("oracle").protobuf;
     pg_parser_oracle::compare_trees(&unbounded.protobuf, &oracle).expect("same tree");
-    for which in [
-        Check::Parse,
-        Check::SplitParser,
-        Check::Plpgsql,
-        Check::Normalize,
-        Check::Fingerprint,
-    ] {
-        let found = check(which, &sql).expect_err(which.name());
-        assert_eq!(found.bucket, Bucket::Mismatch, "{found}");
-        // PL/pgSQL gets no depth pass from parse, so it reports its own diff.
-        if which != Check::Plpgsql {
-            assert!(found.detail.contains("premature depth limit"), "{found}");
-        }
+    assert_eq!(check(Check::Parse, &sql).ok(), Some(Bucket::Depth));
+}
+
+/// A RecursionLimit on a shallow tree with few brackets is a `Mismatch`.
+/// pg-parser does not stop early on these, so a `max_depth` of 0 stands in
+/// for that bug: `classify` judges by the default bound, under which the
+/// tree is shallow, and the sum the fuzzer's depth rule needs for `Depth`
+/// (brackets, tree and minus levels past `max_depth`) is far from it.
+#[test]
+fn premature_depth_limit_is_a_mismatch() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    for sql in ["SELECT 1 + 1", "SELECT (((~1)))", "SELECT - - - 1"] {
+        let oracle = pg_query::parse(sql).map(|r| r.protobuf);
+        let bounded = pg_parser::ParserOptions { max_depth: 0 };
+        let pure = pg_parser::parser::parse_with_options(sql, bounded).map(|r| r.protobuf);
+        assert!(
+            matches!(pure, Err(pg_parser::Error::RecursionLimit { limit: 0, .. })),
+            "{sql}: {pure:?}"
+        );
+        let outcome = pg_parser_oracle::classify(sql, &oracle, &pure);
+        assert!(
+            matches!(&outcome, pg_parser_oracle::Outcome::Mismatch(_)),
+            "{sql}: {outcome:?}"
+        );
+        let tree = oracle.as_ref().expect("oracle");
+        let sum = pg_parser_oracle::bracket_depth(sql).unwrap()
+            + pg_parser_oracle::node_depth(tree).unwrap()
+            + pg_parser_oracle::fuzz::minus_levels(sql);
+        assert!(sum <= max, "{sql}: {sum}");
     }
 }
 
@@ -673,25 +761,41 @@ fn depth_on_rejected_input_needs_an_unbounded_rejection() {
     assert_eq!(check(Check::Parse, &truncated).ok(), Some(Bucket::Depth));
 }
 
-/// Comments around or inside a unary sign chain must not fool `KnownGap`:
-/// a comment between an operand and a binary minus still counts the first
-/// minus as binary (so 1 + 256 signs after `1 /* c */` is not a 257-sign
-/// unary chain), and a comment inside a 257-sign unary chain still counts as
-/// the documented unary-minus `KnownGap`.
+/// The minus runs and the afcwg8 shapes on a 256 KiB stack, each in its
+/// own child: a run waits on the heap, so 4096 minus parse to a 2-Node
+/// statement and 10^5 stop at the bound, never overflow.
 #[test]
-fn sign_run_filters_comments() {
-    // 1 /* c */ - (- repeated 255 times) 1 -> 1 binary minus + 256 unary minuses
-    // preceded by a parenthesized wrapper so pg-parser hits max_depth (256)
-    // prematurely with only 256 unary signs.
-    let binary_after_comment = format!("SELECT (1 /* c */ {}1)", "- ".repeat(257));
-    let found = check(Check::Parse, &binary_after_comment).expect_err("not a 257-unary chain");
-    assert_eq!(found.bucket, Bucket::Mismatch, "{found}");
-
-    let unary_with_comment = format!("SELECT - /* c */ {}1", "- ".repeat(256));
-    assert_eq!(
-        check(Check::Parse, &unary_with_comment).ok(),
-        Some(Bucket::KnownGap)
+fn minus_runs_and_bracket_bound_fit_a_small_stack() {
+    let max = pg_parser::ParserOptions::default().max_depth;
+    let per = pg_parser_oracle::fuzz::SIGNS_PER_LEVEL;
+    let minus = |n: usize| format!("SELECT {}1", "- ".repeat(n));
+    let wrap = |n: usize, inner: &str| format!("SELECT {}{inner}{}", "(".repeat(n), ")".repeat(n));
+    let mixed = format!(
+        "SELECT {}{}1{}",
+        "(".repeat(max - 1),
+        "- ".repeat(per),
+        ")".repeat(max - 1)
     );
+    for (sql, ok) in [
+        (minus(max * per), true),
+        (mixed, true),
+        (wrap(max - 1, "~1"), true),
+        (minus(max * per + 1), false),
+        (minus(100_000), false),
+        (wrap(max, "~1"), false),
+        (wrap(10_000, "- - 1"), false),
+    ] {
+        let head: String = sql.chars().take(40).collect();
+        let (parse, _) = in_child(&sql).unwrap_or_else(|e| panic!("{head}: {e}"));
+        if ok {
+            assert!(parse.starts_with("Ok"), "{head}: {parse}");
+        } else {
+            assert!(
+                parse.starts_with(&format!("RecursionLimit {{ limit: {max},")),
+                "{head}: {parse}"
+            );
+        }
+    }
 }
 
 #[test]
