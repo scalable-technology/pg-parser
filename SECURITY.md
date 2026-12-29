@@ -69,7 +69,7 @@ The oracle builds `libpg_query`, so it needs a C compiler and `libclang`. See
 ## Reporting a vulnerability
 
 Report it privately through GitHub Security Advisories:
-<https://github.com/tyrauber/pg-parser/security/advisories/new>.
+<https://github.com/scalable-technology/pg-parser/security/advisories/new>.
 Do not open a public issue.
 
 Include the SQL input, the `pg-parser` version or commit, the entry point
