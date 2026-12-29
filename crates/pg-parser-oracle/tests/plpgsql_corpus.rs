@@ -1,11 +1,8 @@
-//! Public smoke corpus and an opt-in, read-only sweep of local checkouts.
+//! Public smoke corpus and an opt-in, read-only sweep of an external local checkout.
 //!
-//! Run the private sweep with:
-//! `cargo test -p pg-parser-oracle --test plpgsql_corpus -- --ignored --nocapture`
-//! Defaults to `$HOME/Sites`; override with `PG_PARSER_CORPUS_ROOT`, or override
-//! individual checkouts with `PG_PARSER_EVERYDB_ROOT`,
-//! `PG_PARSER_EVERYSCHEMA_ROOT`, and `PG_PARSER_JSML_ROOT`.
-//! The private sweep reads only tracked SQL, SLT, and SQL fences in JSML.
+//! Run the external sweep with:
+//! `PG_PARSER_PLPGSQL_EXTERNAL=/path/to/repo cargo test -p pg-parser-oracle --test plpgsql_corpus -- --ignored --nocapture`
+//! The external sweep reads only tracked SQL, SLT, and SQL-tagged Markdown fences.
 //! No private text, paths, JSON, or parser errors are printed or saved.
 
 use pg_query::{protobuf::Node, NodeEnum};
@@ -224,8 +221,8 @@ fn envelopes(block: &str) -> Vec<&str> {
         .collect()
 }
 
-/// JSML keeps SQL examples in .jmd documents (README links to docs/data.jmd).
-/// Read only explicitly SQL-tagged fences; retain their original SQL bytes.
+/// Extract explicitly SQL-tagged fenced blocks from Markdown documents; retain
+/// their original SQL bytes.
 fn markdown_sql(text: &str) -> Vec<&str> {
     let mut blocks = Vec::new();
     let mut active: Option<(&str, usize, bool)> = None;
@@ -260,7 +257,7 @@ fn safe_relative(path: &Path, markdown: bool) -> bool {
     ) || (markdown
         && matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("md" | "jmd" | "jsml")
+            Some("md" | "jmd")
         ));
     allowed_extension
         && path.components().all(|component| {
@@ -386,34 +383,19 @@ fn private_corpus_child() {
 }
 
 #[test]
-#[ignore = "reads private tracked local checkouts in place; prints counts only"]
-fn private_checkouts_have_exact_plpgsql_parity() {
-    let base = std::env::var_os("PG_PARSER_CORPUS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("Sites"));
+#[ignore = "set PG_PARSER_PLPGSQL_EXTERNAL to a tracked local repo; prints counts only"]
+fn external_checkout_has_exact_plpgsql_parity() {
+    let root = PathBuf::from(
+        std::env::var_os("PG_PARSER_PLPGSQL_EXTERNAL")
+            .expect("set PG_PARSER_PLPGSQL_EXTERNAL to a local git checkout"),
+    );
     let mut failures = Vec::new();
-    for (source, variable, markdown) in [
-        ("everydb", "PG_PARSER_EVERYDB_ROOT", false),
-        ("everyschema", "PG_PARSER_EVERYSCHEMA_ROOT", false),
-        ("jsml", "PG_PARSER_JSML_ROOT", true),
-    ] {
-        let root = std::env::var_os(variable)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base.join(source));
-        if !root.is_dir() {
-            failures.push(format!("{source}: expected checkout is missing"));
-            Counts::default().report(source);
-            continue;
-        }
-        let mut files = tracked_files(&root, markdown);
-        match source {
-            "everydb" => files.retain(|path| {
-                path.starts_with(root.join("crates/everydb-core/tests/slt"))
-                    && path.extension().is_some_and(|ext| ext == "slt")
-            }),
-            "everyschema" => files.retain(|path| *path == root.join("src/model.sql")),
-            _ => {}
-        }
+    let source = "external";
+    if !root.is_dir() {
+        failures.push(format!("{source}: expected checkout is missing"));
+        Counts::default().report(source);
+    } else {
+        let files = tracked_files(&root, true);
         let mut counts = Counts::default();
         let mut non_utf8 = 0;
         for file in &files {
@@ -435,9 +417,7 @@ fn private_checkouts_have_exact_plpgsql_parity() {
                     .into_iter()
                     .map(|block| block.sql)
                     .collect(),
-                Some("md" | "jmd" | "jsml") => {
-                    markdown_sql(&text).into_iter().map(str::to_owned).collect()
-                }
+                Some("md" | "jmd") => markdown_sql(&text).into_iter().map(str::to_owned).collect(),
                 _ => vec![text],
             };
             for block in blocks {

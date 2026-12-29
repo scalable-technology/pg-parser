@@ -1,9 +1,7 @@
-//! Opt-in deparser sweeps. Supply a file or directory in each environment
-//! variable, then run the corresponding ignored test with `--ignored --nocapture`:
+//! Opt-in deparser sweeps. Supply a file or directory in the environment
+//! variable, then run the ignored test with `--ignored --nocapture`:
 //!
-//! - `PG_PARSER_DEPARSE_EVERYDB_SLT`: everydb SQL logic tests.
-//! - `PG_PARSER_DEPARSE_EVERYSCHEMA`: schema SQL.
-//! - `PG_PARSER_DEPARSE_JSML`: application SQL.
+//! - `PG_PARSER_DEPARSE_EXTERNAL`: external SQL or `.slt` file or directory.
 //!
 //! The in-repo corpus needs no environment variable.
 //!
@@ -205,21 +203,9 @@ fn run_sweep(root: PathBuf, name: &str) {
 }
 
 #[test]
-#[ignore = "set PG_PARSER_DEPARSE_EVERYDB_SLT to an external corpus path"]
-fn deparse_everydb_slt() {
-    sweep_from_env("PG_PARSER_DEPARSE_EVERYDB_SLT", "everydb-slt");
-}
-
-#[test]
-#[ignore = "set PG_PARSER_DEPARSE_EVERYSCHEMA to an external corpus path"]
-fn deparse_everyschema() {
-    sweep_from_env("PG_PARSER_DEPARSE_EVERYSCHEMA", "everyschema");
-}
-
-#[test]
-#[ignore = "set PG_PARSER_DEPARSE_JSML to an external corpus path"]
-fn deparse_jsml() {
-    sweep_from_env("PG_PARSER_DEPARSE_JSML", "jsml");
+#[ignore = "set PG_PARSER_DEPARSE_EXTERNAL to an external corpus path"]
+fn deparse_external() {
+    sweep_from_env("PG_PARSER_DEPARSE_EXTERNAL", "external");
 }
 
 #[test]

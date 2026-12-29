@@ -26,8 +26,7 @@ with the names, field types and `i32` enum numbers that prost renders for it.
   1. *Exact oracle.* `pg-parser-oracle` compares `pg_parser`'s tree with `pg_query`'s by
      exact equality. There is no hand-written normalizer that could hide a real parse
      differential (see the threat model in §3).
-  2. *Drop-in.* `everydb` (`pg_parser.rs`, `plpgsql.rs`, `param_refs.rs`,
-     `pinned_relation_check.rs`) and other `pg_query` users switch crates with near
+  2. *Drop-in.* Existing `pg_query` users can switch crates with near
      search-and-replace.
 - **Rejected:** an idiomatic bespoke AST plus a normalizer, because the normalizer can
   hide exactly the difference the threat model forbids, and every consumer would have to
@@ -45,7 +44,7 @@ Rather than generating giant opaque LALR tables (which bloat WASM and still requ
 
 ### Decision 3 — Strict Isolation of the C Oracle (`crates/pg-parser-oracle`)
 - `crates/pg-parser` has `#![forbid(unsafe_code)]`, **zero C dependencies**, and **never depends on `pg_query`** (not even in `[dev-dependencies]`).
-- `crates/pg-parser-oracle` (`publish = false`) is a separate workspace member linking `pg_query = "=6.1.1"` (libpg_query 17-6.1.0, PostgreSQL 17.4, the release `everydb` ships) strictly for differential testing and corpus benchmarking.
+- `crates/pg-parser-oracle` (`publish = false`) is a separate workspace member linking `pg_query = "=6.1.1"` (libpg_query 17-6.1.0, PostgreSQL 17.4) strictly for differential testing and corpus benchmarking.
 - This guarantees `cargo check -p pg-parser --target wasm32-unknown-unknown` and `aarch64-apple-ios` stay 100% pure Rust forever.
 
 ---
@@ -132,7 +131,7 @@ crates/pg-parser/src/
 
 ## 3. Threat Model & Security Invariants
 
-**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that the reference rejects; or a result (tokens, statements, tree) that differs from what the reference produces for the same input. A caller such as everydb checks the tree we return, and Postgres executes its own; any difference is a security bug.
+**Hostile:** the author of the SQL text given to pg-parser. They must never get: a panic, a stack overflow, or unbounded CPU or memory; acceptance of SQL that the reference rejects; or a result (tokens, statements, tree) that differs from what the reference produces for the same input. A caller checks the tree we return, and Postgres executes its own; any difference is a security bug.
 **Reference:** PostgreSQL 17 exactly as libpg_query 17-6.1.0 builds it (pg_query 6.1.1, PostgreSQL 17.4), with its whole vendored patch set in third_party/libpg_query/patches. Patches 01, 04 and 09 change which SQL is accepted. Where the reference and stock PostgreSQL 17 differ, pg-parser follows the reference, with no exception buckets.
 **Out of scope:** the build machine, the toolchain and the crate's dependencies. Whoever controls them already controls the binary.
 
@@ -155,6 +154,6 @@ Every milestone raises the bar monotonically on `pg-parser-oracle`:
 | Tier | Corpus | Target Parity |
 |---|---|---|
 | **Tier 1 (In-repo)** | `corpus/lexer/*.sql`, `corpus/sql/*.sql`, `corpus/plpgsql/*.sql`, negative syntax tests | 100% gate on every commit |
-| **Tier 2 (`everydb`)** | All SQL/PL/pgSQL from `everydb`'s 6,400+ tests & `.slt` files | 100% scan, split, parse, plpgsql, deparse |
-| **Tier 3 (Real apps)** | `everyschema/src/model.sql` (33,655 lines of dense PG17 DDL/RLS/PL/pgSQL) + `jsml` | 100% scan, split, parse, plpgsql |
+| **Tier 2 (SQL logic tests)** | External `.slt` suites & SQL/PL/pgSQL integration suites | 100% scan, split, parse, plpgsql, deparse |
+| **Tier 3 (Real-world schemas & apps)** | Large real-world PG17 DDL/RLS/PL/pgSQL schemas & application SQL | 100% scan, split, parse, plpgsql |
 | **Tier 4 (Upstream PG17)** | PostgreSQL 17 `src/test/regress/sql/*.sql` (excluding intentionally invalid negative tests, which must both error!) | 100% accept/reject + structural AST parity |

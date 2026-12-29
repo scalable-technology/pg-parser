@@ -1,4 +1,4 @@
-//! Everydb cutover: identifier spelling, operator operands, and top-level writes.
+//! Deparser parity: identifier spelling, operator operands, and top-level writes.
 use pg_parser::{protobuf as p, NodeEnum};
 use pg_parser_oracle::{compare_deparse_trees, convert::from_oracle, diff_deparse};
 
@@ -104,7 +104,7 @@ fn unreserved_window_references_keep_their_grammar_context() {
 }
 
 #[test]
-fn everydb_policy_and_trigger_expressions_have_exact_reference_spelling() {
+fn policy_and_trigger_expressions_have_exact_reference_spelling() {
     let sql =
         "CREATE POLICY p ON docs FOR UPDATE USING (owner = 'keep') WITH CHECK (status <> 'locked')";
     let oracle = pg_query::parse(sql).expect("policy repro");
