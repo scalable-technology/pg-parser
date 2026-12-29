@@ -83,8 +83,22 @@ fn interval(r: &mut Render<'_>, mods: &[Node]) -> bool {
     true
 }
 
+fn is_bare_star(node: &Node) -> bool {
+    matches!(
+        node_ref(node),
+        Ok(NodeRef::ColumnRef(col))
+            if matches!(
+                col.fields.as_slice(),
+                [only] if matches!(node_ref(only), Ok(NodeRef::AStar(_)))
+            )
+    )
+}
+
 fn modifiers<'a>(r: &mut Render<'a>, mods: &'a [Node]) -> Result<()> {
     if !mods.is_empty() {
+        if mods.iter().any(is_bare_star) {
+            return Err(unsupported("bare star in type modifier"));
+        }
         r.text("(");
         r.values(mods, ", ")?;
         r.text(")");

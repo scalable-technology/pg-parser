@@ -108,7 +108,7 @@ fn invalid_cycle_typed_literals_fail_closed() {
         fields: vec![node(N::String(p::String { sval: "c".into() }))],
         ..Default::default()
     }));
-    for mutation in 0..12 {
+    for mutation in 0..13 {
         let mut tree = cycle_fixture();
         let value = cycle_value(&mut tree);
         let Some(N::TypeCast(cast)) = value.node.as_mut() else {
@@ -143,6 +143,13 @@ fn invalid_cycle_typed_literals_fail_closed() {
                     argnumber: -1,
                     ..Default::default()
                 })))]
+            }
+            11 => {
+                // Bare `*` is invalid in opt_type_modifiers (PG17 rejects `foo(*) 'x'`).
+                ty.typmods = vec![node(N::ColumnRef(p::ColumnRef {
+                    fields: vec![node(N::AStar(p::AStar {}))],
+                    location: 0,
+                }))]
             }
             _ => {
                 // A cast of a cast is no AexprConst.
