@@ -3,10 +3,10 @@
 //! operators.
 
 use super::{
-    aggregate_params, any_operator, boolean, def_arg, def_elem, definition, function_with_argtypes,
-    is_statement, list, name_list, numeric, oper_argtypes, operator_with_argtypes, parameter,
-    parameter_node, relation, rendered, required, set_clause, string, type_list, type_name,
-    type_node, SetContext,
+    aggregate_params, any_operator, boolean, def_arg, def_elem, definition, func_type,
+    function_with_argtypes, is_statement, list, name_list, numeric, oper_argtypes,
+    operator_with_argtypes, parameter, parameter_node, relation, rendered, required, set_clause,
+    string, type_list, type_name, type_node, SetContext,
 };
 use crate::deparse::{node_ref, unsupported, Render};
 use crate::error::Result;
@@ -85,12 +85,12 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             type_name(
                 r,
                 required(stmt.sourcetype.as_ref(), "missing cast source")?,
-            );
+            )?;
             r.text(" AS ");
             type_name(
                 r,
                 required(stmt.targettype.as_ref(), "missing cast target")?,
-            );
+            )?;
             r.text(")");
             match (&stmt.func, stmt.inout) {
                 (Some(func), false) => {
@@ -118,7 +118,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             type_name(
                 r,
                 required(stmt.type_name.as_ref(), "missing transform type")?,
-            );
+            )?;
             r.text(" LANGUAGE ");
             r.ident(&stmt.lang)?;
             r.text(" (");
@@ -172,7 +172,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
             type_name(
                 r,
                 required(stmt.datatype.as_ref(), "missing operator class type")?,
-            );
+            )?;
             r.text(" USING ");
             r.ident(&stmt.amname)?;
             if !stmt.opfamilyname.is_empty() {
@@ -279,7 +279,7 @@ fn create_function<'a>(r: &mut Render<'a>, stmt: &'a p::CreateFunctionStmt) -> R
             }
             r.ident(&value.name)?;
             r.text(" ");
-            type_name(r, required(value.arg_type.as_ref(), "missing column type")?);
+            func_type(r, required(value.arg_type.as_ref(), "missing column type")?);
         }
         r.text(")");
     } else if let Some(return_type) = &stmt.return_type {
@@ -287,7 +287,7 @@ fn create_function<'a>(r: &mut Render<'a>, stmt: &'a p::CreateFunctionStmt) -> R
             return Err(unsupported("procedure with a return type"));
         }
         r.text(" RETURNS ");
-        type_name(r, return_type);
+        func_type(r, return_type);
     }
     for option in &stmt.options {
         r.text(" ");
@@ -307,9 +307,13 @@ fn create_function<'a>(r: &mut Render<'a>, stmt: &'a p::CreateFunctionStmt) -> R
                 };
                 r.text(" BEGIN ATOMIC ");
                 if let Some(inner) = &inner.node {
+                    // An empty body is no inner node, never an empty list.
                     let p::node::Node::List(statements) = inner else {
                         return Err(unsupported("invalid routine body"));
                     };
+                    if statements.items.is_empty() {
+                        return Err(unsupported("empty routine body list"));
+                    }
                     for statement in &statements.items {
                         let statement = node_ref(statement)?;
                         if !is_statement(statement) {
@@ -691,7 +695,7 @@ fn opclass_items<'a>(r: &mut Render<'a>, items: &'a [p::Node], drop: bool) -> Re
                 type_name(
                     r,
                     required(item.storedtype.as_ref(), "missing storage type")?,
-                );
+                )?;
             }
             _ => return Err(unsupported("invalid operator class item")),
         }

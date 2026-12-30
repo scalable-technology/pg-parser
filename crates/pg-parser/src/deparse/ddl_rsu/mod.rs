@@ -161,19 +161,40 @@ fn strict_ident(r: &mut Render<'_>, name: &str) -> Result<()> {
 }
 
 /// A dotted name that gram.y joined into one string (`var_name`,
-/// `parameter_name`). One quoted identifier spells the same string; longer
-/// names fall back to their dotted parts.
+/// `parameter_name`). One quoted identifier spells the same string. A name
+/// too long for one identifier is split at dots into parts that each fit,
+/// and a part may itself hold dots: `"a..b".c` joins to `a..b.c`.
 fn joined_name(r: &mut Render<'_>, name: &str) -> Result<()> {
-    if name.len() < crate::values::ident::NAMEDATALEN {
+    const MAX: usize = crate::values::ident::NAMEDATALEN - 1;
+    if name.len() <= MAX {
         return strict_ident(r, name);
     }
-    for (index, part) in name.split('.').enumerate() {
-        if index != 0 {
-            r.text(".");
-        }
-        strict_ident(r, part)?;
+    let bytes = name.as_bytes();
+    let end = bytes.len();
+    // A dot at `dot` may end a part that starts at `start` when the part is
+    // 1..=MAX bytes and the rest after the dot splits too.
+    let ends_part = |fits: &[bool], start: usize, dot: usize| {
+        bytes[dot] == b'.' && dot > start && dot - start <= MAX && fits[dot + 1]
+    };
+    // fits[i]: the bytes from i split into parts of 1..=MAX bytes.
+    let mut fits = vec![false; end + 1];
+    for start in (0..end).rev() {
+        fits[start] = end - start <= MAX
+            || (start + 1..(start + MAX + 1).min(end)).any(|dot| ends_part(&fits, start, dot));
     }
-    Ok(())
+    if !fits[0] {
+        return Err(unsupported("dotted name part too long"));
+    }
+    let mut start = 0;
+    while end - start > MAX {
+        let dot = (start + 1..(start + MAX + 1).min(end))
+            .rfind(|&dot| ends_part(&fits, start, dot))
+            .ok_or_else(|| unsupported("dotted name part too long"))?;
+        strict_ident(r, &name[start..dot])?;
+        r.text(".");
+        start = dot + 1;
+    }
+    strict_ident(r, &name[start..])
 }
 
 /// `name_list`, `columnList`: identifiers from String nodes.
@@ -329,16 +350,25 @@ fn def_elem(node: &p::Node) -> Result<&p::DefElem> {
     }
 }
 
-fn type_name<'a>(r: &mut Render<'a>, value: &'a p::TypeName) {
+/// `func_type`: a `Typename`, or a column's type as `name.col%TYPE`.
+fn func_type<'a>(r: &mut Render<'a>, value: &'a p::TypeName) {
     r.reference(value.to_ref());
+}
+
+/// `Typename`, which has no `%TYPE` form.
+fn type_name<'a>(r: &mut Render<'a>, value: &'a p::TypeName) -> Result<()> {
+    if value.pct_type {
+        return Err(unsupported("%TYPE outside a function signature"));
+    }
+    func_type(r, value);
+    Ok(())
 }
 
 fn type_node<'a>(r: &mut Render<'a>, node: &'a p::Node) -> Result<()> {
     let NodeRef::TypeName(value) = node_ref(node)? else {
         return Err(unsupported("expected type name"));
     };
-    type_name(r, value);
-    Ok(())
+    type_name(r, value)
 }
 
 /// `type_list`.
@@ -371,7 +401,7 @@ fn same_type(a: &p::TypeName, b: &p::TypeName) -> Result<bool> {
 /// string, an operator, or a number.
 fn def_arg<'a>(r: &mut Render<'a>, node: &'a p::Node) -> Result<()> {
     match node_ref(node)? {
-        NodeRef::TypeName(value) => type_name(r, value),
+        NodeRef::TypeName(value) => func_type(r, value),
         NodeRef::String(value) => r.literal(&value.sval)?,
         NodeRef::List(value) => ident::operator(r, &value.items, true)?,
         _ => numeric(r, node)?,
@@ -509,7 +539,7 @@ fn parameter<'a>(r: &mut Render<'a>, value: &'a p::FunctionParameter, default: b
         r.ident(&value.name)?;
         r.text(" ");
     }
-    type_name(
+    func_type(
         r,
         required(value.arg_type.as_ref(), "missing parameter type")?,
     );
@@ -866,44 +896,69 @@ fn set_clause<'a>(
     Ok(())
 }
 
+/// An integer A_Const, with its value.
+fn int_const(node: &p::Node) -> Option<(&p::AConst, i32)> {
+    match node_ref(node).ok()? {
+        NodeRef::AConst(value) if !value.isnull => match &value.val {
+            Some(p::a_const::Val::Ival(int)) => Some((value, int.ival)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `zone_value`'s `ConstInterval Sconst opt_interval` and
-/// `ConstInterval '(' Iconst ')' Sconst`.
+/// `ConstInterval '(' Iconst ')' Sconst`. The cast and its type name render
+/// inline, so the string and the precision go on the work stack as the
+/// children that carry the depth.
 fn zone_interval<'a>(r: &mut Render<'a>, cast: &'a p::TypeCast) -> Result<()> {
     const HOUR: i32 = 1 << 10;
     const MINUTE: i32 = 1 << 11;
     const FULL_RANGE: i32 = 0x7fff;
     let ty = required(cast.type_name.as_ref(), "missing zone type")?;
     let arg = required(cast.arg.as_deref(), "missing zone value")?;
-    let NodeRef::AConst(p::AConst {
-        isnull: false,
-        val: Some(p::a_const::Val::Sval(value)),
-        ..
-    }) = node_ref(arg)?
-    else {
+    let NodeRef::AConst(value) = node_ref(arg)? else {
         return Err(unsupported("invalid zone value"));
     };
+    if value.isnull || !matches!(value.val, Some(p::a_const::Val::Sval(_))) {
+        return Err(unsupported("invalid zone value"));
+    }
     let interval = matches!(ty.names.as_slice(), [schema, name]
         if string(schema).ok() == Some("pg_catalog") && string(name).ok() == Some("interval"));
-    let ints: Vec<Option<i32>> = ty
-        .typmods
-        .iter()
-        .map(|node| match node_ref(node) {
-            Ok(NodeRef::AConst(p::AConst {
-                isnull: false,
-                val: Some(p::a_const::Val::Ival(value)),
-                ..
-            })) => Some(value.ival),
-            _ => None,
-        })
-        .collect();
-    let typmods_ok = match ints.as_slice() {
-        [] => true,
-        [Some(range)] => *range != 0 && range & !(HOUR | MINUTE) == 0,
-        [Some(FULL_RANGE), Some(precision)] => *precision >= 0,
-        _ => false,
-    };
-    if !interval || !typmods_ok || ty.setof || ty.pct_type || !ty.array_bounds.is_empty() {
+    if !interval
+        || ty.setof
+        || ty.pct_type
+        || !ty.array_bounds.is_empty()
+        || ty.type_oid != 0
+        || ty.typemod != -1
+    {
         return Err(unsupported("invalid zone interval"));
     }
-    super::typename::literal(r, ty, &value.sval)
+    // gram.y allows only HOUR, MINUTE and HOUR TO MINUTE as the fields.
+    let (fields, precision) = match ty.typmods.as_slice() {
+        [] => ("", None),
+        [range] => match int_const(range) {
+            Some((_, HOUR)) => (" HOUR", None),
+            Some((_, MINUTE)) => (" MINUTE", None),
+            Some((_, range)) if range == HOUR | MINUTE => (" HOUR TO MINUTE", None),
+            _ => return Err(unsupported("invalid zone interval")),
+        },
+        [range, precision] => match (int_const(range), int_const(precision)) {
+            (Some((_, FULL_RANGE)), Some((precision, value))) if value >= 0 => {
+                ("", Some(precision))
+            }
+            _ => return Err(unsupported("invalid zone interval")),
+        },
+        _ => return Err(unsupported("invalid zone interval")),
+    };
+    r.text("INTERVAL");
+    if let Some(precision) = precision {
+        r.text("(");
+        r.reference(precision.to_ref());
+        r.text(")");
+    }
+    r.text(" ");
+    r.reference(value.to_ref());
+    r.text(fields);
+    Ok(())
 }

@@ -884,30 +884,42 @@ fn expression(depth: usize) -> p::Node {
     expr
 }
 
-/// `depth` routines, each the only statement of the BEGIN ATOMIC body of
-/// the one before: the innermost is `depth` edges deep.
-fn nested_atomic(depth: usize) -> p::ParseResult {
-    let template = native("CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END");
-    let Some(N::CreateFunctionStmt(empty)) = template.stmts[0]
-        .stmt
-        .as_deref()
-        .and_then(|n| n.node.clone())
+/// The statement node of `sql`.
+fn statement_of(sql: &str) -> N {
+    let mut tree = native(sql);
+    std::mem::replace(root(&mut tree), N::List(p::List::default()))
+}
+
+/// `stmt` as the only BEGIN ATOMIC statement of `levels` nested routines:
+/// `stmt` is `levels` edges deep.
+fn in_atomic(stmt: N, levels: usize) -> p::ParseResult {
+    let N::CreateFunctionStmt(empty) =
+        statement_of("CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END")
     else {
         panic!("procedure fixture");
     };
-    let mut stmt = empty.clone();
-    for _ in 0..depth {
+    let mut stmt = stmt;
+    for _ in 0..levels {
         let body = node(N::List(p::List {
             items: vec![node(N::List(p::List {
-                items: vec![node(N::CreateFunctionStmt(stmt))],
+                items: vec![node(stmt)],
             }))],
         }));
-        stmt = Box::new(p::CreateFunctionStmt {
+        stmt = N::CreateFunctionStmt(Box::new(p::CreateFunctionStmt {
             sql_body: Some(Box::new(body)),
             ..(*empty).clone()
-        });
+        }));
     }
-    statement(N::CreateFunctionStmt(stmt))
+    statement(stmt)
+}
+
+/// `depth` routines, each the only statement of the BEGIN ATOMIC body of
+/// the one before: the innermost is `depth` edges deep.
+fn nested_atomic(depth: usize) -> p::ParseResult {
+    in_atomic(
+        statement_of("CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END"),
+        depth,
+    )
 }
 
 /// `CREATE POLICY ... USING (expr)` with the expression `depth - 1` deep.
@@ -967,14 +979,30 @@ fn deep_signature(depth: usize) -> p::ParseResult {
     tree
 }
 
+/// `SET TIME ZONE INTERVAL ...` in nested routines. The cast and its type
+/// render inline, so SET -> string (or precision) is 1 edge.
+fn deep_zone(sql: &str, depth: usize) -> p::ParseResult {
+    in_atomic(statement_of(sql), depth - 1)
+}
+
+fn deep_zone_fields(depth: usize) -> p::ParseResult {
+    deep_zone("SET TIME ZONE INTERVAL '1' HOUR", depth)
+}
+
+fn deep_zone_precision(depth: usize) -> p::ParseResult {
+    deep_zone("SET TIME ZONE INTERVAL(3) '1'", depth)
+}
+
 #[test]
 fn nesting_shapes_on_a_256_kib_thread() {
     type Shape = fn(usize) -> p::ParseResult;
-    let shapes: [(&str, Shape); 4] = [
+    let shapes: [(&str, Shape); 6] = [
         ("BEGIN ATOMIC", nested_atomic),
         ("CREATE POLICY", deep_policy),
         ("EXPLAIN", deep_explain),
         ("signature", deep_signature),
+        ("TIME ZONE INTERVAL fields", deep_zone_fields),
+        ("TIME ZONE INTERVAL precision", deep_zone_precision),
     ];
     for (name, shape) in shapes {
         // Build and drop the trees outside the small-stack thread.
@@ -1232,4 +1260,99 @@ fn only_statements_render_at_top_level() {
 #[test]
 fn scope_list_matches_kinds() {
     assert_eq!(IN_SCOPE.len(), KINDS);
+}
+
+#[test]
+fn grant_role_options_quote_with_lookahead_words() {
+    // Unquoted, WITH ORDINALITY and WITH TIME lex as WITH_LA.
+    roundtrip("GRANT r TO x WITH \"ordinality\" TRUE");
+    roundtrip("GRANT r TO x WITH \"time\" TRUE");
+    roundtrip("GRANT r TO x WITH \"time\" OPTION, \"ordinality\" FALSE");
+    roundtrip("GRANT r TO x WITH \"TIME\" TRUE, ADMIN OPTION");
+}
+
+#[test]
+fn dotted_names_keep_dots_inside_parts() {
+    let long = "c".repeat(60);
+    let (a62, b63) = ("a".repeat(62), "b".repeat(63));
+    for sql in [
+        "SET \"a..b\".c = 1".to_string(),
+        "SET \"a..b\" = 1".to_string(),
+        "GRANT SET ON PARAMETER \"a..b\".c, \"x.\".\".y\" TO r".to_string(),
+        // Too long for one identifier: split at dots, keeping `a..b` whole.
+        format!("SET \"a..b\".{long} = 1"),
+        format!("SET LOCAL \"a..b\".{long} TO DEFAULT"),
+        format!("RESET \"a..b\".{long}"),
+        format!("SHOW \"a..b\".{long}"),
+        format!("ALTER SYSTEM SET \"a..b\".{long} = 1"),
+        format!("ALTER ROLE r SET \"a..b\".{long} FROM CURRENT"),
+        format!("GRANT SET ON PARAMETER \"a..b\".{long} TO r"),
+        // The longest first part leaves `.bbb...` (64 bytes) unsplittable.
+        format!("SET {a62}.\".\".{b63} = 1"),
+        format!("GRANT SET ON PARAMETER {a62}.\".\".{b63} TO r"),
+    ] {
+        roundtrip(&sql);
+    }
+    // gram.y never joins an empty part or one past NAMEDATALEN - 1 bytes.
+    let set = "SET a TO 1";
+    fails!(set, VariableSetStmt(s) => s.name.clear());
+    fails!(set, VariableSetStmt(s) => s.name = "a".repeat(64));
+    fails!(set, VariableSetStmt(s) => s.name = format!("{b63}."));
+    fails!(set, VariableSetStmt(s) => s.name = format!("{b63}.{}", "d".repeat(64)));
+    fails!("GRANT SET ON PARAMETER a TO r", GrantStmt(s) => {
+        s.objects[0] = node(N::String(p::String { sval: String::new() }));
+    });
+}
+
+fn pct_type() -> p::TypeName {
+    p::TypeName {
+        names: ["t", "c"]
+            .map(|name| node(N::String(p::String { sval: name.into() })))
+            .into(),
+        pct_type: true,
+        typemod: -1,
+        ..p::TypeName::default()
+    }
+}
+
+#[test]
+fn pct_type_only_in_function_types() {
+    // func_type and def_arg take %TYPE.
+    roundtrip("CREATE FUNCTION f(a t.c%TYPE) RETURNS TABLE (b t.c%TYPE) LANGUAGE sql AS 'x'");
+    roundtrip("CREATE AGGREGATE a(t.c%TYPE) (sfunc = f, stype = t.c%TYPE)");
+    roundtrip("ALTER OPERATOR + (int, int) SET (restrict = t.c%TYPE)");
+    // Typename does not.
+    let prepare = "PREPARE p (int) AS SELECT 1";
+    fails!(prepare, PrepareStmt(s) => s.argtypes[0] = node(N::TypeName(pct_type())));
+    fails!("CREATE CAST (a AS b) WITH INOUT", CreateCastStmt(s) => s.sourcetype = Some(pct_type()));
+    fails!("CREATE CAST (a AS b) WITH INOUT", CreateCastStmt(s) => s.targettype = Some(pct_type()));
+    fails!("CREATE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION f(internal))", CreateTransformStmt(s) => s.type_name = Some(pct_type()));
+    fails!("COMMENT ON TYPE int IS 'x'", CommentStmt(s) => s.object = Some(Box::new(node(N::TypeName(pct_type())))));
+    fails!("COMMENT ON OPERATOR + (int, int) IS 'x'", CommentStmt(s) => {
+        let Some(N::ObjectWithArgs(o)) = s.object.as_deref_mut().and_then(|n| n.node.as_mut()) else { panic!() };
+        o.objargs[0] = node(N::TypeName(pct_type()));
+    });
+    fails!("CREATE OPERATOR CLASS c FOR TYPE t USING btree AS STORAGE t", CreateOpClassStmt(s) => s.datatype = Some(pct_type()));
+    fails!("CREATE OPERATOR CLASS c FOR TYPE t USING btree AS STORAGE t", CreateOpClassStmt(s) => {
+        let Some(N::CreateOpClassItem(i)) = s.items[0].node.as_mut() else { panic!() };
+        i.storedtype = Some(pct_type());
+    });
+    fails!("CREATE FUNCTION f() RETURNS int TRANSFORM FOR TYPE int LANGUAGE sql AS 'x'", CreateFunctionStmt(s) => {
+        let transform = s.options.iter_mut().find_map(|o| match o.node.as_mut() {
+            Some(N::DefElem(e)) if e.defname == "transform" => Some(e),
+            _ => None,
+        }).expect("transform option");
+        let Some(N::List(types)) = transform.arg.as_deref_mut().and_then(|n| n.node.as_mut()) else { panic!() };
+        types.items[0] = node(N::TypeName(pct_type()));
+    });
+}
+
+#[test]
+fn begin_atomic_rejects_an_empty_statement_list() {
+    // gram.y spells an empty body as an absent inner node.
+    roundtrip("CREATE FUNCTION f() RETURNS void BEGIN ATOMIC END");
+    fails!("CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END", CreateFunctionStmt(s) => {
+        let Some(N::List(outer)) = s.sql_body.as_deref_mut().and_then(|n| n.node.as_mut()) else { panic!() };
+        outer.items[0] = node(N::List(p::List::default()));
+    });
 }

@@ -377,7 +377,13 @@ fn grant_role<'a>(r: &mut Render<'a>, stmt: &'a p::GrantRoleStmt) -> Result<()> 
         for (index, node) in stmt.opt.iter().enumerate() {
             r.text(if index == 0 { " WITH " } else { ", " });
             let elem = def_elem(node)?;
-            r.ident(&elem.defname)?;
+            // The lexer turns WITH before ORDINALITY or TIME into WITH_LA,
+            // which grant_role_opt_list does not follow; quoted, they are IDENT.
+            if matches!(elem.defname.as_str(), "ordinality" | "time") {
+                r.owned(format!("\"{}\"", elem.defname));
+            } else {
+                r.ident(&elem.defname)?;
+            }
             r.text(if boolean(elem.arg.as_deref())? {
                 " TRUE"
             } else {
