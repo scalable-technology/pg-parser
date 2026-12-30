@@ -799,6 +799,10 @@ impl Sweep {
             "{} failures in {name}",
             self.failures.len()
         );
+        assert_eq!(
+            deferred, 0,
+            "{deferred} deferred statements remain in {name}"
+        );
         total
     }
 }
@@ -1253,8 +1257,12 @@ fn only_statements_render_at_top_level() {
         pg_parser::deparse(&tree),
         Err(pg_parser::Error::Unsupported { .. })
     ));
-    // CREATE TYPE is another slice's DefineStmt.
-    assert!(pg_parser::deparse(&native("CREATE TYPE t (input = i, output = o)")).is_err());
+    // A bare non-statement node (Integer) must never render at top level.
+    let non_stmt = statement(N::Integer(p::Integer { ival: 1 }));
+    assert!(matches!(
+        pg_parser::deparse(&non_stmt),
+        Err(pg_parser::Error::Unsupported { .. })
+    ));
 }
 
 #[test]

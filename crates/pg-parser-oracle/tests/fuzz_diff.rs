@@ -130,15 +130,15 @@ fn every_check_compares_real_input() {
         check(Check::Deparse, "SELECT FROM;").ok(),
         Some(Bucket::NotCandidate)
     );
+    assert_eq!(check(Check::Deparse, ";").ok(), Some(Bucket::NotCandidate));
     assert_eq!(
         check(Check::Deparse, "CREATE TABLE t (a int)").ok(),
-        Some(Bucket::NotCandidate)
+        Some(Bucket::Equal)
     );
 }
 
-/// Deparse round-trips DML as well as SELECT, each statement kind alone and
-/// mixed in one input. A utility statement anywhere takes the input out of
-/// scope.
+/// Deparse round-trips DML and DDL as well as SELECT, each statement kind
+/// alone and mixed in one input.
 #[test]
 fn deparse_round_trips_dml() {
     for sql in [
@@ -150,6 +150,7 @@ fn deparse_round_trips_dml() {
          WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, 1)",
         "WITH d AS (DELETE FROM t RETURNING *) INSERT INTO log SELECT * FROM d",
         "SELECT 1; UPDATE t SET a = 2; DELETE FROM t",
+        "DELETE FROM t; CREATE TABLE t (a int)",
     ] {
         assert_eq!(
             check(Check::Deparse, sql).map_err(|f| f.to_string()),
@@ -157,10 +158,6 @@ fn deparse_round_trips_dml() {
             "{sql}"
         );
     }
-    assert_eq!(
-        check(Check::Deparse, "DELETE FROM t; CREATE TABLE t (a int)").ok(),
-        Some(Bucket::NotCandidate)
-    );
 }
 
 /// normalize and fingerprint: exact equality on accepted input, a compared

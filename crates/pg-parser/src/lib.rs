@@ -28,7 +28,8 @@
 //! - `serde` enables serialization and deserialization of SQL tree and token types.
 //! - `deparse` enables the SQL rendering module, the crate-root `deparse`
 //!   function, and the `deparse` methods on parse results and nodes. It
-//!   renders `SELECT` and DML statements, expressions, and type names.
+//!   renders PostgreSQL 17.4 `SELECT`, DML, DDL, and utility statements
+//!   (112 statement kinds), expressions, and type names.
 //! - `plpgsql` enables the routine parser module, `parse_plpgsql`,
 //!   `parse_plpgsql_json`, and `PlPgSqlFunction`. The JSON API returns the
 //!   libpg_query format as text.
@@ -74,10 +75,9 @@
 //!
 //! # Errors and server settings
 //!
-//! Unsupported syntax fails closed with [`Error::Unsupported`]. Treat that
-//! error as a rejection. It does not establish whether PostgreSQL accepts the
-//! input. Deparsing DDL and utility statements returns the same error.
-//! Support for rendering those statements is planned for v0.2.0.
+//! Unsupported syntax or malformed raw AST shapes fail closed with
+//! [`Error::Unsupported`]. Treat that error as a rejection. It does not
+//! establish whether PostgreSQL accepts the input.
 //!
 //! Token values (the text of a string, a name, a number) assume the server
 //! settings libpg_query runs with, its defaults, and the server encoding

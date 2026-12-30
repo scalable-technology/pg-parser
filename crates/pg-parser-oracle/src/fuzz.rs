@@ -310,20 +310,7 @@ fn check_inner(which: Check, sql: &str) -> Result<Bucket, Failure> {
                     return Err(failure(which, sql, Bucket::OracleError, e.to_string()));
                 }
             };
-            use pg_query::protobuf::node::Node;
-            let in_scope = tree.stmts.iter().all(|raw| {
-                matches!(
-                    raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
-                    Some(
-                        Node::SelectStmt(_)
-                            | Node::InsertStmt(_)
-                            | Node::UpdateStmt(_)
-                            | Node::DeleteStmt(_)
-                            | Node::MergeStmt(_)
-                    )
-                )
-            });
-            if tree.stmts.is_empty() || !in_scope {
+            if tree.stmts.is_empty() {
                 return Ok(Bucket::NotCandidate);
             }
             crate::diff_deparse_tree(&tree).err()

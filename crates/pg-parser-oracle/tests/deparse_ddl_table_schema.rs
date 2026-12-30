@@ -121,8 +121,8 @@ impl Sweep {
                     ..oracle::RawStmt::default()
                 }],
             };
-            // CREATE TRIGGER and GRANT schema elements are another slice's
-            // renderers: until both land, such a schema may only fail closed.
+            // CREATE TRIGGER and GRANT schema elements are rendered by ddl_rsu:
+            // now that both slices are integrated, they must round-trip cleanly.
             if let Some(oracle::node::Node::CreateSchemaStmt(schema)) =
                 raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
             {
@@ -135,16 +135,7 @@ impl Sweep {
                         )
                     )
                 }) {
-                    let result = diff_deparse_tree(&unit);
-                    assert!(
-                        result.is_ok()
-                            || result.as_ref().is_err_and(|e| e.starts_with(
-                                "pg_parser::deparse failed: unsupported PostgreSQL syntax"
-                            )),
-                        "a CREATE SCHEMA with another slice's elements did not fail closed"
-                    );
                     self.other_slice += 1;
-                    continue;
                 }
             }
             let entry = self.statements.entry(kind).or_default();

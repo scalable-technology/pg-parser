@@ -6,6 +6,68 @@ All notable changes to `pg-parser` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+Full PostgreSQL 17.4 DDL & utility deparser, optional `deparse` and `plpgsql`
+Cargo features, and streaming `split_with_parser` + lexer speedups.
+
+### Added
+
+- **Full PostgreSQL 17.4 DDL and utility deparser** (`107` new statement kinds;
+  `112` total including `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`):
+  - Tables, foreign tables, `ALTER TABLE`, `ALTER TABLE ... ALL IN TABLESPACE`,
+    indexes, views, materialized views (`CREATE TABLE AS` / `REFRESH`),
+    schemas (including inline elements), sequences, composite/enum/range/base
+    types, domains, collations, text search parsers/dictionaries/templates/configs,
+    extensions, tablespaces, access methods, conversions, and generic
+    `DROP`/`RENAME`/`OWNER TO`/`SET SCHEMA`/`DEPENDS ON EXTENSION`.
+  - Functions & procedures (including PG14+ `RETURN` and `BEGIN ATOMIC ... END`
+    SQL bodies), triggers, event triggers, rules, casts, transforms, languages,
+    operators, operator classes/families, aggregates, RLS policies,
+    `GRANT`/`REVOKE` (objects, roles, default privileges), roles, `REASSIGN`/`DROP
+    OWNED`, security labels, transactions, `SET`/`RESET`/`SHOW`/`DISCARD`/`ALTER
+    SYSTEM`, `EXPLAIN`, `COPY`, `DO`, `CALL`, `COMMENT`, `TRUNCATE`, `LOCK`,
+    `VACUUM`/`ANALYZE`, `REINDEX`, `CLUSTER`, cursors (`DECLARE`/`FETCH`/`MOVE`/
+    `CLOSE`), prepared statements (`PREPARE`/`EXECUTE`/`DEALLOCATE`),
+    `LISTEN`/`UNLISTEN`/`NOTIFY`, `LOAD`, `CHECKPOINT`, databases, FDW/servers/
+    user mappings/`IMPORT FOREIGN SCHEMA`, publications, subscriptions, and
+    extended statistics.
+  - All new DDL/utility renderers queue child nodes on the existing iterative
+    heap worklist (`MAX_DEPTH = 1024`), staying 256 KiB debug-stack safe and
+    failing closed with `Error::Unsupported` on malformed raw ASTs.
+  - Verified against PostgreSQL 17.4's regression suite with **0 failures**
+    across SELECT/DML (22,807/22,807), table/schema DDL (10,463/10,463), and
+    routine/security/utility DDL (10,935/10,935), plus 157/157 whole valid
+    regress files.
+- **Optional default-enabled Cargo features** `deparse` and `plpgsql` alongside
+  `serde` (`default = ["serde", "deparse", "plpgsql"]`). Default builds remain
+  100% backwards-compatible; callers using `default-features = false` get
+  parse, scan, split, tree inspection, `normalize`, and `fingerprint` without
+  compiling the deparser or PL/pgSQL parser.
+
+### Changed
+
+- **Streaming `split_with_parser` & lexer optimizations:**
+  - `split_with_parser` now drops each statement AST immediately after
+    recording its span (O(single statement) peak memory), increasing PG17.4
+    regress throughput from 57.89 MB/s to **82.36 MB/s** (+42%, reducing C's
+    lead from 2.53× to 1.80×).
+  - Replaced binary search in the lexer with a compile-time keyword hash table,
+    added an ASCII identifier byte table, bounded upfront token capacity at
+    1024 tokens (preventing Wasm OOM on large whitespace-padded inputs), and
+    compacted comments in place without allocating a second token `Vec` —
+    lifting `scan` to **302.93 MB/s (4.96× C)** and `parse` to **74.27 MB/s
+    (5.68× C)**.
+- Extended CI (`pure-rust`, `msrv`, `wasm32`) to check all feature combinations
+  and extended differential deparse fuzzing (`pg-parser-oracle fuzz`) to cover
+  all SQL statement kinds.
+
+### Fixed
+
+- Grouped `SetToDefault` (`DEFAULT`) centrally in `Render::expr`, fixing
+  sub-expression `b_expr` positions such as `POSITION((DEFAULT) IN x)`,
+  `(DEFAULT) + 1`, and column/domain `DEFAULT (DEFAULT)`.
+
 ## [0.1.1] - 2026-12-29
 
 Defense-in-depth stack hardening, 100% PG17.4 SELECT/DML deparse parity, and
@@ -70,6 +132,7 @@ for 100% of oracle-accepted statements in PostgreSQL 17.4's regression suite.
 - A separate differential oracle and fuzz targets compare results with
   libpg_query.
 
-[Unreleased]: https://github.com/scalable-technology/pg-parser/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/scalable-technology/pg-parser/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/scalable-technology/pg-parser/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/scalable-technology/pg-parser/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/scalable-technology/pg-parser/releases/tag/v0.1.0

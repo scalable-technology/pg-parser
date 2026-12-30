@@ -106,8 +106,7 @@ pub(super) fn render<'a>(r: &mut Render<'a>, node: NodeRef<'a>) -> Result<bool> 
 }
 
 /// A statement of a `BEGIN ATOMIC` body (`stmt`). BEGIN is only a top-level
-/// statement (`TransactionStmtLegacy`). Statements of other renderers are
-/// not known here, so they fail closed.
+/// statement (`TransactionStmtLegacy`).
 fn is_statement(node: NodeRef<'_>) -> bool {
     if let NodeRef::TransactionStmt(stmt) = node {
         return stmt.kind != p::TransactionStmtKind::TransStmtBegin as i32;
@@ -120,7 +119,8 @@ fn is_statement(node: NodeRef<'_>) -> bool {
             | NodeRef::DeleteStmt(_)
             | NodeRef::MergeStmt(_)
             | NodeRef::ReturnStmt(_)
-    ) || is_supported_stmt(node)
+    ) || super::ddl::is_supported_stmt(node)
+        || is_supported_stmt(node)
 }
 
 fn required<'a, T>(value: Option<&'a T>, what: &str) -> Result<&'a T> {
