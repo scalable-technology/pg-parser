@@ -11,7 +11,7 @@
 //! - Multi-character punctuation (`::`, `..`, `:=`, `=>`) and custom operators
 
 use crate::error::{Error, Result, Span};
-use crate::keywords::lookup_keyword;
+use crate::keywords::{KeywordInfo, KEYWORDS};
 use crate::protobuf::{KeywordKind, ScanResult, ScanToken, Token as PgToken};
 use crate::values::numbers;
 
@@ -213,7 +213,9 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     }
     let len = bytes.len();
     let mut i = 0;
-    let mut tokens = Vec::new();
+    // The regression corpus averages six bytes a token. An eighth of the
+    // input saves most regrowth and reserves at most three times its size.
+    let mut tokens = Vec::with_capacity(len / 8);
 
     while let Some(&b) = bytes.get(i) {
         // Whitespace
@@ -374,14 +376,10 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
             // PostgreSQL accepts every high-bit byte in identifiers. Consuming
             // the whole run also preserves UTF-8 boundaries without decoding.
             i += 1;
-            while let Some(&nb) = bytes.get(i) {
-                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' || nb >= 0x80 {
-                    i += 1;
-                } else {
-                    break;
-                }
+            while bytes.get(i).is_some_and(|&nb| IDENT_CONT[usize::from(nb)]) {
+                i += 1;
             }
-            let kind = match lookup_keyword(source_text(sql, start, i)?) {
+            let kind = match keyword(source_text(sql, start, i)?.as_bytes()) {
                 Some(kw) => TokenKind::Keyword {
                     kind: kw.kind,
                     token: kw.token,
@@ -500,6 +498,96 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+/// [`is_ident_cont`] by byte, for the identifier loop of [`lex`].
+static IDENT_CONT: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = is_ident_cont(byte as u8);
+        byte += 1;
+    }
+    table
+};
+
+/// The slots of [`KEYWORD_TABLE`]: a power of two, about twice the keyword
+/// count, so every probe sequence reaches an empty slot within a few steps.
+const KEYWORD_SLOTS: usize = 1024;
+
+/// The length of the longest keyword: no longer word is looked up.
+const KEYWORD_MAX_LEN: usize = keyword_max_len(KEYWORDS);
+
+/// `KEYWORDS` as an open-addressing hash table, built at compile time: slot
+/// [`keyword_hash`]`(name)`, or the next free one after it, holds the
+/// entry's index plus one; 0 is an empty slot.
+static KEYWORD_TABLE: [u16; KEYWORD_SLOTS] = keyword_table(KEYWORDS);
+
+/// FNV-1a over the word with ASCII `A` through `Z` folded to lowercase, as
+/// `lookup_keyword` folds it, reduced to a slot of [`KEYWORD_TABLE`].
+const fn keyword_hash(word: &[u8]) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut rest = word;
+    while let [byte, tail @ ..] = rest {
+        hash = (hash ^ byte.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193);
+        rest = tail;
+    }
+    hash as usize & (KEYWORD_SLOTS - 1)
+}
+
+const fn keyword_max_len(mut keywords: &[KeywordInfo]) -> usize {
+    let mut max = 0;
+    while let [entry, rest @ ..] = keywords {
+        if entry.name.len() > max {
+            max = entry.name.len();
+        }
+        keywords = rest;
+    }
+    max
+}
+
+/// Runs only at compile time: an index out of range, or a table with no
+/// empty slot left, fails the build.
+const fn keyword_table(mut keywords: &[KeywordInfo]) -> [u16; KEYWORD_SLOTS] {
+    assert!(keywords.len() < KEYWORD_SLOTS / 2 && KEYWORD_SLOTS < u16::MAX as usize);
+    let mut table = [0u16; KEYWORD_SLOTS];
+    let mut index = 0;
+    while let [entry, rest @ ..] = keywords {
+        let mut slot = keyword_hash(entry.name.as_bytes());
+        while table[slot] != 0 {
+            slot = (slot + 1) & (KEYWORD_SLOTS - 1);
+        }
+        index += 1;
+        table[slot] = index as u16;
+        keywords = rest;
+    }
+    table
+}
+
+/// [`crate::lookup_keyword`] for the lexer: the same `KEYWORDS` entry for
+/// the same word, folding only ASCII `A` through `Z`, in one hash of the
+/// word and (almost always) one comparison. The probe loop is bounded by
+/// the table size, and the table is never full, so it ends at an empty slot.
+fn keyword(word: &[u8]) -> Option<&'static KeywordInfo> {
+    if word.len() > KEYWORD_MAX_LEN {
+        return None;
+    }
+    let mut slot = keyword_hash(word);
+    for _ in 0..KEYWORD_SLOTS {
+        let index = usize::from(*KEYWORD_TABLE.get(slot)?).checked_sub(1)?;
+        let entry = KEYWORDS.get(index)?;
+        let name = entry.name.as_bytes();
+        if name.len() == word.len()
+            && name
+                .iter()
+                .zip(word)
+                .all(|(name, byte)| *name == byte.to_ascii_lowercase())
+        {
+            return Some(entry);
+        }
+        slot = (slot + 1) & (KEYWORD_SLOTS - 1);
+    }
+    None
+}
+
 fn lexical_error(offset: usize, message: &str) -> Error {
     Error::Syntax {
         message: message.into(),
@@ -512,11 +600,11 @@ fn is_scanner_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)
 }
 
-fn is_ident_start(b: u8) -> bool {
+const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
-fn is_ident_cont(b: u8) -> bool {
+const fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit() || b == b'$'
 }
 
@@ -817,6 +905,65 @@ fn is_op_char(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lexer's keyword lookup is `lookup_keyword` exactly: every keyword
+    /// in every case, near misses either side of it, words longer than any
+    /// keyword, and bytes that only look like letters.
+    #[test]
+    fn keyword_matches_lookup_keyword() {
+        use crate::keywords::lookup_keyword;
+        assert_eq!(
+            KEYWORDS.iter().map(|entry| entry.name.len()).max(),
+            Some(KEYWORD_MAX_LEN)
+        );
+        let mut words: Vec<String> = vec![
+            String::new(),
+            "_".into(),
+            "a".repeat(KEYWORD_MAX_LEN),
+            "a".repeat(KEYWORD_MAX_LEN + 1),
+            "authorization".repeat(2),
+            "selectx".repeat(8),
+            "\u{130}n".into(),
+            "\u{131}n".into(),
+            "\u{212a}ey".into(),
+            "s\u{e9}lect".into(),
+        ];
+        for entry in KEYWORDS {
+            let name = entry.name;
+            words.push(name.into());
+            words.push(name.to_ascii_uppercase());
+            words.push(
+                name.chars()
+                    .enumerate()
+                    .map(|(n, c)| {
+                        if n % 2 == 0 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect(),
+            );
+            words.push(format!("{name}_"));
+            words.push(format!("{name}a"));
+            words.push(format!("_{name}"));
+            words.push(name.get(..name.len() - 1).unwrap_or_default().into());
+            words.push(format!("{name}\u{e9}"));
+            words.push(name.replacen('a', "\u{e0}", 1));
+            // A byte next to 'A' or 'Z' that folding must leave alone.
+            words.push(name.replacen('a', "@", 1).to_ascii_uppercase());
+            words.push(name.replacen('z', "[", 1));
+        }
+        for word in &words {
+            assert_eq!(keyword(word.as_bytes()), lookup_keyword(word), "{word:?}");
+        }
+        for entry in KEYWORDS {
+            assert_eq!(
+                keyword(entry.name.to_ascii_uppercase().as_bytes()),
+                Some(entry)
+            );
+        }
+    }
 
     #[test]
     fn operator_scan_tokens_match_pg17() {

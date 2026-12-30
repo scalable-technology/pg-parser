@@ -59,19 +59,21 @@ pub fn split_with_scanner(sql: &str) -> Result<Vec<&str>> {
 ///
 /// Unlike [`split_with_scanner`], this parses the entire input and rejects
 /// syntax, lexer, NUL, oversized, and recursion-depth errors before returning
-/// the exact byte slices for each parsed `RawStmt`.
+/// the exact byte slices for each parsed `RawStmt`. Each statement is parsed
+/// exactly as [`crate::parse`] parses it; its tree is dropped as soon as it
+/// is built, so at most one statement's tree is in memory.
 pub fn split_with_parser(sql: &str) -> Result<Vec<&str>> {
-    let parsed = crate::parse(sql)?;
-    let mut statements = Vec::with_capacity(parsed.protobuf.stmts.len());
-    for raw in &parsed.protobuf.stmts {
-        let start = usize::try_from(raw.stmt_location).map_err(|_| Error::Syntax {
+    let spans = crate::parser::parse_stmt_spans(sql)?;
+    let mut statements = Vec::with_capacity(spans.len());
+    for (stmt_location, stmt_len) in spans {
+        let start = usize::try_from(stmt_location).map_err(|_| Error::Syntax {
             message: "invalid statement start offset".into(),
             offset: 0,
         })?;
-        let end = if raw.stmt_len == 0 {
+        let end = if stmt_len == 0 {
             sql.len()
         } else {
-            let len = usize::try_from(raw.stmt_len).map_err(|_| Error::Syntax {
+            let len = usize::try_from(stmt_len).map_err(|_| Error::Syntax {
                 message: "invalid statement length".into(),
                 offset: start,
             })?;
