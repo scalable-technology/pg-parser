@@ -18,6 +18,6 @@ pg_query = "=6.1.1"
 # tests/deep_trees.rs.
 # Feature unification is workspace-wide in one build: crates/pg-parser must
 # never depend on prost (or pg_query). CI checks `cargo tree -p pg-parser`.
-prost = { version = "=0.13.5", default-features = false, features = ["no-recursion-limit"] }
+prost = { version = "=0.14.6", default-features = false, features = ["no-recursion-limit"] }
 serde.workspace = true
 serde_json.workspace = true
