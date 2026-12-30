@@ -213,9 +213,12 @@ fn lex(sql: &str, keep_comments: bool) -> Result<Vec<Token>> {
     }
     let len = bytes.len();
     let mut i = 0;
-    // The regression corpus averages six bytes a token. An eighth of the
-    // input saves most regrowth and reserves at most three times its size.
-    let mut tokens = Vec::with_capacity(len / 8);
+    // The regression corpus averages six bytes a token. Pre-size small inputs
+    // up to a fixed cap so typical queries avoid regrowth while large inputs
+    // dominated by whitespace, comments, or string literals cannot force a
+    // disproportionate upfront allocation (e.g. under tight Wasm memory limits).
+    const MAX_INITIAL_TOKEN_CAPACITY: usize = 1024;
+    let mut tokens = Vec::with_capacity((len / 8).min(MAX_INITIAL_TOKEN_CAPACITY));
 
     while let Some(&b) = bytes.get(i) {
         // Whitespace
@@ -1307,5 +1310,18 @@ mod tests {
         assert!(scan(&"'".repeat(mib - 1)).is_err());
         assert!(scan(&"$$".repeat(mib / 2)).is_ok());
         assert!(scan(&"$$".repeat(mib / 2 - 1)).is_err());
+    }
+
+    #[test]
+    fn whitespace_padded_input_bounds_initial_token_capacity() {
+        let mut sql = " ".repeat(1024 * 1024);
+        sql.push_str("SELECT 1");
+        let tokens = tokenize(&sql).expect("padded SELECT 1");
+        assert_eq!(tokens.len(), 2);
+        assert!(
+            tokens.capacity() <= 1024,
+            "unexpected upfront token capacity {} for 2 tokens",
+            tokens.capacity()
+        );
     }
 }
