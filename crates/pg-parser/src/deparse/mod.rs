@@ -115,15 +115,15 @@ fn render(root: NodeRef<'_>, max_depth: usize, sql: &mut String) -> Result<()> {
             Part::EndFirstSource => {
                 let (_, end) = repeated_sources
                     .last_mut()
-                    .ok_or_else(|| unsupported("missing SET tuple comparison"))?;
+                    .ok_or_else(|| unsupported("missing repeated source"))?;
                 *end = sql.len();
             }
             Part::CheckRepeatedSource => {
                 let &(start, end) = repeated_sources
                     .last()
-                    .ok_or_else(|| unsupported("missing SET tuple comparison"))?;
+                    .ok_or_else(|| unsupported("missing repeated source"))?;
                 if sql.get(start..end) != sql.get(end..) {
-                    return Err(unsupported("conflicting SET tuple sources"));
+                    return Err(unsupported("conflicting repeated sources"));
                 }
                 sql.truncate(end);
             }
@@ -179,18 +179,31 @@ impl<'a> Render<'a> {
     /// member. Render the source once and check those copies before discarding
     /// their text. Defer the checks to the heap stack just like any other child.
     fn repeated_source(&mut self, source: &'a Node, duplicates: &[&'a Node]) -> Result<()> {
-        if duplicates.is_empty() {
-            return self.value(source);
+        let source = expression_node(source)?;
+        let duplicates = duplicates
+            .iter()
+            .map(|duplicate| expression_node(duplicate))
+            .collect::<Result<Vec<_>>>()?;
+        self.repeated(source, &duplicates);
+        Ok(())
+    }
+
+    /// Render `source`, then each copy, and fail unless every copy's text is
+    /// the source's; the copies' text is discarded. A faithful rendering
+    /// makes this PG's equal() of the trees, which skips locations, with the
+    /// depth limit and heap stack of any other child.
+    fn repeated(&mut self, source: NodeRef<'a>, copies: &[NodeRef<'a>]) {
+        if copies.is_empty() {
+            return self.reference(source);
         }
         self.parts.push(Part::StartRepeatedSource);
-        self.value(source)?;
+        self.reference(source);
         self.parts.push(Part::EndFirstSource);
-        for duplicate in duplicates {
-            self.value(duplicate)?;
+        for &copy in copies {
+            self.reference(copy);
             self.parts.push(Part::CheckRepeatedSource);
         }
         self.parts.push(Part::EndRepeatedSource);
-        Ok(())
     }
 
     fn list(

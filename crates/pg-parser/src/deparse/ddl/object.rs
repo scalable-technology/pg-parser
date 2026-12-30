@@ -318,7 +318,11 @@ fn rename_object_shape(kind: O) -> Option<Shape> {
         | O::ObjectSubscription
         | O::ObjectEventTrigger => Some(Shape::Name),
         O::ObjectOpclass | O::ObjectOpfamily => Some(Shape::UsingAm),
-        _ => signature(kind),
+        // gram.y's RenameStmt has no ALTER OPERATOR ... RENAME TO.
+        O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
+            signature(kind)
+        }
+        _ => None,
     }
 }
 

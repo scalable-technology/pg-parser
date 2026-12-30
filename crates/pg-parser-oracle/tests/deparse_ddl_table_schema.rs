@@ -532,59 +532,139 @@ fn drop_every_object_type_roundtrips() {
     ]);
 }
 
+/// One fixture for each RenameStmt production of PG17 gram.y.
+const RENAME_FIXTURES: &[&str] = &[
+    "ALTER AGGREGATE a(int) RENAME TO b",
+    "ALTER COLLATION c RENAME TO d",
+    "ALTER CONVERSION c RENAME TO d",
+    "ALTER DATABASE d RENAME TO e",
+    "ALTER DOMAIN d RENAME TO e",
+    "ALTER DOMAIN s.d RENAME CONSTRAINT a TO b",
+    "ALTER FOREIGN DATA WRAPPER w RENAME TO x",
+    "ALTER FUNCTION f(int) RENAME TO g",
+    "ALTER GROUP g RENAME TO h",
+    "ALTER LANGUAGE l RENAME TO m",
+    "ALTER OPERATOR CLASS c USING btree RENAME TO d",
+    "ALTER OPERATOR FAMILY s.f USING gist RENAME TO g",
+    "ALTER POLICY IF EXISTS p ON t RENAME TO q",
+    "ALTER POLICY p ON s.t RENAME TO q",
+    "ALTER PROCEDURE p RENAME TO q",
+    "ALTER PUBLICATION p RENAME TO q",
+    "ALTER ROUTINE r() RENAME TO s",
+    "ALTER SCHEMA s RENAME TO t",
+    "ALTER SERVER s RENAME TO t",
+    "ALTER SUBSCRIPTION s RENAME TO t",
+    "ALTER TABLE IF EXISTS ONLY t RENAME TO u",
+    "ALTER TABLE t RENAME TO u",
+    "ALTER SEQUENCE IF EXISTS s RENAME TO t",
+    "ALTER VIEW v RENAME TO w",
+    "ALTER MATERIALIZED VIEW IF EXISTS m RENAME TO n",
+    "ALTER INDEX i RENAME TO j",
+    "ALTER INDEX IF EXISTS i RENAME TO j",
+    "ALTER FOREIGN TABLE IF EXISTS f RENAME TO g",
+    "ALTER TABLE t RENAME COLUMN a TO b",
+    "ALTER TABLE IF EXISTS ONLY t RENAME a TO b",
+    "ALTER VIEW v RENAME COLUMN a TO b",
+    "ALTER VIEW IF EXISTS v RENAME a TO b",
+    "ALTER MATERIALIZED VIEW m RENAME a TO b",
+    "ALTER FOREIGN TABLE f RENAME COLUMN a TO b",
+    "ALTER TABLE t RENAME CONSTRAINT a TO b",
+    "ALTER TABLE IF EXISTS t RENAME CONSTRAINT a TO b",
+    "ALTER RULE r ON t RENAME TO s",
+    "ALTER TRIGGER tr ON s.t RENAME TO u",
+    "ALTER EVENT TRIGGER e RENAME TO f",
+    "ALTER ROLE r RENAME TO s",
+    "ALTER USER u RENAME TO \"current_user\"",
+    "ALTER TABLESPACE t RENAME TO u",
+    "ALTER STATISTICS s RENAME TO t",
+    "ALTER TEXT SEARCH PARSER p RENAME TO q",
+    "ALTER TEXT SEARCH DICTIONARY d RENAME TO e",
+    "ALTER TEXT SEARCH TEMPLATE t RENAME TO u",
+    "ALTER TEXT SEARCH CONFIGURATION c RENAME TO d",
+    "ALTER TYPE t RENAME TO u",
+    "ALTER TYPE s.t RENAME ATTRIBUTE a TO b CASCADE",
+    "ALTER TYPE t RENAME ATTRIBUTE a TO b",
+];
+
 #[test]
 fn rename_every_object_type_roundtrips() {
+    roundtrip_all(RENAME_FIXTURES);
+}
+
+/// Every RenameStmt fixture, and an operator signature (gram.y has no
+/// ALTER OPERATOR ... RENAME TO), with `rename_type` set to each
+/// ObjectType: each tree either fails closed or round-trips exactly.
+#[test]
+fn rename_of_an_object_type_gram_y_cannot_rename_fails_closed() {
+    let mut trees: Vec<oracle::ParseResult> = RENAME_FIXTURES
+        .iter()
+        .map(|sql| pg_query::parse(sql).expect("fixture").protobuf)
+        .collect();
+    // ALTER OPERATOR + (int, int) RENAME TO g, as RenameStmt would hold it.
+    let mut operator = pg_query::parse("ALTER FUNCTION f(int) RENAME TO g")
+        .expect("fixture")
+        .protobuf;
+    let owner = pg_query::parse("ALTER OPERATOR + (int, int) OWNER TO r")
+        .expect("fixture")
+        .protobuf;
+    let Some(oracle::node::Node::AlterOwnerStmt(owner)) =
+        &owner.stmts[0].stmt.as_ref().unwrap().node
+    else {
+        panic!("OWNER TO fixture")
+    };
+    let Some(oracle::node::Node::RenameStmt(rename)) =
+        operator.stmts[0].stmt.as_mut().unwrap().node.as_mut()
+    else {
+        panic!("RENAME fixture")
+    };
+    rename.rename_type = oracle::ObjectType::ObjectOperator as i32;
+    rename.object.clone_from(&owner.object);
+    let result = diff_deparse_tree(&operator);
+    assert!(
+        matches!(&result, Err(e) if e.starts_with("pg_parser::deparse failed: unsupported")),
+        "ALTER OPERATOR RENAME: {result:?}"
+    );
+    trees.push(operator);
+
+    let mut checked = 0;
+    for tree in &trees {
+        for kind in (0..).map_while(|k| oracle::ObjectType::try_from(k).ok().map(|_| k)) {
+            let mut mutated = tree.clone();
+            let Some(oracle::node::Node::RenameStmt(rename)) =
+                mutated.stmts[0].stmt.as_mut().unwrap().node.as_mut()
+            else {
+                panic!("RENAME fixture")
+            };
+            rename.rename_type = kind;
+            match diff_deparse_tree(&mutated) {
+                Ok(()) => {}
+                Err(e) if e.starts_with("pg_parser::deparse failed: unsupported") => {}
+                Err(e) => panic!("{mutated:?} failed open: {e}"),
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > RENAME_FIXTURES.len() * 50, "{checked} trees");
+}
+
+/// DEFAULT b_expr cannot be a bare DEFAULT (an a_expr only), so the
+/// column and domain forms group it; SET DEFAULT takes a_expr.
+#[test]
+fn default_of_a_bare_default_roundtrips() {
     roundtrip_all(&[
-        "ALTER AGGREGATE a(int) RENAME TO b",
-        "ALTER COLLATION c RENAME TO d",
-        "ALTER CONVERSION c RENAME TO d",
-        "ALTER DATABASE d RENAME TO e",
-        "ALTER DOMAIN d RENAME TO e",
-        "ALTER DOMAIN s.d RENAME CONSTRAINT a TO b",
-        "ALTER FOREIGN DATA WRAPPER w RENAME TO x",
-        "ALTER FUNCTION f(int) RENAME TO g",
-        "ALTER GROUP g RENAME TO h",
-        "ALTER LANGUAGE l RENAME TO m",
-        "ALTER OPERATOR CLASS c USING btree RENAME TO d",
-        "ALTER OPERATOR FAMILY s.f USING gist RENAME TO g",
-        "ALTER POLICY IF EXISTS p ON t RENAME TO q",
-        "ALTER POLICY p ON s.t RENAME TO q",
-        "ALTER PROCEDURE p RENAME TO q",
-        "ALTER PUBLICATION p RENAME TO q",
-        "ALTER ROUTINE r() RENAME TO s",
-        "ALTER SCHEMA s RENAME TO t",
-        "ALTER SERVER s RENAME TO t",
-        "ALTER SUBSCRIPTION s RENAME TO t",
-        "ALTER TABLE IF EXISTS ONLY t RENAME TO u",
-        "ALTER TABLE t RENAME TO u",
-        "ALTER SEQUENCE IF EXISTS s RENAME TO t",
-        "ALTER VIEW v RENAME TO w",
-        "ALTER MATERIALIZED VIEW IF EXISTS m RENAME TO n",
-        "ALTER INDEX i RENAME TO j",
-        "ALTER INDEX IF EXISTS i RENAME TO j",
-        "ALTER FOREIGN TABLE IF EXISTS f RENAME TO g",
-        "ALTER TABLE t RENAME COLUMN a TO b",
-        "ALTER TABLE IF EXISTS ONLY t RENAME a TO b",
-        "ALTER VIEW v RENAME COLUMN a TO b",
-        "ALTER VIEW IF EXISTS v RENAME a TO b",
-        "ALTER MATERIALIZED VIEW m RENAME a TO b",
-        "ALTER FOREIGN TABLE f RENAME COLUMN a TO b",
-        "ALTER TABLE t RENAME CONSTRAINT a TO b",
-        "ALTER TABLE IF EXISTS t RENAME CONSTRAINT a TO b",
-        "ALTER RULE r ON t RENAME TO s",
-        "ALTER TRIGGER tr ON s.t RENAME TO u",
-        "ALTER EVENT TRIGGER e RENAME TO f",
-        "ALTER ROLE r RENAME TO s",
-        "ALTER USER u RENAME TO \"current_user\"",
-        "ALTER TABLESPACE t RENAME TO u",
-        "ALTER STATISTICS s RENAME TO t",
-        "ALTER TEXT SEARCH PARSER p RENAME TO q",
-        "ALTER TEXT SEARCH DICTIONARY d RENAME TO e",
-        "ALTER TEXT SEARCH TEMPLATE t RENAME TO u",
-        "ALTER TEXT SEARCH CONFIGURATION c RENAME TO d",
-        "ALTER TYPE t RENAME TO u",
-        "ALTER TYPE s.t RENAME ATTRIBUTE a TO b CASCADE",
-        "ALTER TYPE t RENAME ATTRIBUTE a TO b",
+        "CREATE TABLE t (a int DEFAULT (DEFAULT))",
+        "CREATE TABLE t (a int DEFAULT (DEFAULT) NOT NULL, b int DEFAULT -(DEFAULT))",
+        "CREATE TABLE t OF ty (a WITH OPTIONS DEFAULT (DEFAULT))",
+        "CREATE TABLE p PARTITION OF t (a DEFAULT (DEFAULT)) DEFAULT",
+        "CREATE FOREIGN TABLE t (a int DEFAULT (DEFAULT)) SERVER s",
+        "ALTER TABLE t ADD COLUMN b int DEFAULT (DEFAULT)",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT (DEFAULT)",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT DEFAULT",
+        "CREATE DOMAIN d AS int DEFAULT (DEFAULT)",
+        "CREATE DOMAIN d AS int NOT NULL DEFAULT (DEFAULT) CHECK (VALUE > 0)",
+        "ALTER DOMAIN d SET DEFAULT (DEFAULT)",
+        "ALTER DOMAIN d SET DEFAULT DEFAULT",
+        "CREATE SCHEMA s CREATE TABLE t (a int DEFAULT (DEFAULT))",
     ]);
 }
 
@@ -788,8 +868,50 @@ fn integer(ival: i32) -> p::Node {
     node_of(N::Integer(p::Integer { ival }))
 }
 
+fn integer_constant(ival: i32) -> p::Node {
+    node_of(N::AConst(p::AConst {
+        val: Some(p::a_const::Val::Ival(p::Integer { ival })),
+        ..p::AConst::default()
+    }))
+}
+
 fn boolean(boolval: bool) -> p::Node {
     node_of(N::Boolean(p::Boolean { boolval }))
+}
+
+/// A signature's type modifiers are expr_list, so they may be any raw
+/// expression, and objargs holds a copy of each non-OUT parameter type.
+#[test]
+fn signature_type_modifiers_may_be_expressions() {
+    roundtrip_all(&[
+        "DROP FUNCTION f(mytype(1 + 2))",
+        "DROP FUNCTION f(int, OUT text, s.mytype(a.b, $1, -1, (SELECT 1)) [])",
+        "DROP PROCEDURE p(IN x numeric(1 + 2, 3 * 4))",
+        "DROP ROUTINE r(mytype(f(x) COLLATE \"C\"))",
+        "ALTER FUNCTION f(mytype(1 + 2)) OWNER TO x",
+        "ALTER FUNCTION f(mytype(1 + 2), OUT int) RENAME TO g",
+        "ALTER FUNCTION f(mytype(NOT true)) SET SCHEMA s",
+        "ALTER FUNCTION f(mytype(1 + 2)) DEPENDS ON EXTENSION e",
+        "ALTER AGGREGATE a(mytype(1 + 2) ORDER BY mytype(a || b)) RENAME TO b",
+        "DROP AGGREGATE a(mytype(CASE WHEN x THEN 1 END))",
+        "ALTER EXTENSION e ADD FUNCTION f(mytype(1 + 2))",
+    ]);
+    // The copy in objargs differs only inside its expression modifier.
+    reject!("DROP FUNCTION f(mytype(1 + 2))", DropStmt, |s| {
+        let Some(N::TypeName(t)) = signature(s).objargs[0].node.as_mut() else {
+            panic!()
+        };
+        let Some(N::AExpr(e)) = t.typmods[0].node.as_mut() else {
+            panic!()
+        };
+        e.rexpr = Some(Box::new(integer_constant(3)));
+    });
+    reject!("DROP FUNCTION f(mytype(1 + 2))", DropStmt, |s| {
+        let Some(N::TypeName(t)) = signature(s).objargs[0].node.as_mut() else {
+            panic!()
+        };
+        t.typmods.push(integer_constant(3));
+    });
 }
 
 #[test]
@@ -1608,6 +1730,23 @@ fn deep_tree(shape: &str, depth: usize) -> p::ParseResult {
                 parameter(o).arg_type.as_mut().unwrap().names = vec![deep_expression(depth)];
             }),
         ),
+        // Hostile: deep type modifiers, the same in both signature lists or
+        // differing only after the deep one. The comparison must not
+        // recurse, and fails closed on a difference.
+        "signature_typmods" | "signature_typmods_differ" => (
+            "DROP FUNCTION f(mytype(1))",
+            Box::new(move |n| {
+                let N::DropStmt(s) = n else { panic!() };
+                let o = signature(s);
+                let Some(N::TypeName(listed)) = o.objargs[0].node.as_mut() else {
+                    panic!()
+                };
+                let last = if shape == "signature_typmods" { 1 } else { 2 };
+                listed.typmods = vec![deep_expression(depth), integer_constant(last)];
+                parameter(o).arg_type.as_mut().unwrap().typmods =
+                    vec![deep_expression(depth), integer_constant(1)];
+            }),
+        ),
         _ => panic!("unknown stack shape {shape}"),
     };
     let mut tree = native(sql);
@@ -1615,7 +1754,7 @@ fn deep_tree(shape: &str, depth: usize) -> p::ParseResult {
     tree
 }
 
-const SHAPES: [&str; 9] = [
+const SHAPES: [&str; 11] = [
     "check",
     "default",
     "index_where",
@@ -1625,6 +1764,8 @@ const SHAPES: [&str; 9] = [
     "schema_view",
     "create_table_as",
     "signature_names",
+    "signature_typmods",
+    "signature_typmods_differ",
 ];
 
 /// The child side: build the tree on a large stack, deparse it on a
@@ -1705,7 +1846,7 @@ fn deep_ddl_trees_deparse_or_hit_the_limit_on_a_256_kib_stack() {
         for probe in probes {
             let (shape, depth, outcome) = probe.join().expect("probe thread");
             let expected = match (shape, depth) {
-                ("signature_names", _) => "Unsupported",
+                ("signature_names", _) | ("signature_typmods_differ", 900) => "Unsupported",
                 (_, 900) => "Ok",
                 _ => "RecursionLimit",
             };

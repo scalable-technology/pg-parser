@@ -234,6 +234,11 @@ fn alter_enum(r: &mut Render<'_>, s: &p::AlterEnumStmt) -> Result<()> {
     } = s;
     // The protobuf holds NULL and '' alike, so RENAME VALUE '' TO 'x' and
     // ADD VALUE 'x' BEFORE '' have one tree. Neither is rendered.
+    //
+    // Plain ADD VALUE 'x' (old_val and new_val_neighbor NULL, new_val_is_after
+    // true) shares its tree with ADD VALUE 'x' AFTER ''. proto3 strings cannot
+    // tell NULL from '', in libpg_query too, so no protobuf consumer can tell
+    // them apart. It is rendered as the plain form, the one real DDL uses.
     require(
         !(old_val.is_empty() && new_val_neighbor.is_empty() && !new_val_is_after),
         "ambiguous enum value change",

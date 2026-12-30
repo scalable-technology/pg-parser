@@ -561,32 +561,12 @@ enum Signature {
     Operator,
 }
 
-/// Whether two TypeNames are equal. Derived equality recurses, so it runs
-/// only on leaf-shaped names, bounds and typmods; any deeper shape, which a
-/// hand-built tree may hold, is reported unequal.
-fn same_type(a: &p::TypeName, b: &p::TypeName) -> bool {
-    let leaf = |node: &Node, column: bool| match node_ref(node) {
-        Ok(NodeRef::String(_) | NodeRef::Integer(_) | NodeRef::AConst(_)) => true,
-        Ok(NodeRef::ColumnRef(c)) => {
-            column
-                && c.fields
-                    .iter()
-                    .all(|f| matches!(node_ref(f), Ok(NodeRef::String(_))))
-        }
-        _ => false,
-    };
-    let shallow = |ty: &p::TypeName| {
-        ty.names.iter().all(|n| leaf(n, false))
-            && ty.array_bounds.iter().all(|n| leaf(n, false))
-            && ty.typmods.iter().all(|n| leaf(n, true))
-    };
-    shallow(a) && shallow(b) && a == b
-}
-
-/// A parameter of `func_args` or `aggr_args`.
+/// A parameter of `func_args` or `aggr_args`; `listed` is its copy in
+/// `objargs`, which an OUT parameter has none of.
 fn signature_parameter<'a>(
     r: &mut Render<'a>,
     parameter: &'a p::FunctionParameter,
+    listed: Option<&'a p::TypeName>,
     kind: Signature,
 ) -> Result<()> {
     use p::FunctionParameterMode as M;
@@ -612,7 +592,16 @@ fn signature_parameter<'a>(
         r.ident(name)?;
         r.text(" ");
     }
-    func_type(r, required(arg_type, "parameter type")?)
+    let actual = required(arg_type, "parameter type")?;
+    match listed {
+        // The copy's type modifiers may be any expressions, so the two are
+        // compared as rendered text on the heap stack, never by derived ==.
+        Some(listed) => {
+            r.repeated(actual.to_ref(), &[listed.to_ref()]);
+            Ok(())
+        }
+        None => func_type(r, actual),
+    }
 }
 
 /// `function_with_argtypes`, `aggregate_with_argtypes` or
@@ -663,21 +652,8 @@ fn object_with_args<'a>(
     }
     // objargs is extractArgTypes(objfuncargs): every non-OUT type.
     let mut expected = objargs.iter();
-    for parameter in objfuncargs {
-        let NodeRef::FunctionParameter(parameter) = node_ref(parameter)? else {
-            return Err(unsupported("expected function parameter"));
-        };
-        if parameter.mode == p::FunctionParameterMode::FuncParamOut as i32 {
-            continue;
-        }
-        let actual = required(&parameter.arg_type, "parameter type")?;
-        let Some(NodeRef::TypeName(listed)) = expected.next().map(node_ref).transpose()? else {
-            return Err(unsupported("signature argument types"));
-        };
-        require(same_type(listed, actual), "signature argument types")?;
-    }
-    require(expected.next().is_none(), "signature argument types")?;
     if kind == Signature::Aggregate && objfuncargs.is_empty() {
+        require(objargs.is_empty(), "signature argument types")?;
         r.text("(*)");
         return Ok(());
     }
@@ -689,8 +665,17 @@ fn object_with_args<'a>(
         let NodeRef::FunctionParameter(parameter) = node_ref(parameter)? else {
             return Err(unsupported("expected function parameter"));
         };
-        signature_parameter(r, parameter, kind)?;
+        let listed = if parameter.mode == p::FunctionParameterMode::FuncParamOut as i32 {
+            None
+        } else {
+            let Some(NodeRef::TypeName(listed)) = expected.next().map(node_ref).transpose()? else {
+                return Err(unsupported("signature argument types"));
+            };
+            Some(listed)
+        };
+        signature_parameter(r, parameter, listed, kind)?;
     }
+    require(expected.next().is_none(), "signature argument types")?;
     r.text(")");
     Ok(())
 }
