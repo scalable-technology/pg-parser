@@ -12,11 +12,6 @@
 //! - [`scan`] returns PostgreSQL tokens, including comments.
 //!   [`split_with_parser`] checks SQL syntax when splitting a script.
 //!   [`split_with_scanner`] splits without validating the grammar.
-//! - [`parse_plpgsql`] returns routines as [`PlPgSqlFunction`] values.
-//!   [`parse_plpgsql_json`] returns the reference JSON format as a string.
-//! - [`deparse`](fn@deparse) renders `SELECT`, common table expressions (CTEs),
-//!   and `INSERT`, `UPDATE`, `DELETE`, and `MERGE` statements.
-//!   [`protobuf::Node::deparse`] also renders expression and type name nodes.
 //! - [`normalize`] replaces constants with SQL parameters. [`fingerprint`]
 //!   returns a `pg_query`-compatible query fingerprint.
 //! - [`ParseResult`] provides on-demand tree inspection with
@@ -26,9 +21,23 @@
 //!   [`call_functions`](ParseResult::call_functions),
 //!   [`ddl_functions`](ParseResult::ddl_functions), and [`nodes`](ParseResult::nodes).
 //!
-//! # Quick start
+//! # Cargo features
 //!
-//! These APIs work with default features or with `--no-default-features`.
+//! All three features are enabled by default.
+//!
+//! - `serde` enables serialization and deserialization of SQL tree and token types.
+//! - `deparse` enables the SQL rendering module, the crate-root `deparse`
+//!   function, and the `deparse` methods on parse results and nodes. It
+//!   renders PostgreSQL 17.4 `SELECT`, DML, DDL, and utility statements
+//!   (112 statement kinds), expressions, and type names.
+//! - `plpgsql` enables the routine parser module, `parse_plpgsql`,
+//!   `parse_plpgsql_json`, and `PlPgSqlFunction`. The JSON API returns the
+//!   libpg_query format as text.
+//!
+//! SQL parsing, scanning, splitting, tree inspection, and compatibility
+//! helpers are available with `default-features = false`.
+//!
+//! # Quick start
 //!
 //! ```
 //! use pg_parser::{normalize, parse, split_with_parser};
@@ -42,8 +51,11 @@
 //!     "SELECT lower(title) FROM public.notes WHERE id = $1",
 //! );
 //!
-//! let rendered = parsed.deparse()?;
-//! assert_eq!(parse(&rendered)?.tables(), parsed.tables());
+//! #[cfg(feature = "deparse")]
+//! {
+//!     let rendered = parsed.deparse()?;
+//!     assert_eq!(parse(&rendered)?.tables(), parsed.tables());
+//! }
 //! assert_eq!(split_with_parser("SELECT 1; SELECT 'a;b';")?.len(), 2);
 //! # Ok::<(), pg_parser::Error>(())
 //! ```
@@ -60,16 +72,12 @@
 //!   [`ParserOptions::max_depth`] setting.
 //! - [`protobuf`] contains the raw Rust tree and token types generated from
 //!   `pg_query.proto`. [`nodes`] provides tree traversal.
-//! - [`deparse`](mod@deparse) documents SQL rendering and the methods on
-//!   parse results and individual nodes.
-//! - [`plpgsql`] documents the routine parser and [`PlPgSqlFunction::to_json`].
 //!
 //! # Errors and server settings
 //!
-//! Unsupported syntax fails closed with [`Error::Unsupported`]. Treat that
-//! error as a rejection. It does not establish whether PostgreSQL accepts the
-//! input. Deparsing DDL and utility statements returns the same error.
-//! Support for rendering those statements is planned for v0.2.0.
+//! Unsupported syntax or malformed raw AST shapes fail closed with
+//! [`Error::Unsupported`]. Treat that error as a rejection. It does not
+//! establish whether PostgreSQL accepts the input.
 //!
 //! Token values (the text of a string, a name, a number) assume the server
 //! settings libpg_query runs with, its defaults, and the server encoding
@@ -84,6 +92,7 @@
 #![forbid(unsafe_code)]
 
 mod compat;
+#[cfg(feature = "deparse")]
 pub mod deparse;
 pub mod error;
 mod input;
@@ -94,18 +103,21 @@ mod lookahead;
 pub mod nodes;
 /// SQL parsing and configuration. See the [crate overview](crate) for release coverage.
 pub mod parser;
+#[cfg(feature = "plpgsql")]
 pub mod plpgsql;
 pub mod protobuf;
 pub mod splitter;
 mod values;
 
 pub use compat::{fingerprint, normalize, Fingerprint};
+#[cfg(feature = "deparse")]
 pub use deparse::deparse;
 pub use error::{Error, Result, Span};
 pub use keywords::lookup_keyword;
 pub use lexer::{scan, Token, TokenKind};
 pub use nodes::{push_children, NodeEnum, NodeMut, NodeRef};
 pub use parser::{parse, ParseResult, ParserOptions};
+#[cfg(feature = "plpgsql")]
 pub use plpgsql::{parse_plpgsql, parse_plpgsql_json, PlPgSqlFunction};
 pub use protobuf::RawStmt;
 pub use splitter::{split_with_parser, split_with_scanner};

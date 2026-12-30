@@ -8,14 +8,18 @@ files after stripping psql commands and COPY data.
 | --- | ---: | ---: | ---: | ---: |
 | CLI parse units | 25,392 / 25,392 | 0 | 0 | 0 |
 | Statement-level parse, oracle-accepted units | 44,209 / 44,209 | 0 | 0 | 0 |
+| Deparse round-trip (SELECT/DML + table/schema DDL + routine/security/utility DDL) | 44,205 / 44,205 | 0 | 0 | 0 |
 
 Equal parse trees include source positions. The CLI count also includes
 units that both parsers rejected. The statement-level inventory checks
 individual statements inside files with deliberate syntax errors.
 
-v0.1.0 deparses `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE`.
-DDL and utility deparsing are planned for v0.2.0. PL/pgSQL and deparse
-use separate oracle checks.
+In v0.2.0, `deparse` covers all 112 PostgreSQL 17.4 statement kinds
+(`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, plus 107 DDL and utility
+statement kinds), round-tripping 22,807/22,807 SELECT/DML statements,
+10,463/10,463 table/schema DDL statements, and 10,935/10,935 routine/security/
+utility statements (157/157 whole valid regress files, 0 failures). PL/pgSQL
+and deparse use separate oracle checks.
 
 ## Source
 

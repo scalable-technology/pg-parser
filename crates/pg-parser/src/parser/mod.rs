@@ -123,8 +123,8 @@ use crate::PG_VERSION_NUM;
 ///
 /// [`protobuf`](Self::protobuf) is the `pg_query.proto` tree, equal to
 /// `pg_query::parse(sql)?.protobuf`, so `parse(sql)?.protobuf.stmts` reads
-/// the same as with pg_query. Render it back to SQL with
-/// [`deparse`](Self::deparse) (Unsupported until Milestone 6).
+/// the same as with pg_query. When the `deparse` feature is enabled (the
+/// default), render it back to SQL with `ParseResult::deparse`.
 ///
 /// Use [`ParseResult::new`] to wrap an existing tree. Code outside this crate
 /// cannot build the non-exhaustive struct with a literal:
@@ -361,31 +361,40 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
     crate::input::reject_nul(sql)?;
     crate::input::reject_oversized(sql)?;
     let base = base_tokens(sql)?;
-    let stmts = Parser {
-        sql,
-        tokens: &base.tokens,
-        unicode: &base.unicode,
-        pos: 0,
-        depth: 0,
-        max_depth: opts.max_depth,
-        height: 0,
-        subquery: None,
-        c_expr_at: None,
-        json_query: None,
-        insert_source: None,
-        query_with_suffix: None,
-        assignment_copies: 0,
-        last_operand: (usize::MAX, usize::MAX),
-        last_cast: usize::MAX,
-        windowless: None,
-    }
-    .parse_stmtmulti()?;
+    let mut stmts = Vec::new();
+    Parser::new(sql, &base, opts.max_depth).stmtmulti(|stmt, stmt_location, stmt_len| {
+        stmts.push(RawStmt {
+            stmt: Some(Box::new(stmt)),
+            stmt_location,
+            stmt_len,
+        });
+    })?;
     Ok(ParseResult {
         protobuf: protobuf::ParseResult {
             version: PG_VERSION_NUM as i32,
             stmts,
         },
     })
+}
+
+/// The `(stmt_location, stmt_len)` of each `RawStmt` that [`parse`] returns
+/// for `sql`, with the same errors, for `split_with_parser`.
+///
+/// Each statement is parsed in full, so it is checked exactly as [`parse`]
+/// checks it, and then dropped before the next one is read: at most one
+/// statement's tree is in memory, not the whole script's.
+pub(crate) fn parse_stmt_spans(sql: &str) -> Result<Vec<(i32, i32)>> {
+    crate::input::reject_nul(sql)?;
+    crate::input::reject_oversized(sql)?;
+    let base = base_tokens(sql)?;
+    let mut spans = Vec::new();
+    Parser::new(sql, &base, ParserOptions::default().max_depth).stmtmulti(
+        |stmt, stmt_location, stmt_len| {
+            drop(stmt);
+            spans.push((stmt_location, stmt_len));
+        },
+    )?;
+    Ok(spans)
 }
 
 /// Validate a PL/pgSQL expression (`RAW_PARSE_PLPGSQL_EXPR`, PG17
@@ -396,30 +405,13 @@ pub fn parse_with_options(sql: &str, opts: ParserOptions) -> Result<ParseResult>
 /// Unlike top-level `SELECT`, this rejects `INTO`, set operations
 /// (`UNION`/`INTERSECT`/`EXCEPT`), and `FOR <lock>` before
 /// `LIMIT`/`OFFSET`/`FETCH`.
+#[cfg(feature = "plpgsql")]
 pub(crate) fn parse_plpgsql_expr(sql: &str) -> Result<()> {
     let wrapped = format!("SELECT {sql}");
     crate::input::reject_nul(&wrapped)?;
     crate::input::reject_oversized(&wrapped)?;
     let base = base_tokens(&wrapped)?;
-    let mut parser = Parser {
-        sql: &wrapped,
-        tokens: &base.tokens,
-        unicode: &base.unicode,
-        pos: 0,
-        depth: 0,
-        max_depth: ParserOptions::default().max_depth,
-        height: 0,
-        subquery: None,
-        c_expr_at: None,
-        json_query: None,
-        insert_source: None,
-        query_with_suffix: None,
-        assignment_copies: 0,
-        last_operand: (usize::MAX, usize::MAX),
-        last_cast: usize::MAX,
-        windowless: None,
-    };
-    parser.parse_plpgsql_expr_body()
+    Parser::new(&wrapped, &base, ParserOptions::default().max_depth).parse_plpgsql_expr_body()
 }
 
 /// The tokens `base_yylex` (parser.c) hands the grammar, and the values of
@@ -448,12 +440,16 @@ struct BaseTokens {
 /// bad `U&` token anywhere means PostgreSQL rejects the input, and its error
 /// is a syntax error here, like a lexer error.
 fn base_tokens(sql: &str) -> Result<BaseTokens> {
-    let mut core = tokenize_with_comments(sql)?;
-    lookahead::apply(&mut core);
-    let mut tokens = Vec::with_capacity(core.len());
+    let mut tokens = tokenize_with_comments(sql)?;
+    lookahead::apply(&mut tokens);
     let mut unicode = Vec::new();
+    // Steps 3 and 4 compact `tokens` in place, with no second Vec. The token
+    // read at `at` moves down to `kept`, and `kept <= at`, so every slot in
+    // `kept..at` is a dropped comment or a taken `UESCAPE` clause; the
+    // `UESCAPE` peek reads only from `at` on, which nothing has moved yet.
+    let mut kept = 0;
     let mut at = 0;
-    while let Some(token) = core.get(at) {
+    while let Some(token) = tokens.get(at) {
         let mut next = at + 1;
         match token.kind {
             TokenKind::SqlComment | TokenKind::CComment => {
@@ -461,21 +457,23 @@ fn base_tokens(sql: &str) -> Result<BaseTokens> {
                 continue;
             }
             TokenKind::UnicodeStringLiteral | TokenKind::UnicodeQuotedIdent => {
-                let clause = lookahead::unicode_escape(&core, at, |t| sconst_value(sql, t))?;
+                let clause = lookahead::unicode_escape(&tokens, at, |t| sconst_value(sql, t))?;
                 let (text, start) = (token.text(sql), token.span.start);
                 let value = if token.kind == TokenKind::UnicodeStringLiteral {
                     unicode::usconst(text, clause.escape, start)?
                 } else {
                     unicode::uident(text, clause.escape, start)?
                 };
-                unicode.push((tokens.len(), value));
+                unicode.push((kept, value));
                 next += clause.consumed;
             }
             _ => {}
         }
-        tokens.push(token.clone());
+        tokens.swap(kept, at);
+        kept += 1;
         at = next;
     }
+    tokens.truncate(kept);
     Ok(BaseTokens { tokens, unicode })
 }
 
@@ -574,6 +572,28 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    /// A cursor at the first of `base`'s tokens.
+    fn new(sql: &'a str, base: &'a BaseTokens, max_depth: usize) -> Self {
+        Self {
+            sql,
+            tokens: &base.tokens,
+            unicode: &base.unicode,
+            pos: 0,
+            depth: 0,
+            max_depth,
+            height: 0,
+            subquery: None,
+            c_expr_at: None,
+            json_query: None,
+            insert_source: None,
+            query_with_suffix: None,
+            assignment_copies: 0,
+            last_operand: (usize::MAX, usize::MAX),
+            last_cast: usize::MAX,
+            windowless: None,
+        }
+    }
+
     fn peek(&self) -> Option<&'a Token> {
         self.tokens.get(self.pos)
     }
@@ -655,34 +675,36 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    /// The statement list, as gram.y's `stmtmulti` builds it:
+    /// The statement list, as gram.y's `stmtmulti` builds it, handed to
+    /// `each` one statement at a time as `(stmt, stmt_location, stmt_len)`:
     /// - the first statement starts at 0, each later one right after the `;`
     ///   before it (`@2 + 1`), so its text includes leading space and comments;
     /// - the first `;` after a statement sets its `stmt_len` (`updateRawStmtEnd`
     ///   ignores later ones), and the last statement keeps 0 if no `;` follows;
     /// - empty statements make no `RawStmt`.
-    fn parse_stmtmulti(&mut self) -> Result<Vec<RawStmt>> {
-        let mut stmts: Vec<RawStmt> = Vec::new();
+    ///
+    /// The first `;` after a statement is the token the cursor is at when
+    /// [`Parser::parse_stmt`] returns, if that is a `;`: any other token
+    /// starts the next statement, so no `;` comes before it.
+    fn stmtmulti(&mut self, mut each: impl FnMut(Node, i32, i32)) -> Result<()> {
         let mut stmt_location = 0usize;
         while let Some(token) = self.peek() {
             if token.kind == TokenKind::Semicolon {
-                if let Some(last) = stmts.last_mut() {
-                    if last.stmt_len == 0 {
-                        last.stmt_len = offset_i32(token.span.start)? - last.stmt_location;
-                    }
-                }
                 stmt_location = token.span.end;
                 self.bump();
                 continue;
             }
             let stmt = self.parse_stmt(token)?;
-            stmts.push(RawStmt {
-                stmt: Some(Box::new(stmt)),
-                stmt_location: offset_i32(stmt_location)?,
-                stmt_len: 0,
-            });
+            let location = offset_i32(stmt_location)?;
+            let len = match self.peek() {
+                Some(end) if end.kind == TokenKind::Semicolon => {
+                    offset_i32(end.span.start)? - location
+                }
+                _ => 0,
+            };
+            each(stmt, location, len);
         }
-        Ok(stmts)
+        Ok(())
     }
 
     /// One statement starting at `token`. On success the cursor is at the `;`

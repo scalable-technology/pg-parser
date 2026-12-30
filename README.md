@@ -7,21 +7,31 @@ zero C dependencies.
 - Minimum supported Rust version (MSRV) is **1.83** for the library.
 - The [dependency allowlist](ci/pg-parser-deps.txt) has exactly **10 crates**
   with all features, including `pg-parser` itself.
-- Builds natively for `wasm32-unknown-unknown` with or without default
-  features. The linked, stripped parse-only Wasm module is **1.31 MB raw /
-  334 KB gzipped** with default features (1,311,683 / 334,161 bytes).
-  Without default features it is 1,312,575 / 334,611 bytes.
+- Builds natively for `wasm32-unknown-unknown` with or without default features.
 
 ## Usage
 
 ```toml
 [dependencies]
-pg-parser = "0.1"
+pg-parser = "0.2"
 ```
 
-The default `serde` feature enables serialization for the SQL tree. Set
-`default-features = false` to build without serde. The public parsing and
-inspection functions work with either feature set.
+The default build enables three Cargo features.
+
+- `serde` enables serialization and deserialization for SQL trees and tokens.
+- `deparse` enables SQL rendering functions and methods.
+- `plpgsql` enables the PL/pgSQL routine parser and its JSON output.
+
+Set `default-features = false` for SQL parsing, scanning, splitting, tree
+inspection, and compatibility helpers. Add back features as needed.
+For example, this enables SQL rendering on its own.
+
+```toml
+[dependencies]
+pg-parser = { version = "0.2", default-features = false, features = ["deparse"] }
+```
+
+The following example uses the `deparse` feature.
 
 ```rust
 use pg_parser::{normalize, parse, split_with_parser};
@@ -43,16 +53,16 @@ fn main() -> pg_parser::Result<()> {
 }
 ```
 
-## v0.1.0 API
+## Public API
 
 | API | Returns |
 | --- | --- |
 | `parse` | A `ParseResult` with the raw `pg_query.proto` tree in `protobuf`. Supports PostgreSQL 17.4 SQL, including DDL and utility statements. |
 | `scan` | PostgreSQL tokens with byte offsets and keyword categories, including comments. |
 | `split_with_parser`, `split_with_scanner` | Statement slices from the input. Only the parser-based splitter checks SQL syntax. |
-| `parse_plpgsql`, `parse_plpgsql_json` | Routine values for functions, procedures, and anonymous blocks, or the libpg_query JSON array as text. |
-| `deparse`, `ParseResult::deparse` | SQL for `SELECT` with common table expressions (CTEs), joins, set operations, and windows, plus `INSERT`, `UPDATE`, `DELETE`, and `MERGE`. |
-| `protobuf::Node::deparse`, `NodeEnum::deparse` | SQL for supported statement nodes, expressions, and `TypeName` nodes. |
+| `parse_plpgsql`, `parse_plpgsql_json` *(feature `plpgsql`)* | Routine values for functions, procedures, and anonymous blocks, or the libpg_query JSON array as text. |
+| `deparse`, `ParseResult::deparse` *(feature `deparse`)* | SQL for PostgreSQL 17.4 `SELECT`, DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`), DDL, and utility statements (112 statement kinds). |
+| `protobuf::Node::deparse`, `NodeEnum::deparse` *(feature `deparse`)* | SQL for supported statement nodes, expressions, and `TypeName` nodes. |
 | `normalize`, `fingerprint` | SQL with literals replaced by parameters, or a `pg_query`-compatible fingerprint. |
 | `ParseResult::{tables, select_tables, dml_tables, ddl_tables, cte_names}` | Table and CTE names reported by the reference walk. |
 | `ParseResult::{functions, call_functions, ddl_functions, nodes}` | Function names reported by the reference walk, or nodes from the raw tree. |
@@ -62,23 +72,27 @@ Tree inspection runs on demand. See the [API documentation](https://docs.rs/pg-p
 for the crate-root entry points, raw tree types, and advanced options such as
 `parser::parse_with_options`.
 
-Treat every parse error as a rejection. Unsupported syntax fails closed with
-`Error::Unsupported`, regardless of whether PostgreSQL accepts the input.
-Deparsing DDL and utility statements also returns `Error::Unsupported`.
-DDL and utility deparsing are planned for v0.2.0. See the
-[security policy](SECURITY.md) for guidance on untrusted input.
+Treat every parse error as a rejection. Unsupported syntax or malformed raw
+AST shapes fail closed with `Error::Unsupported`, regardless of whether
+PostgreSQL accepts the input. See the [security policy](SECURITY.md) for
+guidance on untrusted input.
 
 ## PostgreSQL 17.4 parity and benchmarks
 
 `parse` matches the reference trees, including source positions, for
-**100% of oracle-accepted statements in PostgreSQL 17.4's regression suite**.
-The regression check covers 222 UTF-8 SQL files after stripping psql commands.
+**100% of oracle-accepted statements in PostgreSQL 17.4's regression suite**
+(44,209 / 44,209 statements across 222 UTF-8 files after stripping psql
+commands). `deparse` round-trips **100% of PostgreSQL 17.4's regression
+suite** across SELECT, DML, DDL, and utility statements (22,807 SELECT/DML +
+10,463 table/schema DDL + 10,935 routine/security/utility statements, 0
+failures).
 
-On an Apple M5, the public `parse` API reached **308,287 statements/s** versus
-**57,299 statements/s** for `pg_query` 6.1.1 on regress statements with identical
-parse trees (**5.38×**). The in-repo parse workload measured **5.83×**. On the
-regress workload, scanning reached **128.13 MB/s** versus **30.31 MB/s**. The
-C parser-based splitter was **2.53×** as fast as the Rust parser-based splitter.
+On an Apple M5, `parse` reached **846,963 statements/s** (74.27 MB/s) versus
+**149,150 statements/s** (13.08 MB/s) for `pg_query` 6.1.1 on PostgreSQL 17.4
+regress (**5.68×**). Scanning reached **302.93 MB/s** versus **61.05 MB/s**
+(**4.96×**), and SELECT/DML deparsing reached **99.80 MB/s** versus
+**17.04 MB/s** (**5.86×**). C's AST-free `split_with_parser` was **1.80×** as
+fast as Rust's streaming `split_with_parser` (148.54 vs 82.36 MB/s).
 
 See the [full benchmark results](docs/BENCHMARKS.md) for workload counts,
 latency, throughput, and the Wasm build settings.

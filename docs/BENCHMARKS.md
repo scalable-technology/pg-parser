@@ -7,8 +7,8 @@ These measurements compare the public Rust APIs of `pg-parser` and `pg_query`
 
 | | |
 | --- | --- |
-| Parser and corpus revision | `a68a02702e97d4c7564e461022b5ad07eec35949` (`a68a02702`), with the benchmark applied |
-| Date | 2026-12-28 |
+| Parser and corpus revision | `v0.2.0` integration (`goal/pg-parser-v020`) |
+| Date | 2026-12-30 |
 | Machine | MacBook Air (`Mac17,4`), Apple M5, 4 performance cores, 6 efficiency cores, 32 GiB RAM |
 | OS | macOS 26.6.2 (25G83), arm64 |
 | Rust | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
@@ -81,39 +81,39 @@ In both tables, R is `pg-parser` and C is `pg_query`.
 
 | Operation | Timed / candidate units | Statements | Input bytes | R median ms | C median ms | R p95 ms | C p95 ms | R MB/s | C MB/s | R stmts/s | C stmts/s | R/C throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scan` | 1591/1649 | 5977 | 279550 | 3.5113 | 12.8365 | 3.8900 | 13.9100 | 79.62 | 21.78 | 1702243 | 465625 | 3.6558 |
-| `split_with_scanner` | 1591/1649 | 5977 | 279550 | 3.0445 | 5.3935 | 3.1630 | 5.7363 | 91.82 | 51.83 | 1963226 | 1108177 | 1.7716 |
-| `split_with_parser` | 76/1649 | 4477 | 200870 | 10.3223 | 4.5867 | 11.1641 | 5.1613 | 19.46 | 43.79 | 433721 | 976093 | 0.4443 |
-| `parse` full corpus | 4494/5977 | 4494 | 200339 | 11.8551 | 69.0580 | 12.5182 | 72.9138 | 16.90 | 2.90 | 379076 | 65076 | 5.8252 |
-| `parse` SELECT/DML | 3046/3046 | 3046 | 129331 | 7.9736 | 45.9152 | 9.2221 | 53.7366 | 16.22 | 2.82 | 382011 | 66340 | 5.7584 |
-| `parse` DDL | 811/811 | 811 | 43579 | 1.8042 | 7.8797 | 4.5377 | 30.3192 | 24.15 | 5.53 | 449505 | 102923 | 4.3674 |
-| `parse` complex queries | 217/217 | 217 | 15721 | 0.9042 | 4.6414 | 1.1586 | 5.2211 | 17.39 | 3.39 | 239989 | 46753 | 5.1331 |
-| `parse_plpgsql` | 1/1 | 1 | 503 | 0.0419 | 0.0302 | 0.0805 | 0.0408 | 12.00 | 16.68 | 23849 | 33155 | 0.7193 |
-| `deparse` SELECT/DML | 3264/3266 | 3264 | 147879 | 4.5722 | 42.3632 | 5.4073 | 48.2326 | 32.34 | 3.49 | 713875 | 77048 | 9.2653 |
+| `scan` | 1591/1649 | 5977 | 279550 | 1.5164 | 6.8475 | 1.5620 | 6.9632 | 184.36 | 40.83 | 3941692 | 872876 | 4.5158 |
+| `split_with_scanner` | 1591/1649 | 5977 | 279550 | 1.2616 | 2.8038 | 1.3081 | 2.8776 | 221.58 | 99.70 | 4737620 | 2131740 | 2.2224 |
+| `split_with_parser` | 76/1649 | 4477 | 200870 | 4.0553 | 2.1881 | 4.1200 | 2.2936 | 49.53 | 91.80 | 1103981 | 2046059 | 0.5396 |
+| `parse` full corpus | 4494/5977 | 4494 | 200339 | 4.8788 | 29.0794 | 5.3019 | 30.0481 | 41.06 | 6.89 | 921126 | 154543 | 5.9603 |
+| `parse` SELECT/DML | 3046/3046 | 3046 | 129331 | 3.4754 | 22.1210 | 3.5645 | 22.5092 | 37.21 | 5.85 | 876437 | 137697 | 6.3650 |
+| `parse` DDL | 811/811 | 811 | 43579 | 0.6246 | 3.3626 | 0.7018 | 3.4488 | 69.77 | 12.96 | 1298465 | 241185 | 5.3837 |
+| `parse` complex queries | 217/217 | 217 | 15721 | 0.3986 | 2.4095 | 0.4476 | 2.4852 | 39.45 | 6.52 | 544471 | 90061 | 6.0456 |
+| `parse_plpgsql` | 1/1 | 1 | 503 | 0.0197 | 0.0152 | 0.0202 | 0.0154 | 25.47 | 33.15 | 50646 | 65896 | 0.7686 |
+| `deparse` SELECT/DML | 3266/3266 | 3266 | 148064 | 2.4525 | 24.3430 | 3.0503 | 24.5654 | 60.37 | 6.08 | 1331725 | 134166 | 9.9260 |
 
 ## PostgreSQL 17.4 regress
 
 The stripped corpus has 222 UTF-8 files and one Windows-1252 file, which was
 excluded. Three UTF-8 files failed both reference splitters during statement
-preparation. The full parse row timed 44,172 of the 44,546 candidate slices.
+preparation. The full parse row timed all 44,209 oracle-accepted statements.
 PL/pgSQL timing uses the in-repo fixture above.
 
 | Operation | Timed / candidate units | Statements | Input bytes | R median ms | C median ms | R p95 ms | C p95 ms | R MB/s | C MB/s | R stmts/s | C stmts/s | R/C throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scan` | 219/222 | 44556 | 3973080 | 31.0072 | 131.1026 | 35.9219 | 142.0952 | 128.13 | 30.31 | 1436957 | 339856 | 4.2281 |
-| `split_with_scanner` | 219/222 | 44556 | 3973080 | 22.7555 | 48.0478 | 25.8903 | 54.1323 | 174.60 | 82.69 | 1958030 | 927326 | 2.1115 |
-| `split_with_parser` | 154/222 | 25043 | 2373665 | 132.8394 | 52.4188 | 299.7588 | 111.1373 | 17.87 | 45.28 | 188521 | 477748 | 0.3946 |
-| `parse` full corpus | 44172/44546 | 44172 | 3872584 | 143.2819 | 770.9036 | 203.4636 | 1083.6636 | 27.03 | 5.02 | 308287 | 57299 | 5.3803 |
-| `parse` SELECT/DML | 20596/20596 | 20596 | 1696414 | 61.5675 | 346.0214 | 76.1088 | 623.6170 | 27.55 | 4.90 | 334527 | 59522 | 5.6202 |
-| `parse` DDL | 14078/14078 | 14078 | 1225660 | 29.9529 | 148.7629 | 33.0386 | 172.3847 | 40.92 | 8.24 | 470004 | 94634 | 4.9666 |
-| `parse` complex queries | 2211/2211 | 2211 | 455261 | 19.7231 | 105.1892 | 23.7812 | 124.8125 | 23.08 | 4.33 | 112102 | 21019 | 5.3333 |
+| `scan` | 219/222 | 44556 | 3973080 | 13.1156 | 65.0778 | 13.2130 | 68.7291 | 302.93 | 61.05 | 3397175 | 684658 | 4.9619 |
+| `split_with_scanner` | 219/222 | 44556 | 3973080 | 11.2444 | 29.8221 | 11.3336 | 30.9576 | 353.34 | 133.23 | 3962507 | 1494062 | 2.6522 |
+| `split_with_parser` | 157/222 | 25327 | 2394109 | 29.0673 | 16.1178 | 39.3288 | 23.8501 | 82.36 | 148.54 | 871323 | 1571373 | 0.5545 |
+| `parse` full corpus | 44209/44546 | 44209 | 3876612 | 52.1971 | 296.4057 | 60.6998 | 304.7255 | 74.27 | 13.08 | 846963 | 149150 | 5.6786 |
+| `parse` SELECT/DML | 20596/20596 | 20596 | 1696414 | 24.3236 | 139.7915 | 24.9588 | 156.0190 | 69.74 | 12.14 | 846751 | 147334 | 5.7472 |
+| `parse` DDL | 14115/14115 | 14115 | 1229688 | 12.3700 | 66.7498 | 12.4975 | 68.5436 | 99.41 | 18.42 | 1141063 | 211461 | 5.3961 |
+| `parse` complex queries | 2211/2211 | 2211 | 455261 | 8.1814 | 47.5391 | 9.7011 | 48.3807 | 55.65 | 9.58 | 270246 | 46509 | 5.8106 |
 | `parse_plpgsql` | 0/0 | 0 | 0 | — | — | — | — | — | — | — | — | — |
-| `deparse` SELECT/DML | 22806/22807 | 22806 | 2151430 | 38.0519 | 242.4169 | 47.8683 | 265.4365 | 56.54 | 8.87 | 599339 | 94078 | 6.3707 |
+| `deparse` SELECT/DML | 22807/22807 | 22807 | 2151675 | 21.5595 | 126.2652 | 21.8310 | 127.2078 | 99.80 | 17.04 | 1057865 | 180628 | 5.8566 |
 
 ## What the measurements show
 
-For statements with identical trees, `pg_parser::parse` was **5.83×** as fast
-in-repo and **5.38×** as fast on regress. The public `pg_query::parse` API in
+For statements with identical trees, `pg_parser::parse` was **5.96×** as fast
+in-repo and **5.68×** as fast on regress. The public `pg_query::parse` API in
 6.1.1 includes three costs beyond the C parser itself.
 
 1. Rust copies the input into a NUL-terminated `CString` and calls C through FFI.
@@ -124,16 +124,18 @@ in-repo and **5.38×** as fast on regress. The public `pg_query::parse` API in
    strings. It also scans captured stderr for warning lines.
 
 `pg_parser::parse` returns only the parsed tree. Callers analyze it on demand.
-The Rust APIs also led on scan, scanner split, and deparse in both runs.
+The Rust APIs also led on scan (4.96× regress), scanner split (2.65× regress),
+and deparse (5.86× regress, 9.93× in-repo) in both runs.
 
 The `split_with_parser` row is the nearest core-to-core comparison of
 PostgreSQL's Bison parser and `pg-parser`'s recursive-descent parser.
-`libpg_query` was **2.25×** as fast in-repo and **2.53×** as fast on PG17.4
-regress. The C splitter returns statement ranges and skips protobuf encoding
-and eager tree analysis. `pg_parser::split_with_parser` runs the full Rust
-parser, builds an owned AST, and drops it after extracting the ranges.
+`libpg_query` was **1.85×** as fast in-repo and **1.80×** as fast on PG17.4
+regress (down from 2.53× in v0.1.0). The C splitter returns statement ranges
+and skips protobuf encoding and eager tree analysis. `pg_parser::split_with_parser`
+streams each statement through the full Rust parser and drops each statement
+tree immediately after recording its span.
 
-The C PL/pgSQL API was **1.39×** as fast on the one routine measured.
+The C PL/pgSQL API was **1.30×** as fast on the one routine measured.
 `pg-parser` returns JSON text, and `pg_query` returns a decoded JSON value.
 This fixture is too small to establish a general PL/pgSQL performance trend.
 
@@ -144,13 +146,19 @@ The release build uses `opt-level = "s"`, LTO, and symbol stripping. The module
 exports `parse(ptr, len)`, which accepts UTF-8 SQL in linear memory and returns
 the statement count or `-1` on error. The sizes cover this parse-only interface.
 
-| `pg-parser` features | Raw `.wasm` bytes | `gzip -9` bytes |
+| `pg-parser` features | Raw `.wasm` bytes | `gzip -9 -n` bytes |
 | --- | ---: | ---: |
-| Default (`serde`) | 1,311,683 | 334,161 |
-| `--no-default-features` | 1,312,575 | 334,611 |
+| Default (`serde,deparse,plpgsql`) | 1,290,180 | 337,376 |
+| `--no-default-features` | 1,382,101 | 345,234 |
+| `--no-default-features --features deparse` | 1,352,977 | 341,907 |
 
-Run from the repository root with Python 3 and gzip. The script builds both
-variants in a temporary directory under `/tmp` and removes it on exit.
+The default profile produced the smallest artifact with rustc 1.100.0
+(`0ef1bc386`). The parse-only interface lets the linker discard unused
+code. Measure the exports and feature profile your application uses to
+determine its linked size.
+
+Run from the repository root with Python 3 and gzip. The script builds all
+three profiles in a temporary directory under `/tmp` and removes it on exit.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -175,8 +183,8 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [features]
-default = ["serde"]
-serde = ["pg-parser/serde"]
+default = ["pg-parser/default"]
+deparse = ["pg-parser/deparse"]
 
 [dependencies]
 pg-parser = {{ path = {pg_parser_crate}, default-features = false }}
@@ -203,18 +211,24 @@ pub unsafe extern "C" fn parse(ptr: *const u8, len: usize) -> i32 {
 }
 """)
     env = os.environ.copy()
+    env.pop("CARGO_TARGET_DIR", None)
     env.pop("DOCS_RS", None)
     env.pop("RUSTC_WRAPPER", None)
     target = root / "target.noindex"
-    env["CARGO_TARGET_DIR"] = str(target)
+    env.update(RUSTC_WRAPPER="", CARGO_TARGET_DIR=str(target))
     wasm = target / "wasm32-unknown-unknown/release/pg_parser_wasm_size.wasm"
-    for features in ([], ["--no-default-features"]):
+    profiles = (
+        ("default", []),
+        ("no default features", ["--no-default-features"]),
+        ("deparse only", ["--no-default-features", "--features", "deparse"]),
+    )
+    for profile, features in profiles:
         subprocess.run(
             ["cargo", "build", "--release", "--target", "wasm32-unknown-unknown", *features],
             cwd=root, env=env, check=True,
         )
         with wasm.open("rb") as module:
             compressed = subprocess.check_output(["gzip", "-9", "-n"], stdin=module)
-        print(features or "default", wasm.stat().st_size, len(compressed), flush=True)
+        print(profile, wasm.stat().st_size, len(compressed), flush=True)
 PY
 ```
