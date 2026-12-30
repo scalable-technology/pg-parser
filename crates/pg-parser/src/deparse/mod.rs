@@ -1,5 +1,7 @@
-//! Render raw PostgreSQL 17 SELECT and DML statements, expressions, and type names.
+//! Render raw PostgreSQL 17 SELECT, DML and table and schema DDL statements,
+//! expressions, and type names.
 
+mod ddl;
 #[path = "select/dml.rs"]
 mod dml;
 mod expr;
@@ -16,7 +18,9 @@ use crate::{NodeEnum, NodeRef};
 // work stack lets us accept deep trees supplied by the PG17 oracle as well.
 const MAX_DEPTH: usize = 1024;
 
-/// Render raw SELECT, INSERT, UPDATE, DELETE, and MERGE statements as PostgreSQL SQL.
+/// Render raw SELECT, INSERT, UPDATE, DELETE, and MERGE statements, and the
+/// table, index, view, schema, sequence, type, domain, extension,
+/// tablespace, collation and text-search DDL statements, as PostgreSQL SQL.
 ///
 /// # Errors
 ///
@@ -37,7 +41,8 @@ pub fn deparse(protobuf: &ParseResult) -> Result<String> {
                 | NodeRef::UpdateStmt(_)
                 | NodeRef::DeleteStmt(_)
                 | NodeRef::MergeStmt(_)
-        ) {
+        ) && !ddl::is_supported_stmt(root)
+        {
             return Err(unsupported("deparse statement kind"));
         }
         if !sql.is_empty() {
@@ -110,15 +115,15 @@ fn render(root: NodeRef<'_>, max_depth: usize, sql: &mut String) -> Result<()> {
             Part::EndFirstSource => {
                 let (_, end) = repeated_sources
                     .last_mut()
-                    .ok_or_else(|| unsupported("missing SET tuple comparison"))?;
+                    .ok_or_else(|| unsupported("missing repeated source"))?;
                 *end = sql.len();
             }
             Part::CheckRepeatedSource => {
                 let &(start, end) = repeated_sources
                     .last()
-                    .ok_or_else(|| unsupported("missing SET tuple comparison"))?;
+                    .ok_or_else(|| unsupported("missing repeated source"))?;
                 if sql.get(start..end) != sql.get(end..) {
-                    return Err(unsupported("conflicting SET tuple sources"));
+                    return Err(unsupported("conflicting repeated sources"));
                 }
                 sql.truncate(end);
             }
@@ -139,6 +144,7 @@ fn render(root: NodeRef<'_>, max_depth: usize, sql: &mut String) -> Result<()> {
                         if !expr::render(&mut out, node)?
                             && !select::render(&mut out, node)?
                             && !dml::render(&mut out, node)?
+                            && !ddl::render(&mut out, node)?
                         {
                             return Err(unsupported("deparse node kind"));
                         }
@@ -173,18 +179,31 @@ impl<'a> Render<'a> {
     /// member. Render the source once and check those copies before discarding
     /// their text. Defer the checks to the heap stack just like any other child.
     fn repeated_source(&mut self, source: &'a Node, duplicates: &[&'a Node]) -> Result<()> {
-        if duplicates.is_empty() {
-            return self.value(source);
+        let source = expression_node(source)?;
+        let duplicates = duplicates
+            .iter()
+            .map(|duplicate| expression_node(duplicate))
+            .collect::<Result<Vec<_>>>()?;
+        self.repeated(source, &duplicates);
+        Ok(())
+    }
+
+    /// Render `source`, then each copy, and fail unless every copy's text is
+    /// the source's; the copies' text is discarded. A faithful rendering
+    /// makes this PG's equal() of the trees, which skips locations, with the
+    /// depth limit and heap stack of any other child.
+    fn repeated(&mut self, source: NodeRef<'a>, copies: &[NodeRef<'a>]) {
+        if copies.is_empty() {
+            return self.reference(source);
         }
         self.parts.push(Part::StartRepeatedSource);
-        self.value(source)?;
+        self.reference(source);
         self.parts.push(Part::EndFirstSource);
-        for duplicate in duplicates {
-            self.value(duplicate)?;
+        for &copy in copies {
+            self.reference(copy);
             self.parts.push(Part::CheckRepeatedSource);
         }
         self.parts.push(Part::EndRepeatedSource);
-        Ok(())
     }
 
     fn list(
@@ -321,7 +340,11 @@ impl<'a> Render<'a> {
             | NodeRef::TypeCast(_)
             | NodeRef::CollateClause(_)
             | NodeRef::SubLink(_)
-            | NodeRef::JsonIsPredicate(_) => true,
+            | NodeRef::JsonIsPredicate(_)
+            // DEFAULT is an a_expr only, not b_expr/c_expr, so sub-expression
+            // positions such as POSITION((DEFAULT) IN x) and DEFAULT (DEFAULT)
+            // require parentheses.
+            | NodeRef::SetToDefault(_) => true,
             _ => false,
         };
         if grouped {
