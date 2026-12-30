@@ -34,8 +34,12 @@ fn invalid_scalar_spelling_and_unsupported_statements_return_errors() {
         Err(Error::Unsupported { .. })
     ));
 
-    let oracle =
-        pg_query::parse("SELECT 1; CREATE TABLE example (a integer)").expect("both are valid SQL");
-    let tree = pg_parser_oracle::convert::from_oracle(&oracle.protobuf);
+    // A later statement that no deparser renders fails the whole list. A
+    // bare Integer is never a statement, so later DDL slices keep this true.
+    let oracle = pg_query::parse("SELECT 1; SELECT 2").expect("both are valid SQL");
+    let mut tree = pg_parser_oracle::convert::from_oracle(&oracle.protobuf);
+    tree.stmts[1].stmt = Some(Box::new(pg_parser::protobuf::Node {
+        node: Some(NodeEnum::Integer(pg_parser::protobuf::Integer { ival: 1 })),
+    }));
     assert!(matches!(tree.deparse(), Err(Error::Unsupported { .. })));
 }

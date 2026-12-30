@@ -1,5 +1,7 @@
-//! Render raw PostgreSQL 17 SELECT and DML statements, expressions, and type names.
+//! Render raw PostgreSQL 17 SELECT, DML and table and schema DDL statements,
+//! expressions, and type names.
 
+mod ddl;
 #[path = "select/dml.rs"]
 mod dml;
 mod expr;
@@ -16,7 +18,9 @@ use crate::{NodeEnum, NodeRef};
 // work stack lets us accept deep trees supplied by the PG17 oracle as well.
 const MAX_DEPTH: usize = 1024;
 
-/// Render raw SELECT, INSERT, UPDATE, DELETE, and MERGE statements as PostgreSQL SQL.
+/// Render raw SELECT, INSERT, UPDATE, DELETE, and MERGE statements, and the
+/// table, index, view, schema, sequence, type, domain, extension,
+/// tablespace, collation and text-search DDL statements, as PostgreSQL SQL.
 ///
 /// # Errors
 ///
@@ -37,7 +41,8 @@ pub fn deparse(protobuf: &ParseResult) -> Result<String> {
                 | NodeRef::UpdateStmt(_)
                 | NodeRef::DeleteStmt(_)
                 | NodeRef::MergeStmt(_)
-        ) {
+        ) && !ddl::is_supported_stmt(root)
+        {
             return Err(unsupported("deparse statement kind"));
         }
         if !sql.is_empty() {
@@ -139,6 +144,7 @@ fn render(root: NodeRef<'_>, max_depth: usize, sql: &mut String) -> Result<()> {
                         if !expr::render(&mut out, node)?
                             && !select::render(&mut out, node)?
                             && !dml::render(&mut out, node)?
+                            && !ddl::render(&mut out, node)?
                         {
                             return Err(unsupported("deparse node kind"));
                         }
