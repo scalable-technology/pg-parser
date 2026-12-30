@@ -340,7 +340,11 @@ impl<'a> Render<'a> {
             | NodeRef::TypeCast(_)
             | NodeRef::CollateClause(_)
             | NodeRef::SubLink(_)
-            | NodeRef::JsonIsPredicate(_) => true,
+            | NodeRef::JsonIsPredicate(_)
+            // DEFAULT is an a_expr only, not b_expr/c_expr, so sub-expression
+            // positions such as POSITION((DEFAULT) IN x) and DEFAULT (DEFAULT)
+            // require parentheses.
+            | NodeRef::SetToDefault(_) => true,
             _ => false,
         };
         if grouped {

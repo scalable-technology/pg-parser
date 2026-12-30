@@ -282,18 +282,10 @@ pub(super) fn constraint<'a>(
             r.text(")");
         }
         (C::ConstrDefault, Constraint::Column) => {
-            // DEFAULT takes b_expr; grouping keeps an operator expression
-            // from absorbing a following constraint. A bare DEFAULT is an
-            // a_expr only, so it needs its own group: DEFAULT (DEFAULT).
-            let value = required(raw_expr, "DEFAULT expression")?;
+            // DEFAULT takes b_expr; r.expr() groups operator expressions and
+            // bare SetToDefault (DEFAULT is a_expr only).
             r.text("DEFAULT ");
-            if let NodeRef::SetToDefault(_) = node_ref(value)? {
-                r.text("(");
-                r.expr(value)?;
-                r.text(")");
-            } else {
-                r.expr(value)?;
-            }
+            r.expr(required(raw_expr, "DEFAULT expression")?)?;
         }
         (C::ConstrIdentity, Constraint::Column) => identity(r, when, options)?,
         (C::ConstrGenerated, Constraint::Column) => {

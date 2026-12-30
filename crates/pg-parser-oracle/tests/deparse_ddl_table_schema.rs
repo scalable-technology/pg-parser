@@ -1973,3 +1973,25 @@ fn keywords_as_identifiers_roundtrip_in_every_position() {
             .join("\n")
     );
 }
+
+#[test]
+fn set_to_default_in_b_expr_positions_roundtrips() {
+    for sql in [
+        "DROP FUNCTION f(mytype(POSITION((DEFAULT) IN x)))",
+        "DROP FUNCTION f(mytype(POSITION(x IN (DEFAULT))))",
+        "SELECT POSITION((DEFAULT) IN x)",
+        "SELECT (DEFAULT) + 1",
+        "CREATE TABLE t (a int DEFAULT (DEFAULT))",
+        "CREATE DOMAIN d AS int DEFAULT (DEFAULT)",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT (DEFAULT)",
+        "ALTER DOMAIN d SET DEFAULT (DEFAULT)",
+    ] {
+        let original = pg_query::parse(sql).expect(sql);
+        let tree: p::ParseResult = from_oracle(&original.protobuf);
+        let rendered = pg_parser::deparse(&tree).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let reparsed = pg_query::parse(&rendered)
+            .unwrap_or_else(|e| panic!("{sql} -> {rendered}: rejected: {e}"));
+        compare_deparse_trees(&reparsed.protobuf, &original.protobuf)
+            .unwrap_or_else(|e| panic!("{sql} -> {rendered}: {e}"));
+    }
+}
